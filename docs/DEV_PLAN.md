@@ -1,0 +1,368 @@
+# abx 开发计划（交接给开发 Agent）
+
+- 状态：M0 已完成，M1–M6 待开发
+- 日期：2026-12-19
+- 配套文档：产品需求 [`docs/PRD.md`](PRD.md)、开发约定 [`AGENTS.md`](../AGENTS.md)、架构决策 [`docs/adr/`](adr/)
+- 仓库：`github.com/yinhangfeng/abx`（本地 `gwm` 布局：`/data00/home/yinhangfeng/onenet-workdir/github/yinhangfeng/abx`）
+
+> 给接手 Agent 的提示：先完整阅读 `docs/PRD.md`、`AGENTS.md`、`docs/adr/0001-workspace-and-distribution.md`，再按本文件的里程碑顺序实现。PRD 是产品契约来源，本文件是执行层面的任务拆解与验收清单；两者冲突时以 PRD 为准并在 PR 中提出修正。
+
+---
+
+## 0. 当前状态（M0 已完成，commit `41f3ac7`）
+
+仓库已初始化 Rust workspace 与 harness 基建：
+
+```
+Cargo.toml                  workspace（members: abx-core, abx）；workspace.dependencies / lints / profile
+rust-toolchain.toml         stable + rustfmt + clippy
+rustfmt.toml  clippy.toml  deny.toml  typos.toml  taplo.toml  .editorconfig  .gitignore
+justfile                    install-tools / fmt / fmt-check / lint / doc / test / test-doc / deny / typos / taplo / check / coverage
+AGENTS.md                   编码约定、目录结构、安全要求、Git/发布约定
+LICENSE                     MIT
+crates/abx-core/            纯逻辑库；目前只有 src/state.rs：BrowserState / StateCookie / SameSite / StateError + 2 个单测
+crates/abx/                 可执行 crate：src/bin/abx.rs（clap 子命令骨架，全部返回"尚未实现"）、src/bin/abw.rs（参数骨架）、tests/cli.rs（4 个测试）
+docs/PRD.md                 产品需求（F1–F11，M0–M6，开放问题）
+docs/adr/                   0000 模板、0001 workspace 与分发决策
+npm/abx-cli/                发布用 npm 主包（JS shim：bin/abx.js、bin/abw.js；lib/run.js）
+scripts/publish-npm.sh      发布平台子包 abx-cli-<platform> 与主包 abx-cli
+.github/workflows/          ci.yml（lint/test/hygiene/coverage）、release.yml（tag v* 构建 + npm 发布）
+.github/                    dependabot.yml、ISSUE_TEMPLATE、PULL_REQUEST_TEMPLATE
+```
+
+M0 已验证：`cargo fmt --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`、`cargo test --workspace`（6 个测试）、`taplo fmt --check` 均通过。
+
+M0 遗留/注意：
+
+- `crates/abx/Cargo.toml` 目前只依赖 `clap`；`anyhow`、`tokio`、`abx-core`、`serde_json` 等按 M1 需求再逐个加入（workspace 里已声明版本，成员用 `.workspace = true`）。Cargo 1.100 会对未使用的依赖告警。
+- `abx` 子命令目前全部是 clap 骨架并返回退出码 1；M1 起逐个替换为真实实现。
+- 本地 n37 起初没有 `just` / `cargo-nextest` / `cargo-deny` / `typos` / `taplo`：`just install-tools` 可装，或直接跑 cargo 等价命令。开发机网络访问 `static.rust-lang.org` 可能超时，可用 `RUSTUP_DIST_SERVER=https://rsproxy.cn`；crates.io 慢时可用 `cargo --config 'source.crates-io.replace-with="rsproxy-sparse"' --config 'source.rsproxy-sparse.registry="sparse+https://rsproxy.cn/index/"' ...`（不要把这些个人镜像配置提交进仓库）。
+- npm 发布需要仓库 Secret `NPM_TOKEN`（npm 账号 token）；本地未登录 npm。CI/release 工作流尚未在 GitHub 实际跑过。
+
+---
+
+## 1. 硬性约束（每个任务都必须遵守）
+
+1. **只改 `github.com/yinhangfeng/abx` 这个仓库**，不要动原型仓库 `yinhangfeng/devkit` 里的 `packages/abk`（那是 TS 原型，保留作参考）。
+2. **不 fork / 不内嵌修改 agent-browser 与 agentcookie**：只调用它们的二进制；agentcookie 由 abx 下载托管；agent-browser 由 `abw` 从外部解析。
+3. **代码约定见 `AGENTS.md`**：
+   - Rust 2024，`unsafe_code = forbid`，`clippy::all` + `pedantic`，`unwrap_used`/`expect_used`/`todo`/`unimplemented`/`dbg_macro` 为 deny（测试里豁免，见 `clippy.toml`）。需要压制 lint 用 `#[expect(..., reason = "...")]`，不用 `#[allow]`。
+   - `abx-core` 保持纯逻辑、无 IO / 无进程 / 无网络；文件、进程、网络、systemctl/launchctl 调用放 `crates/abx`。
+   - 库错误用 `thiserror`，二进制顶层用 `anyhow`。公共项写 `///` 文档注释（中文），注意 clippy `doc_markdown` 要求标识符用反引号、返回 Result 的函数要 `# Errors`。
+   - 对外文案/文档/提交信息用中文；提交信息遵循 Conventional Commits。
+4. **安全**：state / 注册表文件 0600、目录 0700；sidecar 只读打开；日志绝不输出 cookie 值；下载二进制必须校验 sha256（macOS 另验 `codesign`）；relay 默认只绑定回环；remote 隧道只绑定远端 `127.0.0.1`。
+5. **校验链**：每个 PR 交付前必须通过 `just check`（或等价的 `cargo fmt --check` → `cargo clippy --workspace --all-targets --all-features -- -D warnings` → `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` → `cargo nextest run --workspace` → `cargo test --workspace --doc` → `cargo deny check` → `typos` → `taplo fmt --check`）。至少也要通过 fmt / clippy / test。
+6. **测试驱动**：新增行为必须有对应单测或集成测试；不要依赖真实时间/真实网络/真实 agentcookie（用依赖注入、`tempfile`、本地假 CDP WebSocket 服务器、假 `agent-browser` 脚本）。
+7. **提交邮箱**：本仓库本地 git 配置已设 `user.email = yinhangfeng@gmail.com`，不要改回公司邮箱。
+8. 不要引入未列入 `deny.toml` 许可证白名单的依赖；不要使用 wildcard 版本；不要提交个人镜像配置或 `target/`。
+
+---
+
+## 2. 架构总览（实现前先对齐）
+
+```
+Mac Chrome ──agentcookie source --watch --skip-local-storage──▶ n37:9999 (abx relay) ──▶ 127.0.0.1:9999 (agentcookie sink)
+                                                                                              │
+                                                                                              ▼
+                                                                              ~/.agentcookie/cookies-plain.db（sidecar，只读）
+                                                                                              │ abx sync（必要时）/ abx watch
+                                                                                              ▼
+                                                                              ~/.cache/abx/state.json（storageState JSON）
+                                                                                              │
+                                        ┌────────────────────��────────────────────────────┴────────────────────────────┐
+                                        ▼                                                                               ▼
+                     abw（agent-browser 启动时注入 --state）                                           abx watch / abx inject（运行中）
+                                                                                                         │ 注册表：~/.cache/abx/sessions.json
+                                                                                                         ▼
+                                                                                        活跃 managed session 的 Chrome（CDP Storage.setCookies）
+
+Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Mac 端）──▶ n37 127.0.0.1:9222 ◀── abw --remote / abx inject --cdp
+```
+
+**两个二进制**
+
+- `abx`：环境编排（init / uninstall / relay / watch / inject / remote / skill / doctor / status）+ 包装 agentcookie（`abx agentcookie <args...>` 透传）。
+- `abw`：agent-browser wrapper。默认刷新 state 并注入 `--state <statePath>`，可关闭，支持 `--remote` 连接本地 Chrome。
+
+**路径与默认值（环境变量可覆盖，集中定义在 `crates/abx/src/paths.rs`，纯计算部分可放 `abx-core`）**
+
+| 常量 / 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `ABX_STATE_PATH` | `~/.cache/abx/state.json` | 生成的 storageState |
+| `ABX_SIDECAR_DB` | `~/.agentcookie/cookies-plain.db` | agentcookie sidecar |
+| `ABX_CONFIG` | `~/.config/abx/config.toml` | 配置文件 |
+| `ABX_CACHE_DIR` | `~/.cache/abx` | 注册表、remote pid/log |
+| `ABX_DATA_DIR` | `~/.local/share/abx` | 托管的 agentcookie 二进制等（macOS 另可放 `~/Library/Application Support/abx`，v1 统一用 XDG 风格路径即可） |
+| `ABX_AGENT_BROWSER` | 未设置 | 覆盖真实 agent-browser 路径 |
+| `ABX_REMOTE_HOST` / `ABX_REMOTE_PORT` | 无 / `9222` | remote 隧道默认 SSH 主机 / 端口 |
+| `ABX_NO_COOKIE_SYNC` | 未设置 | `=1` 等同 `abw --no-cookie-sync` |
+| `ABX_AGENTCOOKIE` | 未设置 | 覆盖托管 agentcookie 二进制路径（测试用） |
+
+**统一 JSON 输出**：成功 `{ "ok": true, "data": ... }`；失败 `{ "ok": false, "error": "..." }`。带 `--json` 的命令必须输出到 stdout 且只有这一个 JSON 对象。
+
+**退出码约定**：`0` 成功；`1` 运行错误 / 未找到目标 / 同步失败；`2` 参数用法错误；`abw` 透传被包装进程退出码，找不到 agent-browser 返回 127，被信号终止返回 128 + 信号（或直接按 Rust 惯例返回 128+signum，PRD 约定 128 即可，保持一致并在 help 文档说明）。
+
+---
+
+## 3. 里程碑与任务卡
+
+> 建议按里程碑拆 PR（一个 PR 一个里程碑，或一个里程碑内按任务分多个 PR）。每个任务完成后勾掉复选框并更新 PR 描述里的验收证据（测试名/命令输出）。
+
+### M1 — 核心纯逻辑 + `abx sync` + `abx relay`
+
+**M1.1 配置模块（`abx-core::config` + `crates/abx/src/config.rs`）**
+
+- `~/.config/abx/config.toml`（`ABX_CONFIG` 覆盖），字段草案见 PRD F11：`agent_browser_path`、`state_path`、`sidecar_db`、`watch.interval_ms`、`relay.listen`、`relay.target`、`remote.host`、`remote.port`、`domain_allowlist`、`domain_blocklist`、`cookie.max`（默认 3000）。
+- 优先级：CLI 参数 > 环境变量 > 配置文件 > 默认值。
+- 缺文件时用默认值；格式错误返回明确错误（含文件路径与 toml 行号）。
+- 域过滤规则：支持精确 host（`example.com`）、前缀点（`.example.com` 表示含子域）、通配 `%.example.com`；allowlist 非空时只保留匹配项，blocklist 优先剔除。规则要做成纯函数在 `abx-core` 里单测。
+- 验收：`cargo test -p abx-core` 覆盖：空配置默认值、env 覆盖、非法 TOML 报错、allowlist/blocklist/通配/后缀不误伤（`evil-example.com` 不匹配 `example.com`）。
+
+**M1.2 sidecar → storageState（`abx-core::state` 扩展）**
+
+- 新增纯函数 `row_to_state_cookie(row, now_unix_secs)` 与 `build_state(rows, now_unix_secs, options { max_cookies, allowlist, blocklist }) -> (BrowserState, StateBuildStats)`；`StateBuildStats { total, kept, expired, sealed_skipped, dropped_by_cap, bytes }`。
+- 规则（与 PRD F4 / 原型一致）：
+  - 跳过空 `name` / 空 `host_key`；跳过 `value` 以 `agc1:` 开头（sealed）；跳过已过期；`has_expires=1` 且 `expires_utc` 无法解析按过期处理。
+  - Chrome 1601 纪元微秒 → Unix 秒：`micros / 1_000_000 - 11_644_473_600`（整数向下取整）；`has_expires=1` 或 `is_persistent=1` 才算有过期时间，否则 `expires=-1`、`session=true`。
+  - `SameSite`：-1 → `None`（不写字段，序列化时省略）；0→`None`、1→`Lax`、2→`Strict`；`None` 且非 Secure → 降级 `Lax`。
+  - `size` = `name` 字节数 + `value` 字节数（与 Chrome 口径一致，原型如此）。
+  - 按 `last_access_utc` 升序，超过 `max_cookies`（默认 3000）丢弃前面的（最久未用）。
+  - 输出 `{ "cookies": [...], "origins": [] }`，序列化字段名：`name,value,domain,path,expires,size,httpOnly,secure,session,sameSite`（camelCase，`sameSite` 可省略）。
+- IO 层放 `crates/abx/src/sync.rs`：用 `rusqlite`（bundled feature）只读打开 sidecar，SQL 中 `CAST(expires_utc AS TEXT)` / `CAST(last_access_utc AS TEXT)` 读出避免 i64 溢出（真实值是 `13476619201693726` 级别）。
+- 原子写入：先写同目录临时文件（mode 0600），再 rename；目录 mode 0700；仅当 state 不存在或 state mtime < sidecar mtime 或 `--force` 时重建。
+- `abx sync [--force] [--json]`：成功输出 `{ ok, data: { statePath, sidecarDb, rebuilt, stats } }`。sidecar 不存在：`rebuilt:false`、`stats:null`，退出码 0（或给出警告；与原型一致：不报错）。
+- 验收：单测覆盖映射、过期/非法/sealed 过滤、3000 上限保留最近、SameSite 降级、`__Host-`/前导点 domain 保留、mtime 增量重建、文件权限 0600/目录 0700、`--json` 字段。
+
+**M1.3 `abx relay`**
+
+- `abx relay [--listen host:port] [--target host:port]`（缺省读配置，默认 `127.0.0.1:9999` → `127.0.0.1:9999`；本机实际部署会用 `--listen 10.37.52.33:9999` 这类显式地址）。
+- 用 `tokio::net::TcpListener` + 每连接 `tokio::spawn` 双向 `copy_bidirectional`；连接错误只记录日志并关闭该连接，不退出进程；支持 SIGINT/SIGTERM 优雅关闭。
+- `parse_host_port` 支持 `host:port`、`port`（缺省 127.0.0.1）和 `[::1]:port`，非法输入返回用法错误（退出码 2）。
+- 验收：集成测试（或用 `tokio::test`）起本地 echo server → relay → 客户端写读回显；目标端口不可达时 relay 仍存活、后续连接仍能成功。
+
+**M1.4 收尾**
+
+- 在 `crates/abx-core/src/lib.rs` 导出新模块；`crates/abx` 引入 `abx-core`、`anyhow`、`tokio`、`serde_json`、`rusqlite`、`toml`、`directories`（或 `etcetera`）、`tempfile`（如需要）。
+- 校验链全绿后提交：`feat: 实现配置、sidecar 转 storageState、abx sync 与 abx relay`。
+
+### M2 — CDP 注入 + session 注册表 + `abx inject` + `abx watch`
+
+**M2.1 session 注册表（`abx-core::registry` + 文件读写）**
+
+- 文件 `~/.cache/abx/sessions.json`（0600，原子写；`ABX_CACHE_DIR` 覆盖）。结构建议：
+  ```json
+  { "version": 1, "sessions": { "<name>": { "cookieSync": true, "kind": "managed", "updatedAt": 1766... } } }
+  ```
+- `kind`: `managed` | `external`；`cookieSync=false` 表示 disabled（`--no-cookie-sync` 启动）。
+- 读写函数放 `crates/abx/src/registry.rs`（带文件锁可选）；表驱动纯逻辑（合并/覆盖规则、过期清理）放 `abx-core`。
+- 验收：同名 session 后写覆盖前写；损坏 JSON 容错（视为空并备份/记录警告）。
+
+**M2.2 CDP 注入（`crates/abx/src/cdp.rs` + `abx-core` 映射纯函数）**
+
+- `state_cookie_to_cdp_param(c)` 与原型一致：
+  - 带前导点的 `domain` 才写 `domain`（域 cookie），否则不写（host-only）。
+  - `__Host-` 前缀：强制 `secure=true`、`path="/"`、不写 `domain`。
+  - `url`：`{https|http}://{host_without_leading_dot}{path}`。
+  - `expires`：session cookie（`session=true` 或 `expires<=0`）不写。
+  - `sameSite`：`None` 且非 Secure 降级 `Lax`。
+- 用 `tokio-tungstenite` 连接浏览器级 WebSocket，发 `{ id, method: "Storage.setCookies", params: { cookies: [...] } }`；每 500 条分块，单块超时 15s；等对应 id 的响应；CDP 返回 error 时记录到 errors 不抛；空列表直接返回。
+- 注入只新增/覆盖（`Storage.setCookies`），**不删除**浏览器已有 cookie。
+- `abx inject --session <name> [--no-sync] [--json]`：调 `agent-browser --session <name> --json get cdp-url` 取 ws URL 后注入（不要求已注册）。
+- `abx inject --cdp <ws://... | http://host:port> [--no-sync] [--json]`：`http://` 时先 `GET /json/version` 取 `webSocketDebuggerUrl`。
+- `abx inject --all-managed [--no-sync] [--json]`：对注册表中所有 managed session 执行一次注入。
+- 验收：假 WebSocket 服务器测试分块、错误响应、超时；纯函数映射测试覆盖 `__Host-`、前导点、SameSite 降级、session cookie。
+
+**M2.3 `abx watch`**
+
+- `abx watch [--interval <ms>] [--dry-run] [--json]`（默认 5000ms，最小 500ms）。
+- 每轮：sidecar mtime 变化（或首轮/重启/显式触发）→ `ensure_state_fresh` → 读注册表 → 只处理 `cookieSync=true && kind=managed` → `agent-browser session list --json` 取活跃 session 交集（不在活跃列表的注册项清理掉）→ 对每个取 `get cdp-url` → 注入。
+- 单 session 失败记日志继续；每轮输出汇总日志（带时间戳）。
+- `--dry-run`：列出将注入的 session 与跳过的原因（disabled / external / 未注册 / 不活跃），不发 CDP。
+- 注入条件与时机：sidecar 未变化且非首轮不重注入；首轮强制检查一次。
+- `agent-browser` 命令解析封装成可注入 runner（测试时用假 runner 返回固定 JSON），不要直接 `Command::new` 散落各处。
+- 验收：`watchTick` 级测试：重建 state、2 个活跃 managed + 1 个 disabled + 1 个 external + 1 个未注册 → 只注入 2 个；单 session 报错不影响其他；`--dry-run` 输出结构；子进程 runner 的 JSON 解析容忍前导日志行（取首个 `{` 开头行或整段 JSON）。
+
+### M3 — `abw`（agent-browser wrapper）
+
+**M3.1 参数解析与目标解析**
+
+- `abw [--no-cookie-sync] [--remote [port|host:port]] <agent-browser 参数...>`，`--` 强制后续透传。
+- 真实 `agent-browser` 解析顺序：`ABX_AGENT_BROWSER` → 配置 `agent_browser_path` → PATH 中 `agent-browser` → 报错（退出码 127，提示 `npm i -g agent-browser` 或设置 `ABX_AGENT_BROWSER`），并且必须跳过自己的 shim（若解析到的路径指向 abw 自身）。
+- 纯逻辑放 `abx-core::wrapper`（解析/参数拼装），单测覆盖所有参数组合。
+
+**M3.2 参数拼装规则**
+
+| 条件 | 行为 |
+| --- | --- |
+| 默认 | 先刷新 state（`ensure_state_fresh`，失败只告警不阻断，除非 `--strict-cookie-sync`）；在最前面插入 `--state <statePath>` |
+| `--no-cookie-sync` 或 `ABX_NO_COOKIE_SYNC=1` | 不刷新 state、不注入 `--state`；记录该 session 为 disabled |
+| 用户已显式传 `--state` / 设置 `AGENT_BROWSER_STATE` | 不覆盖、不刷新 state |
+| 透传参数含 `--cdp <v>` / `--auto-connect` | 跳过 state 注入与刷新；记录为 external |
+| `--remote [port]` | 展开为 `--cdp <port> --pin-tab`（缺省端口 = 配置 `remote.port` 或 `ABX_REMOTE_PORT` 或 9222）；不注入 state；记录为 external |
+| `--version` / `--help` | 纯透传，不注入、不注册 |
+
+- 直接 spawn agent-browser 并透传 stdio / 退出码（`std::process::Command` 或 `tokio::process`，继承 stdin/stdout/stderr）。
+- 验收：集成测试用假 `agent-browser` 脚本（打印收到的 argv 到文件后退出指定码）验证：默认注入 `--state`；`--no-cookie-sync` 不注入；显式 `--state` 不覆盖；`--remote`/`--cdp` 注入 `--cdp 9222 --pin-tab` 且不注入 `--state`；退出码透传；找不到 agent-browser 时 127 + 提示；递归保护。
+
+**M3.3 session 注册**
+
+- session 名解析：`--session <name>` > `AGENT_BROWSER_SESSION` > 默认 session（若无法确定则不注册，只做 state 注入）。
+- 每次 `abw` 调用（非纯信息命令）更新 `~/.cache/abx/sessions.json`：`managed`（cookieSync:true）/ `disabled`（cookieSync:false）/ `external`（kind:external）。
+- 注意 `abw --no-cookie-sync` 对已运行中的同名 session：不执行注入。
+- 验收：单元/集成测试验证注册表写入与覆盖规则。
+
+### M4 — `abx init` / `abx uninstall`、`abx agentcookie` 包装与 agentcookie 下载
+
+**M4.1 托管 agentcookie 二进制**
+
+- 存放 `~/.local/share/abx/bin/agentcookie-<version>`（`ABX_DATA_DIR` 覆盖）。
+- 版本固定先以 `v1.11.0` 或当前稳定版（实际下载 URL 以 `github.com/mvanhorn/agentcookie/releases` 为准；实现前用 `gh release view` 核实 asset 命名与 checksum 文件格式）。下载后校验 sha256；macOS 额外 `codesign --verify --deep --strict` 验证 Apple Developer ID 签名。
+- **实现注意**：下载源可能无法直连（GitHub https 被拦）；提供 `ABX_AGENTCOOKIE_MIRROR` 或允许用户把二进制放到托管路径后 `abx agentcookie --version` 直接使用。`agentcookie` 相关网络请求不得放在单测里。
+- `abx agentcookie <args...>`：找到托管二进制后原样透传参数、stdio 与退出码；找不到时提示 `abx init` 并退出 127。
+- 验收：单元测试 mock 下载器（trait/闭包注入）验证 sha256 校验失败拒绝、版本路径、透传；手动在 n37 上 `abx agentcookie --version` 验证（n37 已有 `~/.local/bin/agentcookie` 可参考/复用路径）。
+
+**M4.2 `abx init`（macOS source / Linux sink）与 `abx uninstall`**
+
+- `abx init [--as <source|sink|sink-only|runner>] [--dry-run]`：按 OS 自动推断角色（macOS→source，Linux→sink）。所有改动幂等、带 `# managed by abx` 标记；`--dry-run` 只打印动作。
+- Linux sink：
+  - 生成 `~/.config/agentcookie/sink.yaml`（若已有则保留/合并，备份一份）：`listen.addr` 默认 `127.0.0.1:9999`、`live_cdp.enabled: false`、`skip_chrome_sqlite: true`（shared_secret/配对由用户已有配置提供，不要覆盖）。
+  - 生成并 enable systemd user 单元：`agentcookie-sink.service`（`%h/.local/bin/agentcookie sink` 或托管路径）、`abx-relay.service`（`abx relay --listen <ip>:9999 --target 127.0.0.1:9999`，监听地址来自配置/参数）、`abx-watch.service`（`abx watch`）；`Environment=PATH=...` 说明不够就提醒用户。调用 `systemctl --user daemon-reload`，失败时给出明确手工命令。
+  - `--as sink-only` 只装 relay+watch（不配置 sink，用于 sink 已在别处运行）。
+- macOS source：
+  - 生成 `~/.config/agentcookie/source.yaml`（若已有则备份/不覆盖关键字段：`sink.url`、`chrome.db_path`、`security.shared_secret`；`sink.url` 由 `--sink-url` 或交互/配置提供，缺失时提示并跳过该文件写入）。
+  - 生成 `~/Library/LaunchAgents/com.yinhangfeng.agentcookie-source.plist`（label 同前）；ProgramArguments 必须包含 `--skip-local-storage`（必须保留：localStorage 体量太大会把 POST 撑超时导致同步退避）；`RunAtLoad`、`KeepAlive SuccessfulExit=false`、`ThrottleInterval 10`、日志 `~/.agentcookie/agentcookie-source.log`；`launchctl bootstrap`。
+  - 安装全局 skill（默认覆盖 `~/.agents/skills/agent-browser/`）与 `abw`（见 M5）；提示在 Chrome 中启用远程调试（如需 `--remote`）。
+- `abx uninstall [--dry-run]`：删除 abx 生成的 systemd unit / LaunchAgent / skill（若有备份则恢复）/ 配置（保留数据目录选项另行确认）；不要删用户的 agentcookie 配置主文件，除非带标记。
+- 验收：核心生成逻辑做成纯函数/字符串模板单测（plist content 必须含 `--skip-local-storage`；sink.yaml 必须含 `live_cdp.enabled: false` 与 `skip_chrome_sqlite: true`）；文件写入/命令执行用 trait 注入在测试中 mock；`--dry-run` 不改文件。
+
+### M5 — `abx remote`、`abx skill`、`abx doctor/status`
+
+**M5.1 `abx remote up|status|down`（Mac 端反向隧道，对应"远端 abw 连本地 Chrome"）**
+
+- `abx remote up [--host <ssh-host>] [--port <port>]`：
+  - 先探测本机 `127.0.0.1:<port>` 是否可连（TCP connect，超时 1.5s）；不可连则报错：提示在 Chrome 打开 `chrome://inspect/#remote-debugging` 开启「Allow remote debugging」，不启动 ssh。
+  - 后台 detached 进程运行看护循环：`while true; do ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N -R 127.0.0.1:<port>:127.0.0.1:<port> <host>; sleep 3; done`（用 `setsid`/进程组或 Unix `pre_exec` 保持组，确保 `down` 能连 ssh 子进程一起杀）。
+  - pid 写 `~/.cache/abx/remote-<port>.pid`，输出追加到 `~/.cache/abx/remote-<port>.log`（0600）。
+  - 已在运行则提示并返回已有 pid。
+- `abx remote status [--host] [--port] [--json]`：根据 pid 文件 + 进程存活（`kill(pid, 0)`）判断；输出 `{ pid, running, host, port, logPath, pidPath }`。
+- `abx remote down [--host] [--port]`：对进程组发 SIGTERM，删除 pid 文件。
+- 远端使用：`abw --remote [port]`（M3 已实现）在 n37 上展开为 `--cdp 9222 --pin-tab`，连接 Mac Chrome。
+- 验收：参数构建函数与 pid 状态纯函数单测；`startRemote` 在端口未监听时报错且不 spawn（注入 probe/spawn mock）；`probeLocalPort` 对本地监听/未监听端口的测试。
+
+**M5.2 `abx skill install|uninstall`**
+
+- 默认 `--name agent-browser` → 写 `~/.agents/skills/agent-browser/SKILL.md`（覆盖；若存在先备份 `SKILL.md.bak.<timestamp>`）；`--name <custom>` 写独立 skill 目录。`--dry-run` 只打印将写入的内容摘要/路径。
+- 内容 = 官方 agent-browser skill（discovery stub）改版 + abx 扩展章节：
+  - 找出官方 stub：从已安装 agent-browser npm 包目录 `skills/agent-browser/SKILL.md`（可用 `agent-browser skills path` 或解析 `agent-browser` 路径的 `../skills/agent-browser/SKILL.md`）；找不到时使用 abx 内置副本。
+  - 替换：所有 `agent-browser` 命令变为 `abw`；frontmatter `allowed-tools: Bash(agent-browser:*)` → `Bash(abw:*)`；`name` 改为 skill 名；`skills get core` 等示例变成 `abw skills get core`。
+  - 追加「abx 扩展」章节（中文）：默认 cookie 同步 & `--no-cookie-sync`/`ABX_NO_COOKIE_SYNC=1`；session 规范（`SESSION="$(abw session id --scope worktree)"` 后所有命令带 `--session "$SESSION"`）；什么时候不要同步（测试账号、公开浏览、`--cdp`/`--remote`）；运行中刷新（`abx watch`，手动 `abx inject --session/--cdp/--all-managed`，`--dry-run`）；远程 Chrome（Mac `abx remote up` + 远端 `abw --remote`，`chrome://inspect/#remote-debugging` 前置）；排错（`abx doctor`、`abx status`）；局限（只同步 cookie 不含 localStorage/IndexedDB；DBSC 站点如 Google 复制无效；relay/sink 由管理员配置）。
+  - 替换时注意避免重复替换（`abw` 不应被再替换成 `abw`）；用词边界/一次性替换实现并单测。
+- `abx skill uninstall [--name]`：删除安装的 SKILL.md（有备份可恢复）。
+- 验收：单测输入一段含 `agent-browser` 命令/`Bash(agent-browser:*)` 的 stub，断言输出只含 `abw ...`、包含扩展章节关键词；`--dry-run` 不写文件。
+
+**M5.3 `abx doctor` / `abx status`**
+
+- `abx doctor [--json]`：检查项（每项 `{ name, status: ok|warn|fail, detail }`）：
+  - agent-browser 解析路径与版本（`--version`）；
+  - 托管 agentcookie 二进制存在性与版本；
+  - sidecar 存在性、mtime、行数（只读 SELECT COUNT）；
+  - state 文件存在性、mtime、cookies 数量（读 JSON）；
+  - config 是否可解析；
+  - Linux：systemd user 单元状态（`systemctl --user is-active ...`，可用注入 runner mock）；relay/sink 监听端口（尝试连接 `127.0.0.1:9999`）；
+  - macOS：LaunchAgent（`launchctl print`）；
+  - session 注册表条目数与活跃 managed 数；
+  - remote 隧道状态；
+  - skill 安装状态（`~/.agents/skills/<name>/SKILL.md` 是否存在且含 abw 标记）。
+- `abx status [--json]`：摘要（state 时间/数量、sidecar 时间、managed session 数、最后注入时间（watcher 可写一个 `~/.cache/abx/watch-state.json`）、remote 状态）。
+- 验收：对 fake 文件环境运行 doctor 断言 JSON 结构；不因单项失败而 panic。
+
+### M6 — 文档、打包验证、端到端
+
+- 更新 `README.md`：安装（`npm install -g abx-cli`、`abx init`、Mac/Linux 角色说明）、快速开始（Mac source + n37 sink：`abx init`、`abx remote setup`、`abw` 用法、`abw --remote`）、排错。
+- `docs/DESIGN.md` 或扩展 `docs/PRD.md` 中的"已实现契约"章节（PRD 目前是草案，实现完成后把状态改成已实现并同步差异）。
+- 验收 `scripts/publish-npm.sh` 的 `--dry-run`（可用假 dist 目录）和 npm 包结构检查（`npm pack --dry-run`）。
+- 在真实环境（n37 + Mac）跑一次端到端：Mac Chrome → agentcookie source → n37 relay → sink → `abx sync`/`abx watch` → `abw` 启动 session 已登录；`abx remote up` + `abw --remote` 可用。
+- 补全 ADR（例如 sidecar 读取、注册表格式、npm 发布方案），确保与代码一致。
+
+---
+
+## 4. 关键技术参考资料（已实测/原型验证过的事实）
+
+> 这些是 TS 原型（devkit `packages/abk`）与 n37/Mac 实测结论，Rust 实现可直接沿用；实现前可再核实版本变化。
+
+1. **agent-browser CLI 行为（0.45.x，n37 实测）**
+   - Rust 原生 CLI；npm 包无 lib 导出，只有 `bin/agent-browser.js` 启动器。只能 spawn 二进制。
+   - `state save` JSON 格式：`{"cookies":[{name,value,domain,path,expires(-1 或 unix 秒),size,httpOnly,secure,session,sameSite?}],"origins":[]}`；前导点 domain 可被 state 加载保留为域 cookie；session cookie `expires:-1`。
+   - `--state <path>` 放在命令前，对 `session list` 等也接受。**state 只在浏览器首次启动时加载**；改写 state 后对已运行 session 再调用不会重新加载（`launched:false`），所以 watch 需要 CDP。
+   - `--cdp` 接受端口 `9222` 或 URL `http://127.0.0.1:9222`，**不接受** `127.0.0.1:9222`（报 Invalid CDP value）；`--pin-tab` 可在 `--cdp` 下用。
+   - `agent-browser session list --json` → `{"success":true,"data":{"sessions":["name"]}}`；`agent-browser --session <name> --json get cdp-url` → `{"success":true,"data":{"cdpUrl":"ws://127.0.0.1:<port>/devtools/browser/..."}}`。
+   - `--scope worktree` 属于 `agent-browser session id --scope worktree` 的参数，不是全局开关。skill 文档应写 `SESSION="$(abw session id --scope worktree)"`。
+   - 官方 skill：npm 包内 `skills/agent-browser/SKILL.md`（discovery stub，随包发布）+ `skill-data/`；`agent-browser skills get core` / `skills path` 可动态取与版本匹配的正文；当前机器全局位于 `~/.agents/skills/agent-browser/SKILL.md`。
+2. **agentcookie**
+   - Go 二进制，v1.11.0，MIT，无 npm 包；官方发布 Apple Developer ID 签名二进制。
+   - Mac：`agentcookie source --watch --pull-listen 127.0.0.1:9998 --skip-local-storage`（**必须保留 `--skip-local-storage`**，否则 localStorage 巨大导致 POST 超时/退避）。
+   - n37 sink 配置已实测：`live_cdp.enabled: false`、`skip_chrome_sqlite: true`；只落 sidecar `~/.agentcookie/cookies-plain.db`。`agentcookie-chrome.service` 已禁用，不安常驻 Chrome。
+   - 官方 CLI 消费接口：`agentcookie cookies --domain <d> [--json]`；`abx agentcookie ...` 应原样透传。
+3. **sidecar `cookies-plain.db` schema**（n37 实测，1871 行）：表 `cookies`，列含 `creation_utc, host_key, top_frame_site_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc, has_expires, is_persistent, priority, samesite, source_scheme, source_port, last_update_utc, source_type, has_cross_site_ancestor`。`expires_utc` 是 Chrome 1601 微秒大整数（`13476619201693726` 级别），直接 SELECT 成 i64 会溢出 → `CAST(... AS TEXT)` 读出再解析。`samesite` 实际分布 -1/0/1/2；`value` 以 `agc1:` 开头为 sealed（需跳过）；`encrypted_value` 当前均空。
+4. **CDP 注入规则**：浏览器级 WebSocket 上发 `Storage.setCookies`；每 500 条分块、单块超时 15s；`__Host-` 强制 secure/path=/ 去 domain；前导点 domain 才写 `domain`；SameSite=None 非 Secure 降级 Lax；只增/覆盖不删。
+5. **n37 现状（参考）**：n37 IP `10.37.52.33`，Home 实际 `/data00/home/yinhangfeng`（`/home/yinhangfeng` 软链）；systemd `--user` 可用；`~/.local/bin` 在 PATH；有 Node 24.16.0 / agent-browser 0.45.0 在 `~/.nvm/versions/node/v24.16.0/bin`；Mac→n37 可直连 IP 任意端口与 22 端口，n37→Mac 不通。旧的 agentcookie source LaunchAgent 与 relay 正在运行（原型脚本），新 `abx` 落地后由用户决定是否替换。
+6. **npm**：裸名 `abx`、`abw` 已被 npm 占位包占用（`abx@0.0.0`、`abw@1.0.0`），主包名用 `abx-cli`；平台子包命名 `abx-cli-<platform>`（见 `npm/abx-cli` 与 `scripts/publish-npm.sh`）。本地 npm 未登录，发布通过 GitHub Actions + `NPM_TOKEN`。
+
+---
+
+## 5. 依赖建议（按阶段加入，加入前检查 crate 版本/许可证与 deny.toml 白名单）
+
+| 用途 | crate | 备注 |
+| --- | --- | --- |
+| CLI | `clap`（已加入，derive/env/wrap_help） | `abw` 可手写参数解析以保真透传，`abx` 用 clap |
+| 错误 | `anyhow`、`thiserror`（已声明） | core 用 thiserror，bin 用 anyhow |
+| 序列化 | `serde`、`serde_json`、`toml`（已声明前两个） | |
+| 异步 | `tokio`（已声明，features: rt-multi-thread/macros/signal/net/time/process） | |
+| SQLite | `rusqlite`（`bundled` feature） | 避免系统 sqlite 依赖；只读打开 |
+| WebSocket / HTTP | `tokio-tungstenite`、`futures-util`；`reqwest`（rustls）或 `ureq` | `reqwest` 仅用于下载 agentcookie 与 `/json/version` |
+| 哈希 / 目录 | `sha2`、`directories`（或 `etcetera`） | |
+| 时间 | `time`（或 `chrono`） | `SystemTime` + Unix 秒即可；JSON 时间戳用 u64 |
+| 其他 | `which`（解析 PATH 二进制）、`nix`（unix 进程组信号，cfg(unix)）、`tempfile`（dev） | |
+| 测试 | `assert_cmd`、`predicates`、`insta`、`tempfile` | 可放 `[dev-dependencies]` |
+
+---
+
+## 6. 测试与 fixtures 指南
+
+- **fake sidecar**：测试里用 `rusqlite` 建临时 `cookies-plain.db`（列结构与真实一致，见 §4.3），插入若干行覆盖：普通/域 cookie、前导点、`__Host-`、过期、session（has_expires=0）、sealed `agc1:`、大整数 `expires_utc`、>3000 条（测上限时可放入 3005 条但要注意速度，可用 transaction 批量插入）。
+- **fake agent-browser**：在临时目录写一个可执行 shell 脚本（`#!/bin/sh`，把 `"$@"` 追加到文件后按场景输出 JSON 或退出码），通过 `ABX_AGENT_BROWSER` 指向它；用于测 `abw` 参数拼装与退出码透传、watcher 的 `session list` / `get cdp-url`。
+- **fake CDP**：用 `tokio::net::TcpListener` + `tokio_tungstenite::accept_async` 写一个最小 WebSocket 服务端，记录收到的 `Storage.setCookies` 请求并回 `{id, result:{}}` 或 `{id, error:{...}}`，验证分块 / 错误 / 超时（用短 timeout 测试）。
+- **fake relay target**：本地 echo server（`tokio::net::TcpListener`）验证双工转发；对不可达 target 验证 relay 存活。
+- **进程/systemd 调用**：抽成 trait/闭包注入，单测不实际跑 `systemctl`/`launchctl`/`ssh`；真实验证放在 M6 手工端到端清单中。
+- 测试里可用 `unwrap`/`expect`/`panic!`（`clippy.toml` 已豁免），但不要让 `#[cfg(test)]` 之外出现。
+- 所有 `--json` 输出建议用 `insta` 快照或字段断言，确保 envelope 稳定。
+
+---
+
+## 7. 每个任务的交付清单（Definition of Done）
+
+- [ ] 代码实现符合 `AGENTS.md`（无 `unwrap`/`expect` 在生产路径、无 `unsafe`、`#[expect]` 带 reason）。
+- [ ] 新增纯逻辑在 `abx-core` 有单测；IO/CLI 行为在 `crates/abx/tests/` 或模块测试有覆盖。
+- [ ] `just check`（或 fmt/clippy/doc/test 等价链）全部通过。
+- [ ] 用户可见行为（CLI 参数、JSON 字段、文件路径）与 `docs/PRD.md` 一致；有新增/变更则同步更新 PRD 或 ADR。
+- [ ] 提交信息符合 Conventional Commits；一个 PR 聚焦一个里程碑/任务组；PR 描述列出验证命令与结果。
+- [ ] 没有提交 `target/`、个人镜像配置或敏感信息（cookie、token、密钥）。
+
+---
+
+## 8. 实现顺序建议（最小依赖链）
+
+1. **M1.1 → M1.2 → M1.3**（先纯逻辑 + sync + relay，能被独立验证）
+2. **M2.1 → M2.2 → M2.3**（注册表 → CDP → watch）
+3. **M3**（abw 依赖 M1 的 state 与 M2 的注册表）
+4. **M4**（agentcookie 包装/下载 → init/uninstall；init 依赖 M1–M3 的命令已存在）
+5. **M5**（remote → skill → doctor/status）
+6. **M6**（文档、npm dry-run、端到端）
+
+## 9. 待确认/可调整的实现选择
+
+- 是否在 `abx init` 时顺带引导安装 `agent-browser`（`npm i -g agent-browser`）：当前计划为「`abw` 缺失时报错并给出安装提示」，不自动执行 npm 安装。
+- 配置文件格式定为 TOML（PRD F11）。
+- watcher 注入策略定为「sidecar 变化时对 managed session 全量重发 state cookies（`Storage.setCookies` 只增/覆盖）」，不做跨轮 diff；如后续有性能需要再做增量。
+- `abx remote setup <host>` 的远端安装命令：通过 SSH 执行 npm 安装 abx（`npm install -g abx-cli` 或配置的 registry），远端缺 `node>=22` / `npm` 时**直接报错**，不自动装 node；不通过 SCP 复制本地文件。
+- `abx init` 是否自动完成 agentcookie 配对（sink URL / shared_secret）：当前默认为不自动生成密钥，缺失时提示用户手动提供或用 `abx agentcookie` 原生命令完成。
