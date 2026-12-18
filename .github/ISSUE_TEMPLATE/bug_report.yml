@@ -1,0 +1,40 @@
+name: Bug 报告
+description: 反馈功能异常或崩溃
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 现象
+      description: 发生了什么？期望是什么？
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: abx 版本
+      placeholder: "abx --version 的输出"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 平台
+      options:
+        - macOS arm64
+        - macOS x64
+        - Linux x64
+        - Linux arm64
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: abx doctor --json 输出
+      render: shell
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志
+      render: shell

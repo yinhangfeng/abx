@@ -1,0 +1,5 @@
+[files]
+extend-exclude = ["target", "docs/PRD.md"]
+
+[default]
+locale = "en"
