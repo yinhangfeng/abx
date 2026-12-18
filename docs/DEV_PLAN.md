@@ -1,6 +1,6 @@
 # abx 开发计划（交接给开发 Agent）
 
-- 状态：M0–M2 已完成，M3–M6 待开发
+- 状态：M0–M3 已完成，M4–M6 待开发
 - 日期：2026-12-19
 - 配套文档：产品需求 [`docs/PRD.md`](PRD.md)、开发约定 [`AGENTS.md`](../AGENTS.md)、架构决策 [`docs/adr/`](adr/)
 - 仓库：`github.com/yinhangfeng/abx`（本地 `gwm` 布局：`/data00/home/yinhangfeng/onenet-workdir/github/yinhangfeng/abx`）
@@ -202,7 +202,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - `agent-browser` 解析：`AgentBrowser::resolve` 顺序为 `ABX_AGENT_BROWSER` / 配置 `agent_browser_path`（存在即用）→ `PATH`（跳过与当前 `abx` 同一可执行文件或名为 `abw` 的候选）；JSON 输出解析 `parse_json_output` 容忍前导日志行（取首个 `{` 起的 JSON）。
 - 测试：`cargo test --workspace` 共 88 个（abx-core 43、abx 单元 32、CLI 集成 13）。
 
-### M3 — `abw`（agent-browser wrapper）
+### M3 — `abw`（agent-browser wrapper）（已完成）
 
 **M3.1 参数解析与目标解析**
 
@@ -230,6 +230,18 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - 每次 `abw` 调用（非纯信息命令）更新 `~/.cache/abx/sessions.json`：`managed`（cookieSync:true）/ `disabled`（cookieSync:false）/ `external`（kind:external）。
 - 注意 `abw --no-cookie-sync` 对已运行中的同名 session：不执行注入。
 - 验收：单元/集成测试验证注册表写入与覆盖规则。
+
+**M3 实施备注（已交付）**
+
+- 纯逻辑：`abx-core::wrapper`（`parse_args` / `build_plan` / `resolve_session_name` / `is_info_command` / `RemoteSpec` / `LaunchMode` / `Plan` / `PlanInput` / `is_truthy`）。
+  - `parse_args` 手写解析：`--no-cookie-sync`、`--strict-cookie-sync`、`--remote[=PORT|HOST:PORT]` 由 abw 消费；`--remote` 后只有「纯数字端口」或「`host:port`」才当作取值（避免吞掉 `abw --remote open ...` 的 `open`）；遇到 `--` 时保留分隔符并把其后所有参数原样透传；其余参数保序透传。
+  - `--remote` 展开：`Default`/`Port(p)` → `--cdp <port> --pin-tab`；`HostPort(hp)` → `--cdp http://<hp> --pin-tab`（agent-browser 的 `--cdp` 不接受裸 `host:port`）。
+  - 优先级：纯信息命令（`-h/--help/-V/--version`，只看 `--` 之前）→ 不刷新、不注入、不注册；`--remote` 或透传含 `--cdp`/`--auto-connect` → external、不注入不刷新；`--no-cookie-sync` / `ABX_NO_COOKIE_SYNC` 真值 → disabled；显式 `--state` 或 `AGENT_BROWSER_STATE` 非空 → 不覆盖不刷新且记为 disabled（避免 watcher 向自定义 state 的 session 注入）；默认 → 最前面插入 `--state <statePath>` 并刷新 state。
+  - session 名：`--session <name>` / `--session=<name>`（`--` 之前）> `AGENT_BROWSER_SESSION`；都无则不注册（只注入）。
+- `abw` 二进制：`abw --help`/`-h` 输出自带帮助，`abw --version`/`-V` 输出 `abw <pkg version>`（不需要 agent-browser，保持 M1 契约）；其余参数交给 `parse_args`；agent-browser 缺失退出码 127 并提示 `npm i -g agent-browser` / `ABX_AGENT_BROWSER`；配置解析失败时打印警告并退回默认配置。
+- 刷新 state：`plan.refresh_state` 时调用 `sync()`；失败时默认只警告继续，`--strict-cookie-sync` 下退出码 1；若最终 state 文件不存在则从 argv 中移除 `--state <path>` 并告警。注册表更新在 spawn 之前完成（`RegistryStore`，失败只告警不阻断）。
+- 退出码：正常退出原样透传（超出 u8 钳位到 255）；被信号终止按 `128 + signal`；spawn 失败（NotFound）127。
+- 测试：新增 `abx-core::wrapper` 14 个单测 + 8 个 `abw` CLI 集成测试（假 agent-browser 脚本记录 argv）：默认注入 state 并注册 managed、`--no-cookie-sync`、显式 `--state`、`--remote` / `ABX_REMOTE_PORT` / 显式 `--cdp`、退出码透传 + `AGENT_BROWSER_SESSION`、缺失 127 提示、PATH 中指向 abw 自身的 shim 被跳过。`cargo test --workspace` 共 109 个（abx-core 57、abx 单元 32、CLI 集成 20）。
 
 ### M4 — `abx init` / `abx uninstall`、`abx agentcookie` 包装与 agentcookie 下载
 

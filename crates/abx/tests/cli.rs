@@ -358,3 +358,258 @@ exit 1
     assert_eq!(errors[0]["target"], "session:s1");
     assert_eq!(json["data"]["injected"].as_array().unwrap().len(), 0);
 }
+
+#[cfg(unix)]
+fn abw(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_abw"));
+    cmd.env("HOME", home);
+    for key in [
+        "ABX_CONFIG",
+        "ABX_STATE_PATH",
+        "ABX_SIDECAR_DB",
+        "ABX_CACHE_DIR",
+        "ABX_DATA_DIR",
+        "ABX_AGENT_BROWSER",
+        "ABX_RELAY_LISTEN",
+        "ABX_RELAY_TARGET",
+        "ABX_REMOTE_HOST",
+        "ABX_REMOTE_PORT",
+        "ABX_WATCH_INTERVAL_MS",
+        "AGENT_BROWSER_SESSION",
+        "AGENT_BROWSER_STATE",
+        "ABX_NO_COOKIE_SYNC",
+        "FAKE_ARGV",
+        "FAKE_EXIT",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+#[cfg(unix)]
+#[expect(clippy::unwrap_used, reason = "测试辅助函数：准备/读取数据失败即 panic")]
+fn write_fake_browser(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::write(
+        path,
+        "#!/bin/sh\nif [ -n \"$FAKE_ARGV\" ]; then printf '%s\\n' \"$@\" > \"$FAKE_ARGV\"; fi\nexit \"${FAKE_EXIT:-0}\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[expect(clippy::unwrap_used, reason = "测试辅助函数：准备/读取数据失败即 panic")]
+fn read_argv(home: &Path) -> Vec<String> {
+    let path = home.join("argv.txt");
+    fs::read_to_string(path).unwrap().lines().map(str::to_string).collect()
+}
+
+#[cfg(unix)]
+#[expect(clippy::unwrap_used, reason = "测试辅助函数：准备/读取数据失败即 panic")]
+fn read_registry(home: &Path) -> serde_json::Value {
+    let text = fs::read_to_string(home.join(".cache/abx/sessions.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_default_injects_state_and_registers_managed() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = home.path().join("fake-agent-browser");
+    write_fake_browser(&fake);
+    create_sidecar(
+        &home.path().join(".agentcookie/cookies-plain.db"),
+        &[(".example.com", "sid", "abc", 1)],
+    );
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--session", "s1", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let state_path = home.path().join(".cache/abx/state.json");
+    assert!(state_path.exists(), "默认应刷新 state");
+    assert_eq!(
+        read_argv(home.path()),
+        vec![
+            "--state".to_string(),
+            state_path.to_string_lossy().into_owned(),
+            "--session".to_string(),
+            "s1".to_string(),
+            "open".to_string(),
+            "https://example.com".to_string(),
+        ]
+    );
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s1"]["cookieSync"], true);
+    assert_eq!(registry["sessions"]["s1"]["kind"], "managed");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_no_cookie_sync_skips_state_and_marks_disabled() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = home.path().join("fake-agent-browser");
+    write_fake_browser(&fake);
+    create_sidecar(
+        &home.path().join(".agentcookie/cookies-plain.db"),
+        &[(".example.com", "sid", "abc", 1)],
+    );
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--no-cookie-sync", "--session", "s2", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(read_argv(home.path()), vec!["--session", "s2", "open", "https://example.com"]);
+    assert!(!home.path().join(".cache/abx/state.json").exists());
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s2"]["cookieSync"], false);
+    assert_eq!(registry["sessions"]["s2"]["kind"], "managed");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_explicit_state_is_not_overridden() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = home.path().join("fake-agent-browser");
+    write_fake_browser(&fake);
+    create_sidecar(
+        &home.path().join(".agentcookie/cookies-plain.db"),
+        &[(".example.com", "sid", "abc", 1)],
+    );
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--session", "s3", "--state", "/mine.json", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        read_argv(home.path()),
+        vec!["--session", "s3", "--state", "/mine.json", "open", "https://x"]
+    );
+    assert!(!home.path().join(".cache/abx/state.json").exists());
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s3"]["cookieSync"], false);
+    assert_eq!(registry["sessions"]["s3"]["kind"], "managed");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_remote_and_cdp_are_external_without_state() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = home.path().join("fake-agent-browser");
+    write_fake_browser(&fake);
+    create_sidecar(
+        &home.path().join(".agentcookie/cookies-plain.db"),
+        &[(".example.com", "sid", "abc", 1)],
+    );
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--remote", "--session", "s4", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        read_argv(home.path()),
+        vec!["--cdp", "9222", "--pin-tab", "--session", "s4", "open", "https://x"]
+    );
+    assert!(!home.path().join(".cache/abx/state.json").exists());
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s4"]["cookieSync"], false);
+    assert_eq!(registry["sessions"]["s4"]["kind"], "external");
+
+    // ABX_REMOTE_PORT 覆盖默认端口
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_REMOTE_PORT", "9333")
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--remote", "--session", "s5", "open"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(read_argv(home.path())[0..3], ["--cdp", "9333", "--pin-tab"]);
+
+    // 显式 --cdp：原样透传、external
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--session", "s6", "--cdp", "9222", "open"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(read_argv(home.path()), vec!["--session", "s6", "--cdp", "9222", "open"]);
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s6"]["kind"], "external");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_passthrough_exit_code_and_registry_env_session() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = home.path().join("fake-agent-browser");
+    write_fake_browser(&fake);
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .env("FAKE_EXIT", "7")
+        .env("AGENT_BROWSER_SESSION", "env-session")
+        .args(["open", "https://x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["env-session"]["cookieSync"], true);
+    assert_eq!(registry["sessions"]["env-session"]["kind"], "managed");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_missing_agent_browser_exits_127_with_hint() {
+    let home = tempfile::tempdir().unwrap();
+    let empty_bin = home.path().join("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    let out =
+        abw(home.path()).env("PATH", &empty_bin).args(["open", "https://x"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(127));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("npm i -g agent-browser"), "{stderr}");
+    assert!(stderr.contains("ABX_AGENT_BROWSER"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_skips_shim_pointing_to_itself_when_resolving_from_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let shim_dir = home.path().join("shim-bin");
+    let real_dir = home.path().join("real-bin");
+    fs::create_dir_all(&shim_dir).unwrap();
+    fs::create_dir_all(&real_dir).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_abw"), shim_dir.join("agent-browser")).unwrap();
+    let real = real_dir.join("agent-browser");
+    write_fake_browser(&real);
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}:{}",
+        shim_dir.display(),
+        real_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = abw(home.path())
+        .env("PATH", path)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    // 由真正的 fake 执行并记录 argv（而不是递归调用 abw 自身）
+    assert_eq!(read_argv(home.path()).last().map(String::as_str), Some("https://x"));
+}

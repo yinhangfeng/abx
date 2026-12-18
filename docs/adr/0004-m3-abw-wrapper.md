@@ -1,0 +1,24 @@
+# 0004. M3：`abw` wrapper 的参数解析、参数拼装与 session 注册
+
+- 状态：已接受
+- 日期：2026-12-19
+- 相关：`docs/PRD.md`（F3）、`docs/DEV_PLAN.md`（M3）、`crates/abx-core/src/wrapper.rs`、`crates/abx/src/bin/abw.rs`、`crates/abx/src/agent_browser.rs`
+
+## 背景
+
+`abw` 是 agent-browser 的轻量 wrapper：默认刷新 state 并注入 `--state`，支持 `--no-cookie-sync` 与 `--remote`，并按 session 维护注册表供 `abx watch` 使用。
+
+## 决策
+
+1. **不用 clap 解析 abw 参数**：`--remote` 的取值可选且要与后续子命令（`abw --remote open <url>`）区分，改为手写扫描：`--no-cookie-sync`、`--strict-cookie-sync`、`--remote[=value]` 被 abw 消费；`--remote` 后紧跟的 token 只有纯数字端口或 `host:port` 才作为取值。`--` 保留在透传 argv 中，保证其后以 `-` 开头的参数在 agent-browser 侧仍按位置参数处理。
+2. **纯逻辑放 `abx-core::wrapper`**：`WrapperArgs`、`RemoteSpec`、`LaunchMode`、`Plan`、`PlanInput`、`build_plan`、`resolve_session_name`、`is_info_command`、`has_flag`、`is_truthy`。bin 只负责读环境变量/配置、刷新 state、写注册表与 spawn。
+3. **`--remote` 展开**：`Default` / `Port(p)` → `--cdp <port> --pin-tab`；`HostPort(hp)` → `--cdp http://<hp> --pin-tab`（既定事实：agent-browser `--cdp` 接受端口或 URL，不接受裸 `host:port`）。默认端口取 `config.remote.port`（`ABX_REMOTE_PORT` 或配置文件或 9222）。
+4. **归类优先级**：纯信息命令（`--` 之前的 `-h/--help/-V/--version`）不刷新、不注入、不注册；`--remote` / `--cdp` / `--auto-connect` → external；`--no-cookie-sync` / `ABX_NO_COOKIE_SYNC` → disabled；显式 `--state` / `AGENT_BROWSER_STATE` → 不覆盖不刷新且记为 disabled（避免 watcher 向用户自定义 state 的 session 注入）；默认 → `--state <statePath>` 插在最前、刷新 state、managed。
+5. **session 注册**：`--session <name>` / `--session=<name>`（`--` 之前）> `AGENT_BROWSER_SESSION`；拿不到名字时不注册（默认 session 名无法确定）。注册表写入在 spawn 之前，失败只告警不阻断。
+6. **顶层 `--help` / `--version`**：`abw --help` 打印 abw 自带帮助（列出 `--no-cookie-sync`、`--remote` 等）、`abw --version` 打印 `abw <pkg version>`，不依赖 agent-browser（保持 M1 CLI 契约）。
+7. **state 刷新失败与缺失**：默认只警告继续启动，`--strict-cookie-sync` 下退出码 1；若最终 state 文件不存在，从 argv 中移除 `--state <path>` 并告警，避免 agent-browser 因缺失文件报错。
+
+## 后果
+
+- 正面：参数拼装与注册归类全部可离线单测；bin 保持轻薄；集成测试用假脚本即可断言 argv 与退出码。
+- 负面：显式 `--state` 的 session 记为 disabled 而非 managed（选择安全默认：不向自定义 state 的浏览器注入）；顶层 `--help` 被 abw 自己消费，查看 agent-browser 帮助需使用具体子命令的 `--help`。

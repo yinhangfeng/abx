@@ -1,39 +1,189 @@
 //! `abw`：agent-browser 的 wrapper。默认先同步 cookie 再注入 `--state`，可关闭。
 //!
-//! M0 阶段仅提供参数骨架与 `--help` / `--version`；参数注入与进程转发在 M3 实现。
+//! 纯逻辑（参数解析、拼装与 session 归类）在 `abx_core::wrapper`；这里只做配置加载、
+//! 刷新 state、写注册表与 spawn agent-browser。
 
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
-use clap::{CommandFactory, Parser};
+use abx::agent_browser::AgentBrowser;
+use abx::config::LoadedConfig;
+use abx::registry::RegistryStore;
+use abx_core::paths::Paths;
+use abx_core::wrapper::{
+    LaunchMode, Plan, PlanInput, WrapperArgs, build_plan, is_truthy, parse_args,
+};
 
-/// abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）。
-#[derive(Debug, Parser)]
-#[command(
-    name = "abw",
-    version,
-    about = "agent-browser wrapper: syncs cookies from agentcookie and injects --state by default",
-    disable_help_flag = false
-)]
-struct Cli {
-    /// 关闭 cookie 同步：不刷新 state、不注入 --state，并让该 session 不被 watcher 注入。
-    #[arg(long)]
-    no_cookie_sync: bool,
-    /// 连接 Mac 上的 Chrome：展开为 `--cdp <PORT> --pin-tab`（默认端口 9222 或 `ABX_REMOTE_PORT`）。
-    #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "")]
-    remote: Option<String>,
-    /// 其余参数原样透传给 agent-browser。
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    args: Vec<String>,
-}
+const HELP: &str = "\
+abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）
+
+用法:
+  abw [选项] [--] <agent-browser 参数...>
+
+选项:
+  --no-cookie-sync          关闭 cookie 同步：不刷新 state、不注入 --state，
+                            并在注册表把该 session 标记为 disabled（watcher 不碰）
+                            也可用环境变量 ABX_NO_COOKIE_SYNC=1
+  --strict-cookie-sync      state 同步失败时中止（默认只告警并继续启动）
+  --remote [PORT|HOST:PORT] 连接 Mac Chrome：展开为 --cdp <PORT> --pin-tab
+                            （默认端口取配置 remote.port / ABX_REMOTE_PORT / 9222）
+  -h, --help                显示本帮助
+  -V, --version             显示 abw 版本
+
+其余参数（包括 --session、--state、--cdp、--auto-connect、--help 等）原样透传给
+agent-browser；`--` 之后的内容一律透传。
+";
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    if cli.args.is_empty() {
-        let mut cmd = Cli::command();
-        let _ = cmd.print_help();
-        println!();
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() {
+        print!("{HELP}");
         return ExitCode::from(2);
     }
-    eprintln!("abw: agent-browser wrapper 尚未实现（当前为 M0 工程脚手架）");
-    ExitCode::from(1)
+    if argv.len() == 1 {
+        match argv[0].as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            "-V" | "--version" => {
+                println!("abw {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
+    }
+    let parsed = match parse_args(&argv) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("abw: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if parsed.pass.is_empty() {
+        eprint!("{HELP}");
+        return ExitCode::from(2);
+    }
+    let loaded = load_config_lenient();
+    let browser = match AgentBrowser::resolve(&loaded) {
+        Ok(browser) => browser,
+        Err(err) => {
+            eprintln!("abw: {err:#}");
+            eprintln!(
+                "提示：安装 agent-browser（npm i -g agent-browser），或设置 ABX_AGENT_BROWSER 指向真实可执行文件"
+            );
+            return ExitCode::from(127);
+        }
+    };
+    let plan = make_plan(&loaded, &parsed);
+    let mut plan = plan;
+    if plan.refresh_state {
+        match abx::sync::sync(&abx::sync::SyncOptions::from_loaded(&loaded, false)) {
+            Ok(_) => {}
+            Err(err) => {
+                if parsed.strict_cookie_sync {
+                    eprintln!("abw: 刷新 cookie state 失败: {err:#}");
+                    return ExitCode::from(1);
+                }
+                eprintln!("abw: 警告：刷新 cookie state 失败（继续启动）: {err:#}");
+            }
+        }
+    }
+    if plan.inject_state && !loaded.state_path().exists() {
+        if let Some(pos) = plan.argv.iter().position(|arg| arg == "--state") {
+            plan.argv.drain(pos..pos + 2);
+        }
+        plan.inject_state = false;
+        eprintln!(
+            "abw: 警告：state 文件不存在（{}），本次不注入 --state；请先运行 abx sync",
+            loaded.state_path().display()
+        );
+    }
+    if plan.register && !plan.info_only {
+        if let Some(session) = &plan.session {
+            update_registry(&loaded, session, plan.mode);
+        }
+    }
+    run_browser(&browser, &plan)
+}
+
+fn load_config_lenient() -> LoadedConfig {
+    match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("abw: 警告：配置加载失败（{err:#}），使用默认配置");
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+            LoadedConfig {
+                config: abx_core::config::Config::default(),
+                paths: Paths::resolve(&home, |_| None),
+                rules: abx_core::config::DomainRules::default(),
+                max_cookies: abx_core::config::DEFAULT_COOKIE_MAX,
+            }
+        }
+    }
+}
+
+fn make_plan(loaded: &LoadedConfig, parsed: &WrapperArgs) -> Plan {
+    let env_no_cookie_sync = std::env::var("ABX_NO_COOKIE_SYNC").is_ok_and(|v| is_truthy(&v));
+    let env_state_set = std::env::var_os("AGENT_BROWSER_STATE").is_some_and(|v| !v.is_empty());
+    let env_session = std::env::var("AGENT_BROWSER_SESSION").ok();
+    let state_path = loaded.state_path().to_string_lossy().into_owned();
+    let input = PlanInput {
+        args: parsed,
+        env_no_cookie_sync,
+        env_state_set,
+        env_session: env_session.as_deref(),
+        state_path: &state_path,
+        remote_port: loaded.config.remote.port,
+    };
+    build_plan(&input)
+}
+
+fn update_registry(loaded: &LoadedConfig, session: &str, mode: LaunchMode) {
+    let store = RegistryStore::new(loaded.paths.registry_path());
+    let mut registry = match store.load() {
+        Ok(registry) => registry,
+        Err(err) => {
+            eprintln!("abw: 警告：读取 session 注册表失败（忽略）: {err:#}");
+            return;
+        }
+    };
+    let (kind, cookie_sync) = mode.registry_entry();
+    let now = u64::try_from(abx::sync::unix_now()).unwrap_or(0);
+    registry.set(session, kind, cookie_sync, now);
+    if let Err(err) = store.save(&registry) {
+        eprintln!("abw: 警告：写入 session 注册表失败（忽略）: {err:#}");
+    }
+}
+
+fn run_browser(browser: &AgentBrowser, plan: &Plan) -> ExitCode {
+    let status = Command::new(browser.path())
+        .args(&plan.argv)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+    match status {
+        Ok(status) => ExitCode::from(exit_code_of(status)),
+        Err(err) => {
+            eprintln!("abw: 启动 agent-browser 失败（{}）: {err}", browser.path().display());
+            let code = if err.kind() == std::io::ErrorKind::NotFound { 127 } else { 1 };
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn exit_code_of(status: ExitStatus) -> u8 {
+    if let Some(code) = status.code() {
+        return u8::try_from(code).unwrap_or(if code < 0 { 1 } else { 255 });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return u8::try_from(signal.saturating_add(128)).unwrap_or(1);
+        }
+    }
+    1
 }

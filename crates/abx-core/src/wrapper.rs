@@ -1,0 +1,595 @@
+//! `abw`（agent-browser wrapper）的参数解析与参数拼装（纯逻辑，无 IO）。
+
+use std::fmt;
+
+use thiserror::Error;
+
+use crate::net::HostPort;
+use crate::registry::SessionKind;
+
+/// `--no-cookie-sync` 长选项。
+pub const FLAG_NO_COOKIE_SYNC: &str = "--no-cookie-sync";
+/// `--strict-cookie-sync` 长选项。
+pub const FLAG_STRICT_COOKIE_SYNC: &str = "--strict-cookie-sync";
+/// `--remote` 长选项。
+pub const FLAG_REMOTE: &str = "--remote";
+/// agent-browser 的显式 state 选项。
+pub const FLAG_STATE: &str = "--state";
+/// agent-browser 的 CDP 选项。
+pub const FLAG_CDP: &str = "--cdp";
+/// agent-browser 的自动连接选项。
+pub const FLAG_AUTO_CONNECT: &str = "--auto-connect";
+/// agent-browser 的 session 选项。
+pub const FLAG_SESSION: &str = "--session";
+
+/// 解析 `abw` 参数时的错误（CLI 以退出码 2 处理）。
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum WrapperError {
+    /// `--remote` 的取值非法。
+    #[error("无效的 --remote 取值 `{0}`（需要端口号、host:port，或省略以使用默认端口）")]
+    InvalidRemote(String),
+}
+
+/// `--remote` 的取值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteSpec {
+    /// 裸 `--remote`：使用默认端口。
+    Default,
+    /// 纯端口号：`--remote 9222`。
+    Port(u16),
+    /// `host:port`：`--remote 127.0.0.1:9222`。
+    HostPort(HostPort),
+}
+
+impl RemoteSpec {
+    /// 展开为传给 agent-browser 的参数（`--cdp <value> --pin-tab`）。
+    ///
+    /// `host:port` 展开为 `http://host:port`（agent-browser 的 `--cdp` 不接受裸 `host:port`）。
+    #[must_use]
+    pub fn expand(&self, default_port: u16) -> Vec<String> {
+        let cdp = match self {
+            Self::Default => default_port.to_string(),
+            Self::Port(port) => port.to_string(),
+            Self::HostPort(hp) => format!("http://{hp}"),
+        };
+        vec![FLAG_CDP.to_string(), cdp, "--pin-tab".to_string()]
+    }
+}
+
+/// 解析后的 `abw` 参数：wrapper 自身选项与要透传给 agent-browser 的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WrapperArgs {
+    /// 是否出现 `--no-cookie-sync`。
+    pub no_cookie_sync: bool,
+    /// 是否出现 `--strict-cookie-sync`。
+    pub strict_cookie_sync: bool,
+    /// `--remote` 的取值（未出现为 `None`）。
+    pub remote: Option<RemoteSpec>,
+    /// 透传给 agent-browser 的参数（已去掉 `--` 分隔符）。
+    pub pass: Vec<String>,
+}
+
+/// 手工解析 `abw` 参数（不用 clap，因为 `--remote` 的取值可选且需区分 `open` 这类子命令）。
+///
+/// 规则：
+/// - `--` 之后的所有参数原样透传；
+/// - `--no-cookie-sync`、`--strict-cookie-sync`、`--remote[=value]` 被 abw 消费；
+/// - `--remote` 后紧跟的 token 只有看起来像端口（纯数字）或 `host:port` 时才作为取值，
+///   否则视为裸 `--remote` 并把该 token 留给 agent-browser；
+/// - 其余参数保持顺序透传。
+///
+/// # Errors
+///
+/// `--remote` 的取值非法时返回 [`WrapperError::InvalidRemote`]。
+pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
+    let mut parsed = WrapperArgs::default();
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if arg == "--" {
+            // 保留 `--` 分隔符，确保后续以 `-` 开头的参数在 agent-browser 侧仍被当作位置参数
+            if i + 1 < argv.len() {
+                parsed.pass.extend(argv[i..].iter().cloned());
+            }
+            break;
+        }
+        if arg == FLAG_NO_COOKIE_SYNC {
+            parsed.no_cookie_sync = true;
+        } else if arg == FLAG_STRICT_COOKIE_SYNC {
+            parsed.strict_cookie_sync = true;
+        } else if arg == FLAG_REMOTE {
+            if let Some(next) = argv.get(i + 1) {
+                if looks_like_remote_spec(next) {
+                    parsed.remote = Some(parse_remote(next)?);
+                    i += 2;
+                    continue;
+                }
+            }
+            parsed.remote = Some(RemoteSpec::Default);
+        } else if let Some(value) = arg.strip_prefix("--remote=") {
+            parsed.remote =
+                Some(if value.is_empty() { RemoteSpec::Default } else { parse_remote(value)? });
+        } else {
+            parsed.pass.push(argv[i].clone());
+        }
+        i += 1;
+    }
+    Ok(parsed)
+}
+
+fn looks_like_remote_spec(token: &str) -> bool {
+    if token.is_empty() || token.starts_with('-') {
+        return false;
+    }
+    if token.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // 只接受 host:port / [ipv6]:port 形式（HostPort::parse 也接受裸端口，但裸数字已在上面处理）
+    token.contains(':') && HostPort::parse(token).is_ok()
+}
+
+fn parse_remote(value: &str) -> Result<RemoteSpec, WrapperError> {
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return value
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .map(RemoteSpec::Port)
+            .ok_or_else(|| WrapperError::InvalidRemote(value.to_string()));
+    }
+    match HostPort::parse(value) {
+        Ok(hp) if hp.port != 0 && value.contains(':') && !hp.host.is_empty() => {
+            Ok(RemoteSpec::HostPort(hp))
+        }
+        _ => Err(WrapperError::InvalidRemote(value.to_string())),
+    }
+}
+
+/// 透传参数里（`--` 之前）是否含指定 flag（支持 `--flag value` 与 `--flag=value`）。
+#[must_use]
+pub fn has_flag(pass: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    before_double_dash(pass).any(|arg| arg == flag || arg.starts_with(&prefix))
+}
+
+fn flag_values<'a>(pass: &'a [String], flag: &str) -> Vec<&'a str> {
+    let prefix = format!("{flag}=");
+    let mut out = Vec::new();
+    let mut iter = before_double_dash(pass).peekable();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            if let Some(value) = iter.peek() {
+                out.push(value.as_str());
+            }
+        } else if let Some(value) = arg.strip_prefix(&prefix) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+fn before_double_dash(pass: &[String]) -> impl Iterator<Item = &String> {
+    pass.iter().take_while(|arg| arg.as_str() != "--")
+}
+
+/// 是否为纯信息命令（`-h` / `--help` / `-V` / `--version`，只看 `--` 之前）。
+#[must_use]
+pub fn is_info_command(pass: &[String]) -> bool {
+    before_double_dash(pass).any(|arg| matches!(arg.as_str(), "-h" | "--help" | "-V" | "--version"))
+}
+
+/// 解析 session 名：`--session <name>`（或 `--session=<name>`）> `AGENT_BROWSER_SESSION`。
+///
+/// 都拿不到时返回 `None`（默认 session 名无法确定：只注入不注册）。
+#[must_use]
+pub fn resolve_session_name(pass: &[String], env_session: Option<&str>) -> Option<String> {
+    for value in flag_values(pass, FLAG_SESSION) {
+        if !value.is_empty() && value != "--" {
+            return Some(value.to_string());
+        }
+    }
+    env_session.filter(|value| !value.is_empty()).map(str::to_string)
+}
+
+/// 一次 `abw` 调用的 session 归类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// 默认：managed + cookieSync=true，watcher 会注入。
+    Managed,
+    /// `--no-cookie-sync` / 显式 `--state`：managed + cookieSync=false，watcher 不碰。
+    Disabled,
+    /// `--remote` / `--cdp` / `--auto-connect`：external，永不注入。
+    External,
+}
+
+impl LaunchMode {
+    /// 对应的注册表 `(kind, cookieSync)`。
+    #[must_use]
+    pub fn registry_entry(self) -> (SessionKind, bool) {
+        match self {
+            Self::Managed => (SessionKind::Managed, true),
+            Self::Disabled => (SessionKind::Managed, false),
+            Self::External => (SessionKind::External, false),
+        }
+    }
+}
+
+impl fmt::Display for LaunchMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Managed => "managed",
+            Self::Disabled => "disabled",
+            Self::External => "external",
+        })
+    }
+}
+
+/// 拼装最终传给 agent-browser 的参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Plan 是启动计划的数据载体，布尔开关彼此独立且由单测覆盖"
+)]
+pub struct Plan {
+    /// 最终传给 agent-browser 的完整 argv。
+    pub argv: Vec<String>,
+    /// 是否应先刷新 state（默认路径为 true）。
+    pub refresh_state: bool,
+    /// 是否插入了 `--state <statePath>`。
+    pub inject_state: bool,
+    /// 该 session 的归类。
+    pub mode: LaunchMode,
+    /// 是否应写注册表（纯信息命令或无法确定 session 名时为 false）。
+    pub register: bool,
+    /// 是否为纯信息命令（`--help` / `--version` 等）。
+    pub info_only: bool,
+    /// 解析出的 session 名。
+    pub session: Option<String>,
+}
+
+/// `build_plan` 的输入（由调用方从环境变量与配置收集）。
+#[derive(Debug, Clone)]
+pub struct PlanInput<'a> {
+    /// 解析后的 abw 参数。
+    pub args: &'a WrapperArgs,
+    /// `ABX_NO_COOKIE_SYNC` 是否为真值。
+    pub env_no_cookie_sync: bool,
+    /// `AGENT_BROWSER_STATE` 是否已设置为非空值。
+    pub env_state_set: bool,
+    /// `AGENT_BROWSER_SESSION` 的值。
+    pub env_session: Option<&'a str>,
+    /// 生效的 storageState 路径（用于 `--state`）。
+    pub state_path: &'a str,
+    /// 裸 `--remote` 使用的默认端口（配置 `remote.port` / `ABX_REMOTE_PORT` / 9222）。
+    pub remote_port: u16,
+}
+
+/// 根据 abw 参数与生效选项拼装最终启动计划。
+#[must_use]
+pub fn build_plan(input: &PlanInput<'_>) -> Plan {
+    let pass = &input.args.pass;
+    let session = resolve_session_name(pass, input.env_session);
+    if is_info_command(pass) {
+        return Plan {
+            argv: pass.clone(),
+            refresh_state: false,
+            inject_state: false,
+            mode: LaunchMode::Managed,
+            register: false,
+            info_only: true,
+            session: None,
+        };
+    }
+    let register = session.is_some();
+    // 1) --remote 或显式 --cdp/--auto-connect：external，不注入、不刷新
+    if let Some(remote) = &input.args.remote {
+        let mut argv = remote.expand(input.remote_port);
+        argv.extend(pass.iter().cloned());
+        return Plan {
+            argv,
+            refresh_state: false,
+            inject_state: false,
+            mode: LaunchMode::External,
+            register,
+            info_only: false,
+            session,
+        };
+    }
+    if has_flag(pass, FLAG_CDP) || has_flag(pass, FLAG_AUTO_CONNECT) {
+        return Plan {
+            argv: pass.clone(),
+            refresh_state: false,
+            inject_state: false,
+            mode: LaunchMode::External,
+            register,
+            info_only: false,
+            session,
+        };
+    }
+    // 2) --no-cookie-sync / ABX_NO_COOKIE_SYNC=1：disabled，不注入、不刷新
+    if input.args.no_cookie_sync || input.env_no_cookie_sync {
+        return Plan {
+            argv: pass.clone(),
+            refresh_state: false,
+            inject_state: false,
+            mode: LaunchMode::Disabled,
+            register,
+            info_only: false,
+            session,
+        };
+    }
+    // 3) 用户显式 state：不覆盖、不刷新，也不让 watcher 注入
+    if input.env_state_set || has_flag(pass, FLAG_STATE) {
+        return Plan {
+            argv: pass.clone(),
+            refresh_state: false,
+            inject_state: false,
+            mode: LaunchMode::Disabled,
+            register,
+            info_only: false,
+            session,
+        };
+    }
+    // 4) 默认：刷新 state 并在最前面插入 --state <path>
+    let mut argv = Vec::with_capacity(pass.len() + 2);
+    argv.push(FLAG_STATE.to_string());
+    argv.push(input.state_path.to_string());
+    argv.extend(pass.iter().cloned());
+    Plan {
+        argv,
+        refresh_state: true,
+        inject_state: true,
+        mode: LaunchMode::Managed,
+        register,
+        info_only: false,
+        session,
+    }
+}
+
+/// 环境变量的常见真值判断（`1` / `true` / `yes` / `on`，忽略大小写与空白）。
+#[must_use]
+pub fn is_truthy(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn input<'a>(wrapper: &'a WrapperArgs, state_path: &'a str) -> PlanInput<'a> {
+        PlanInput {
+            args: wrapper,
+            env_no_cookie_sync: false,
+            env_state_set: false,
+            env_session: None,
+            state_path,
+            remote_port: 9222,
+        }
+    }
+
+    #[test]
+    fn default_plan_injects_state_first_and_registers_managed() {
+        let parsed =
+            parse_args(&args(&["--session", "s1", "open", "https://example.com"])).unwrap();
+        let plan = build_plan(&input(&parsed, "/tmp/state.json"));
+        assert_eq!(
+            plan.argv,
+            args(&["--state", "/tmp/state.json", "--session", "s1", "open", "https://example.com"])
+        );
+        assert!(plan.refresh_state);
+        assert!(plan.inject_state);
+        assert_eq!(plan.mode, LaunchMode::Managed);
+        assert!(plan.register);
+        assert!(!plan.info_only);
+        assert_eq!(plan.session.as_deref(), Some("s1"));
+        assert_eq!(LaunchMode::Managed.registry_entry(), (SessionKind::Managed, true));
+    }
+
+    #[test]
+    fn missing_session_only_injects_without_registering() {
+        let parsed = parse_args(&args(&["open", "https://example.com"])).unwrap();
+        let plan = build_plan(&input(&parsed, "/s.json"));
+        assert!(plan.inject_state);
+        assert!(!plan.register);
+        assert!(plan.session.is_none());
+    }
+
+    #[test]
+    fn session_name_precedence_flag_over_env_and_supports_equals() {
+        let pass = args(&["--session=flag", "open"]);
+        assert_eq!(resolve_session_name(&pass, Some("env")), Some("flag".to_string()));
+        let pass2 = args(&["--session", "flag", "open"]);
+        assert_eq!(resolve_session_name(&pass2, Some("env")), Some("flag".to_string()));
+        let pass3 = args(&["open"]);
+        assert_eq!(resolve_session_name(&pass3, Some("env")), Some("env".to_string()));
+        assert_eq!(resolve_session_name(&pass3, Some("")), None);
+        // `--` 之后的 --session 不算
+        let pass4 = args(&["--", "--session", "after"]);
+        assert_eq!(resolve_session_name(&pass4, None), None);
+    }
+
+    #[test]
+    fn no_cookie_sync_flag_and_env_disable_injection() {
+        let parsed = parse_args(&args(&["--no-cookie-sync", "--session", "s", "open"])).unwrap();
+        let plan = build_plan(&input(&parsed, "/s.json"));
+        assert_eq!(plan.argv, args(&["--session", "s", "open"]));
+        assert!(!plan.refresh_state);
+        assert!(!plan.inject_state);
+        assert_eq!(plan.mode, LaunchMode::Disabled);
+        assert!(plan.register);
+        assert_eq!(LaunchMode::Disabled.registry_entry(), (SessionKind::Managed, false));
+
+        let parsed = parse_args(&args(&["--session", "s", "open"])).unwrap();
+        let mut inp = input(&parsed, "/s.json");
+        inp.env_no_cookie_sync = true;
+        let plan = build_plan(&inp);
+        assert_eq!(plan.mode, LaunchMode::Disabled);
+        assert!(!plan.inject_state);
+    }
+
+    #[test]
+    fn strict_flag_is_consumed_by_wrapper_and_not_forwarded() {
+        let parsed = parse_args(&args(&["--strict-cookie-sync", "open"])).unwrap();
+        assert!(parsed.strict_cookie_sync);
+        assert_eq!(parsed.pass, args(&["open"]));
+    }
+
+    #[test]
+    fn explicit_state_is_not_overridden_or_refreshed() {
+        let parsed = parse_args(&args(&["--state", "/mine.json", "open"])).unwrap();
+        let plan = build_plan(&input(&parsed, "/abx.json"));
+        assert_eq!(plan.argv, args(&["--state", "/mine.json", "open"]));
+        assert!(!plan.refresh_state);
+        assert!(!plan.inject_state);
+        assert_eq!(plan.mode, LaunchMode::Disabled);
+
+        let parsed = parse_args(&args(&["--state=/mine.json", "open"])).unwrap();
+        let plan = build_plan(&input(&parsed, "/abx.json"));
+        assert_eq!(plan.argv, args(&["--state=/mine.json", "open"]));
+        assert!(!plan.refresh_state);
+
+        let parsed = parse_args(&args(&["--session", "s", "open"])).unwrap();
+        let mut inp = input(&parsed, "/abx.json");
+        inp.env_state_set = true;
+        let plan = build_plan(&inp);
+        assert_eq!(plan.argv, args(&["--session", "s", "open"]));
+        assert_eq!(plan.mode, LaunchMode::Disabled);
+        assert!(!plan.refresh_state);
+    }
+
+    #[test]
+    fn cdp_or_auto_connect_marks_external() {
+        for raw in [
+            vec!["--session", "s", "--cdp", "9222", "open"],
+            vec!["--session", "s", "--cdp=http://127.0.0.1:9222", "open"],
+            vec!["--session", "s", "--auto-connect", "open"],
+        ] {
+            let parsed = parse_args(&args(&raw)).unwrap();
+            let plan = build_plan(&input(&parsed, "/s.json"));
+            assert_eq!(plan.argv, args(&raw));
+            assert!(!plan.refresh_state);
+            assert!(!plan.inject_state);
+            assert_eq!(plan.mode, LaunchMode::External);
+            assert!(plan.register);
+            assert_eq!(plan.session.as_deref(), Some("s"));
+            assert_eq!(LaunchMode::External.registry_entry(), (SessionKind::External, false));
+        }
+    }
+
+    #[test]
+    fn remote_expands_to_cdp_and_pin_tab_without_state() {
+        let parsed =
+            parse_args(&args(&["--remote", "--session", "s", "open", "https://x"])).unwrap();
+        assert_eq!(parsed.remote, Some(RemoteSpec::Default));
+        let plan = build_plan(&input(&parsed, "/s.json"));
+        assert_eq!(
+            plan.argv,
+            args(&["--cdp", "9222", "--pin-tab", "--session", "s", "open", "https://x"])
+        );
+        assert_eq!(plan.mode, LaunchMode::External);
+        assert!(!plan.inject_state);
+        assert!(!plan.refresh_state);
+
+        let parsed = parse_args(&args(&["--remote", "9333", "open"])).unwrap();
+        assert_eq!(parsed.remote, Some(RemoteSpec::Port(9333)));
+        assert_eq!(parsed.pass, args(&["open"]));
+        let plan = build_plan(&input(&parsed, "/s.json"));
+        assert_eq!(plan.argv, args(&["--cdp", "9333", "--pin-tab", "open"]));
+
+        let parsed = parse_args(&args(&["--remote=9444", "open"])).unwrap();
+        assert_eq!(parsed.remote, Some(RemoteSpec::Port(9444)));
+
+        let parsed = parse_args(&args(&["--remote", "127.0.0.1:9555", "open"])).unwrap();
+        assert_eq!(
+            parsed.remote,
+            Some(RemoteSpec::HostPort(HostPort { host: "127.0.0.1".into(), port: 9555 }))
+        );
+        let plan = build_plan(&input(&parsed, "/s.json"));
+        assert_eq!(plan.argv, args(&["--cdp", "http://127.0.0.1:9555", "--pin-tab", "open"]));
+    }
+
+    #[test]
+    fn bare_remote_before_subcommand_does_not_swallow_subcommand() {
+        let parsed = parse_args(&args(&["--remote", "open", "https://x"])).unwrap();
+        assert_eq!(parsed.remote, Some(RemoteSpec::Default));
+        assert_eq!(parsed.pass, args(&["open", "https://x"]));
+
+        let parsed = parse_args(&args(&["--remote", "--no-cookie-sync", "open"])).unwrap();
+        assert_eq!(parsed.remote, Some(RemoteSpec::Default));
+        assert!(parsed.no_cookie_sync);
+        assert_eq!(parsed.pass, args(&["open"]));
+
+        // 默认端口来自配置
+        let mut inp = input(&parsed, "/s.json");
+        inp.remote_port = 9777;
+        let plan = build_plan(&inp);
+        assert_eq!(plan.argv[0..3], args(&["--cdp", "9777", "--pin-tab"]));
+    }
+
+    #[test]
+    fn invalid_remote_values_are_rejected() {
+        assert!(parse_args(&args(&["--remote", "99999", "open"])).is_err());
+        assert!(parse_args(&args(&["--remote=0", "open"])).is_err());
+        assert!(parse_args(&args(&["--remote=abc:def", "open"])).is_err());
+        // 非法但不是 spec-like 的 token 被当作子命令透传（不会误报错）
+        let parsed = parse_args(&args(&["--remote", "abc", "open"])).unwrap();
+        assert_eq!(parsed.remote, Some(RemoteSpec::Default));
+        assert_eq!(parsed.pass, args(&["abc", "open"]));
+    }
+
+    #[test]
+    fn double_dash_forces_passthrough() {
+        let parsed =
+            parse_args(&args(&["--no-cookie-sync", "--", "--no-cookie-sync", "--remote", "x"]))
+                .unwrap();
+        assert!(parsed.no_cookie_sync);
+        assert_eq!(parsed.remote, None);
+        assert_eq!(parsed.pass, args(&["--", "--no-cookie-sync", "--remote", "x"]));
+        let parsed =
+            parse_args(&args(&["--", "--no-cookie-sync", "--remote", "--state", "x"])).unwrap();
+        assert!(!parsed.no_cookie_sync);
+        assert_eq!(parsed.remote, None);
+        assert_eq!(parsed.pass, args(&["--", "--no-cookie-sync", "--remote", "--state", "x"]));
+    }
+
+    #[test]
+    fn info_commands_are_pure_passthrough() {
+        for raw in
+            [vec!["--help"], vec!["-h"], vec!["--version"], vec!["-V"], vec!["open", "--help"]]
+        {
+            let parsed = parse_args(&args(&raw)).unwrap();
+            let plan = build_plan(&input(&parsed, "/s.json"));
+            assert!(plan.info_only, "{raw:?}");
+            assert_eq!(plan.argv, args(&raw));
+            assert!(!plan.refresh_state);
+            assert!(!plan.inject_state);
+            assert!(!plan.register);
+            assert!(plan.session.is_none());
+        }
+        // `--` 之后的 --help 不算信息命令
+        let parsed = parse_args(&args(&["echo", "--", "--help"])).unwrap();
+        assert!(!is_info_command(&parsed.pass));
+    }
+
+    #[test]
+    fn remote_wins_over_no_cookie_sync() {
+        let parsed =
+            parse_args(&args(&["--remote", "--no-cookie-sync", "--session", "s", "open"])).unwrap();
+        let plan = build_plan(&input(&parsed, "/s.json"));
+        assert_eq!(plan.mode, LaunchMode::External);
+    }
+
+    #[test]
+    fn truthy_parsing() {
+        for v in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(is_truthy(v), "{v}");
+        }
+        for v in ["", "0", "false", "no"] {
+            assert!(!is_truthy(v), "{v}");
+        }
+    }
+}

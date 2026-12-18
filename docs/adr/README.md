@@ -7,3 +7,4 @@
 | [0001](0001-workspace-and-distribution.md) | Rust workspace 结构、工具链 harness 与 npm 优先分发 | 已接受 |
 | [0002](0002-m1-config-sync-relay.md) | M1：配置模型、sidecar 读取与 storageState 生成、`abx relay` | 已接受 |
 | [0003](0003-m2-cdp-inject-watch.md) | M2：CDP 注入、session 注册表、`abx inject` 与 `abx watch` | 已接受 |
+| [0004](0004-m3-abw-wrapper.md) | M3：`abw` wrapper 参数解析与 session 注册 | 已接受 |
