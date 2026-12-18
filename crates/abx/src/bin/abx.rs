@@ -1,9 +1,15 @@
 //! `abx` 主命令：初始化、同步、watch、relay、remote 隧道、agentcookie 包装、skill 安装与诊断。
 //!
-//! M1 已实现 `sync` 与 `relay`；其余子命令仍为命令行骨架，在后续里程碑实现。
+//! 已实现 `sync`、`relay`、`inject`、`watch`；其余子命令仍为命令行骨架，在后续里程碑实现。
 
 use std::process::ExitCode;
 
+use abx::agent_browser::AgentBrowser;
+use abx::cdp::CdpInjector;
+use abx::config::LoadedConfig;
+use abx::inject::{
+    InjectReport, inject_all_managed, inject_cdp_endpoint, inject_session, load_state_cookies,
+};
 use abx_core::parse_host_port;
 use anyhow::Error;
 use clap::{CommandFactory, Parser, Subcommand};
@@ -181,20 +187,25 @@ fn main() -> ExitCode {
     match command {
         Command::Sync { force, json } => cmd_sync(force, json),
         Command::Relay { listen, target } => cmd_relay(listen, target),
+        Command::Watch { interval, dry_run, json } => cmd_watch(interval, dry_run, json),
+        Command::Inject { session, cdp, all_managed, no_sync, json } => {
+            cmd_inject(session, cdp, all_managed, no_sync, json)
+        }
         other => {
             let name = match &other {
                 Command::Init { .. } => "init",
                 Command::Uninstall { .. } => "uninstall",
-                Command::Watch { .. } => "watch",
-                Command::Inject { .. } => "inject",
                 Command::Remote { .. } => "remote",
                 Command::Agentcookie { .. } => "agentcookie",
                 Command::Skill { .. } => "skill",
                 Command::Doctor { .. } => "doctor",
                 Command::Status { .. } => "status",
-                Command::Sync { .. } | Command::Relay { .. } => unreachable!(),
+                Command::Sync { .. }
+                | Command::Relay { .. }
+                | Command::Watch { .. }
+                | Command::Inject { .. } => unreachable!(),
             };
-            eprintln!("abx: `{name}` 尚未实现（M1 仅实现 sync 与 relay）");
+            eprintln!("abx: `{name}` 尚未实现（M2 已实现 sync、relay、inject 与 watch）");
             ExitCode::from(1)
         }
     }
@@ -281,5 +292,125 @@ fn cmd_relay(listen: Option<String>, target: Option<String>) -> ExitCode {
             eprintln!("abx relay: {err:#}");
             ExitCode::from(1)
         }
+    }
+}
+
+fn async_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("初始化异步运行时失败: {err}"))
+}
+
+fn cmd_inject(
+    session: Option<String>,
+    cdp: Option<String>,
+    all_managed: bool,
+    no_sync: bool,
+    json: bool,
+) -> ExitCode {
+    let targets =
+        usize::from(session.is_some()) + usize::from(cdp.is_some()) + usize::from(all_managed);
+    if targets != 1 {
+        eprintln!("abx inject: 必须且只能指定 --session、--cdp、--all-managed 之一");
+        return ExitCode::from(2);
+    }
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(json, &err),
+    };
+    let runtime = match async_runtime() {
+        Ok(runtime) => runtime,
+        Err(message) => {
+            return report_error(json, &anyhow::anyhow!(message));
+        }
+    };
+    runtime.block_on(async move {
+        let injector = CdpInjector;
+        if let Some(cdp) = cdp {
+            let cookies = match load_state_cookies(&loaded, no_sync) {
+                Ok(cookies) => cookies,
+                Err(err) => return report_error(json, &err),
+            };
+            let mut report = InjectReport::default();
+            inject_cdp_endpoint(&cdp, &cookies, &injector, &mut report).await;
+            return finish_inject(&report, json);
+        }
+        let querier = match AgentBrowser::resolve(&loaded) {
+            Ok(querier) => querier,
+            Err(err) => return report_error(json, &err),
+        };
+        if let Some(session) = session {
+            let cookies = match load_state_cookies(&loaded, no_sync) {
+                Ok(cookies) => cookies,
+                Err(err) => return report_error(json, &err),
+            };
+            let mut report = InjectReport::default();
+            inject_session(&querier, &session, &cookies, &injector, &mut report).await;
+            return finish_inject(&report, json);
+        }
+        match inject_all_managed(&loaded, no_sync, &querier, &injector).await {
+            Ok(report) => finish_inject(&report, json),
+            Err(err) => report_error(json, &err),
+        }
+    })
+}
+
+fn finish_inject(report: &InjectReport, json: bool) -> ExitCode {
+    let ok = report.errors.is_empty();
+    if json {
+        let envelope = serde_json::json!({ "ok": ok, "data": report });
+        println!("{envelope}");
+    } else {
+        for entry in &report.injected {
+            let session = entry
+                .session
+                .as_deref()
+                .map_or_else(|| "（手动端点）".to_string(), |s| format!("session `{s}`"));
+            println!(
+                "已注入 {session} → {}：{} 条 cookie（{} 块）",
+                entry.target, entry.cookies, entry.chunks
+            );
+        }
+        for skipped in &report.skipped {
+            println!("跳过 session `{}`（{}）", skipped.session, skipped.reason);
+        }
+        for error in &report.errors {
+            eprintln!("abx inject: [{}] {}", error.target, error.error);
+        }
+        if report.injected.is_empty() && report.skipped.is_empty() && report.errors.is_empty() {
+            println!("没有需要注入的 session");
+        }
+    }
+    if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+fn cmd_watch(interval: Option<u64>, dry_run: bool, json: bool) -> ExitCode {
+    let loaded: LoadedConfig = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(json, &err),
+    };
+    let interval_ms = interval.unwrap_or(loaded.config.watch.interval_ms);
+    let querier = match AgentBrowser::resolve(&loaded) {
+        Ok(querier) => querier,
+        Err(err) => return report_error(json, &err),
+    };
+    let runtime = match async_runtime() {
+        Ok(runtime) => runtime,
+        Err(message) => {
+            return report_error(json, &anyhow::anyhow!(message));
+        }
+    };
+    let injector = CdpInjector;
+    match runtime.block_on(abx::watch::run(
+        &loaded,
+        interval_ms,
+        dry_run,
+        json,
+        &querier,
+        &injector,
+    )) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => report_error(json, &err),
     }
 }

@@ -1,0 +1,243 @@
+//! 手动注入（`abx inject`）与批量注入共用的逻辑。
+
+use std::path::Path;
+
+use abx_core::registry::Registry;
+use abx_core::state::{BrowserState, StateCookie};
+use anyhow::{Context, Result, anyhow};
+use serde::Serialize;
+
+use crate::agent_browser::SessionQuerier;
+use crate::cdp::CookieInjector;
+use crate::config::LoadedConfig;
+use crate::registry::RegistryStore;
+use crate::sync::{SyncOptions, sync};
+
+/// 成功注入的一条目标记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InjectedEntry {
+    /// 注入目标（CDP WebSocket URL 或用户提供的端点）。
+    pub target: String,
+    /// 对应 session 名（`--cdp` 手动端点时为 `null`）。
+    pub session: Option<String>,
+    /// 提交的 cookie 条数。
+    pub cookies: usize,
+    /// 完成的块数。
+    pub chunks: usize,
+}
+
+/// 被跳过的一条注册项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedEntry {
+    /// session 名。
+    pub session: String,
+    /// 跳过原因（`disabled` / `external` / `inactive`）。
+    pub reason: String,
+}
+
+/// 一条失败或 CDP 返回的错误。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorEntry {
+    /// 目标标识（如 `session:foo`、`state`、`agent-browser`）。
+    pub target: String,
+    /// 错误信息。
+    pub error: String,
+}
+
+/// 注入报告（`--json` 的 `data`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InjectReport {
+    /// 成功注入的目标。
+    pub injected: Vec<InjectedEntry>,
+    /// 跳过的注册项。
+    pub skipped: Vec<SkippedEntry>,
+    /// 错误列表。
+    pub errors: Vec<ErrorEntry>,
+}
+
+impl InjectReport {
+    /// 是否没有任何注入且存在错误（CLI 用于决定退出码）。
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        !self.errors.is_empty() && self.injected.is_empty()
+    }
+}
+
+/// 读取当前 state 里的 cookie；`no_sync=false` 时先按 mtime 刷新 state。
+///
+/// # Errors
+///
+/// 同步失败、state 不存在或 JSON 无法解析时返回错误。
+pub fn load_state_cookies(loaded: &LoadedConfig, no_sync: bool) -> Result<Vec<StateCookie>> {
+    if !no_sync {
+        sync(&SyncOptions::from_loaded(loaded, false))?;
+    }
+    read_state_cookies(loaded.state_path())
+}
+
+/// 直接从 state 文件读取 cookie。
+///
+/// # Errors
+///
+/// state 文件不存在或 JSON 无法解析时返回错误。
+pub fn read_state_cookies(state_path: &Path) -> Result<Vec<StateCookie>> {
+    if !state_path.exists() {
+        return Err(anyhow!("state 不存在：{}（请先运行 abx sync）", state_path.display()));
+    }
+    let text = std::fs::read_to_string(state_path)
+        .with_context(|| format!("读取 state 失败: {}", state_path.display()))?;
+    let state: BrowserState = serde_json::from_str(&text)
+        .with_context(|| format!("解析 state JSON 失败: {}", state_path.display()))?;
+    Ok(state.cookies)
+}
+
+/// 向一个 session 注入：先取 `cdp-url`，再发 cookie；失败记入 `report.errors`，不抛错。
+pub async fn inject_session(
+    querier: &dyn SessionQuerier,
+    session: &str,
+    cookies: &[StateCookie],
+    injector: &dyn CookieInjector,
+    report: &mut InjectReport,
+) {
+    let target_label = format!("session:{session}");
+    let ws_url = match querier.cdp_url(session) {
+        Ok(url) => url,
+        Err(err) => {
+            report.errors.push(ErrorEntry { target: target_label, error: format!("{err:#}") });
+            return;
+        }
+    };
+    match injector.inject(&ws_url, cookies).await {
+        Ok(injection) => {
+            report.injected.push(InjectedEntry {
+                target: ws_url,
+                session: Some(session.to_string()),
+                cookies: injection.total,
+                chunks: injection.chunks,
+            });
+            for message in injection.errors {
+                report.errors.push(ErrorEntry { target: target_label.clone(), error: message });
+            }
+        }
+        Err(err) => {
+            report.errors.push(ErrorEntry { target: target_label, error: format!("{err:#}") });
+        }
+    }
+}
+
+/// 向任意 CDP 端点注入（`--cdp`）。
+pub async fn inject_cdp_endpoint(
+    cdp: &str,
+    cookies: &[StateCookie],
+    injector: &dyn CookieInjector,
+    report: &mut InjectReport,
+) {
+    match injector.inject(cdp, cookies).await {
+        Ok(injection) => {
+            report.injected.push(InjectedEntry {
+                target: cdp.to_string(),
+                session: None,
+                cookies: injection.total,
+                chunks: injection.chunks,
+            });
+            for message in injection.errors {
+                report.errors.push(ErrorEntry { target: cdp.to_string(), error: message });
+            }
+        }
+        Err(err) => {
+            report.errors.push(ErrorEntry { target: cdp.to_string(), error: format!("{err:#}") });
+        }
+    }
+}
+
+/// `inject_managed_sessions` 的输入参数。
+pub struct ManagedInjectOpts<'a> {
+    /// 当前活跃 session 列表（来自 `agent-browser session list`）。
+    pub active_sessions: &'a [String],
+    /// 待注入的 cookie。
+    pub cookies: &'a [StateCookie],
+    /// 查询 session 的 cdp-url。
+    pub querier: &'a dyn SessionQuerier,
+    /// 实际执行注入的注入器。
+    pub injector: &'a dyn CookieInjector,
+    /// 为 `true` 时只列出将注入的 session，不发 CDP。
+    pub dry_run: bool,
+}
+
+/// `inject_managed_sessions` 的输出。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagedInjectResult {
+    /// 被清理的不活跃注册项。
+    pub pruned: Vec<String>,
+    /// `dry_run` 时将被注入的 session 名。
+    pub would_inject: Vec<String>,
+}
+
+/// 对注册表中所有 managed session 注入一次：清理不活跃项，跳过 disabled / external。
+///
+/// 调用方负责持久化注册表（仅当 `pruned` 非空且不是 dry-run 时）。
+pub async fn inject_managed_sessions(
+    registry: &mut Registry,
+    opts: &ManagedInjectOpts<'_>,
+    report: &mut InjectReport,
+) -> ManagedInjectResult {
+    let pruned = registry.prune_inactive(opts.active_sessions);
+    let names: Vec<String> = registry.entries().map(|(name, _)| name.clone()).collect();
+    let mut result = ManagedInjectResult { pruned, would_inject: Vec::new() };
+    for active in opts.active_sessions {
+        if registry.get(active).is_none() {
+            report
+                .skipped
+                .push(SkippedEntry { session: active.clone(), reason: "unregistered".to_string() });
+        }
+    }
+    for name in names {
+        let Some(entry) = registry.get(&name).cloned() else {
+            continue;
+        };
+        if let Some(reason) = entry.skip_reason() {
+            report.skipped.push(SkippedEntry { session: name, reason: reason.to_string() });
+            continue;
+        }
+        if opts.dry_run {
+            result.would_inject.push(name);
+            continue;
+        }
+        inject_session(opts.querier, &name, opts.cookies, opts.injector, report).await;
+    }
+    result
+}
+
+/// 加载注册表并执行 `inject --all-managed`（不等待 sidecar 变化）。
+///
+/// # Errors
+///
+/// 读取 state / 注册表失败或列出活跃 session 失败时返回错误。
+pub async fn inject_all_managed(
+    loaded: &LoadedConfig,
+    no_sync: bool,
+    querier: &dyn SessionQuerier,
+    injector: &dyn CookieInjector,
+) -> Result<InjectReport> {
+    let cookies = load_state_cookies(loaded, no_sync)?;
+    let store = RegistryStore::new(loaded.paths.registry_path());
+    let mut registry = store.load()?;
+    let active = querier.list_sessions().context("列出 agent-browser 活跃 session 失败")?;
+    let mut report = InjectReport::default();
+    let opts = ManagedInjectOpts {
+        active_sessions: &active,
+        cookies: &cookies,
+        querier,
+        injector,
+        dry_run: false,
+    };
+    let result = inject_managed_sessions(&mut registry, &opts, &mut report).await;
+    if !result.pruned.is_empty() {
+        store.save(&registry)?;
+    }
+    Ok(report)
+}

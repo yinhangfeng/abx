@@ -268,3 +268,93 @@ fn relay_forwards_tcp_through_cli() {
     assert_eq!(&buf, b"ping");
     echo_thread.join().unwrap();
 }
+
+#[test]
+fn inject_requires_exactly_one_target() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).arg("inject").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("必须且只能指定"), "{stderr}");
+
+    let conflict = abx(home.path())
+        .args(["inject", "--session", "a", "--cdp", "ws://127.0.0.1:1/x"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+}
+
+#[test]
+fn inject_cdp_without_state_reports_json_error() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path())
+        .args(["inject", "--cdp", "ws://127.0.0.1:1/x", "--no-sync", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(json["ok"], false);
+    assert!(json["error"].as_str().unwrap().contains("state 不存在"));
+}
+
+#[cfg(unix)]
+#[test]
+fn inject_all_managed_honours_registry_and_agent_browser_script() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let sidecar = home.path().join(".agentcookie/cookies-plain.db");
+    create_sidecar(&sidecar, &[(".example.com", "sid", "abc", 1)]);
+    let sync_out = abx(home.path()).args(["sync", "--json"]).output().unwrap();
+    assert!(sync_out.status.success());
+
+    let cache_dir = home.path().join(".cache/abx");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(
+        cache_dir.join("sessions.json"),
+        r#"{"version":1,"sessions":{
+            "s1":{"cookieSync":true,"kind":"managed","updatedAt":1},
+            "off":{"cookieSync":false,"kind":"managed","updatedAt":1},
+            "ext":{"cookieSync":false,"kind":"external","updatedAt":1}
+        }}"#,
+    )
+    .unwrap();
+
+    let fake = home.path().join("fake-agent-browser");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+if [ "$1" = "session" ] && [ "$2" = "list" ]; then
+  echo '{"success":true,"data":{"sessions":["s1","off","ext"]}}'
+  exit 0
+fi
+if [ "$1" = "--session" ] && [ "$2" = "s1" ]; then
+  echo '{"success":true,"data":{"cdpUrl":"ws://127.0.0.1:1/devtools/browser/x"}}'
+  exit 0
+fi
+echo '{"success":false,"error":"unexpected args"}'
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = abx(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .args(["inject", "--all-managed", "--no-sync", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(json["ok"], false);
+    let skipped = json["data"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 2);
+    assert!(skipped.iter().any(|e| e["session"] == "off" && e["reason"] == "disabled"));
+    assert!(skipped.iter().any(|e| e["session"] == "ext" && e["reason"] == "external"));
+    let errors = json["data"]["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["target"], "session:s1");
+    assert_eq!(json["data"]["injected"].as_array().unwrap().len(), 0);
+}

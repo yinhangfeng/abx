@@ -1,6 +1,6 @@
 # abx 开发计划（交接给开发 Agent）
 
-- 状态：M0、M1 已完成，M2–M6 待开发
+- 状态：M0–M2 已完成，M3–M6 待开发
 - 日期：2026-12-19
 - 配套文档：产品需求 [`docs/PRD.md`](PRD.md)、开发约定 [`AGENTS.md`](../AGENTS.md)、架构决策 [`docs/adr/`](adr/)
 - 仓库：`github.com/yinhangfeng/abx`（本地 `gwm` 布局：`/data00/home/yinhangfeng/onenet-workdir/github/yinhangfeng/abx`）
@@ -154,7 +154,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - relay：`abx-core::net::parse_host_port` 返回 `HostPort { host, port }`，再由 tokio `lookup_host` 解析为 `SocketAddr`；`--listen`/`--target` 非法时退出码 2（stderr 提示）；`abx relay::serve` 对每连接 `tokio::spawn`，SIGINT/SIGTERM 优雅退出。
 - 测试：`cargo test --workspace` 共 54 个（abx-core 32、abx 单元 12、CLI 集成 10）。
 
-### M2 — CDP 注入 + session 注册表 + `abx inject` + `abx watch`
+### M2 — CDP 注入 + session 注册表 + `abx inject` + `abx watch`（已完成）
 
 **M2.1 session 注册表（`abx-core::registry` + 文件读写）**
 
@@ -190,6 +190,17 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - 注入条件与时机：sidecar 未变化且非首轮不重注入；首轮强制检查一次。
 - `agent-browser` 命令解析封装成可注入 runner（测试时用假 runner 返回固定 JSON），不要直接 `Command::new` 散落各处。
 - 验收：`watchTick` 级测试：重建 state、2 个活跃 managed + 1 个 disabled + 1 个 external + 1 个未注册 → 只注入 2 个；单 session 报错不影响其他；`--dry-run` 输出结构；子进程 runner 的 JSON 解析容忍前导日志行（取首个 `{` 开头行或整段 JSON）。
+
+**M2 实施备注（已交付）**
+
+- 依赖：工作区新增 `futures-util = "0.3"`、`tokio-tungstenite = "0.30"`（未引入 reqwest/ureq；`http://host:port` 的 `/json/version` 用 tokio `TcpStream` 手写 GET，响应按 `Content-Length` 读取，超时 5s）。
+- 注册表：`abx-core::registry::{Registry, SessionEntry, SessionKind, REGISTRY_VERSION}`；`Registry::parse` 对缺少 `cookieSync` / `kind` / `updatedAt` 的条目按默认值容错（`cookieSync=false`、`managed`、`0`）；`RegistryStore::load` 在 JSON 损坏时把原文件重命名为 `sessions.json.bak.<ts>` 并打印警告，按空表继续；`save` 走 `write_atomic`（0600）。
+- CDP 映射：`abx-core::cdp::{state_cookie_to_cdp_param, state_cookies_to_cdp_params, CdpCookieParam, CdpSameSite, CDP_CHUNK_SIZE=500, CDP_CHUNK_TIMEOUT_SECS=15}`；`SameSite=None` 且非 Secure 降级 `Lax`；session cookie 或 `expires<=0` 不写 `expires`；`CdpCookieParam` 序列化为 camelCase（`httpOnly` / `sameSite`），`None` 字段省略。
+- 注入 IO：`abx::cdp::{CookieInjector, CdpInjector, inject_cookies, inject_cookies_with_timeout, resolve_ws_url, InjectionReport}`；`CookieInjector::inject` 返回 `Pin<Box<dyn Future + Send>>`（不引入 `async_trait`）；连接/发送/读超时合并计为错误，CDP `error` 记入 `InjectionReport.errors`；注入前忽略非匹配 id 的事件，并回应 Ping。
+- `abx inject`：`--session` / `--cdp` / `--all-managed` 由 clap 互斥，且运行时检查必须三选一（不满足退出码 2）；`--cdp` 不需要 agent-browser；`--session` 不要求已注册；`--all-managed` 先清理不活跃注册项（存在 `pruned` 时落盘），活跃但未注册的 session 记 `skipped(reason=unregistered)`；`--json` 输出 `{ok, data:{injected, skipped, errors}}`，`ok = errors.is_empty()`，存在 errors 时退出码 1（data 仍保留）。
+- `abx watch`：`watch::tick` 是纯 IO 编排（可注入 `SessionQuerier` / `CookieInjector`），`watch::run` 首轮无条件 tick，之后按 sidecar mtime 变化触发，`--interval` 小于 500ms 时钳到 500ms；`--json` 每轮一行 `{ok, data:{dryRun, stateRebuilt, wouldInject, pruned, injected, skipped, errors}}`；`--dry-run` 不注入、不落盘注册表。
+- `agent-browser` 解析：`AgentBrowser::resolve` 顺序为 `ABX_AGENT_BROWSER` / 配置 `agent_browser_path`（存在即用）→ `PATH`（跳过与当前 `abx` 同一可执行文件或名为 `abw` 的候选）；JSON 输出解析 `parse_json_output` 容忍前导日志行（取首个 `{` 起的 JSON）。
+- 测试：`cargo test --workspace` 共 88 个（abx-core 43、abx 单元 32、CLI 集成 13）。
 
 ### M3 — `abw`（agent-browser wrapper）
 
