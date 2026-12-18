@@ -1,0 +1,181 @@
+//! 有效配置加载：合并环境变量 > 配置文件 > 默认值，并解析出最终生效的路径。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use abx_core::config::{Config, DomainRules};
+use abx_core::paths::{Paths, expand_tilde};
+use anyhow::{Context, Result, anyhow};
+
+/// 加载后的有效配置：配置对象、路径集合与生效的域规则 / cookie 上限。
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    /// 合并后的配置（环境变量已覆盖）。
+    pub config: Config,
+    /// 解析后的路径集合（`state_path` / `sidecar_db` 已按配置文件覆盖）。
+    pub paths: Paths,
+    /// 生效的域过滤规则。
+    pub rules: DomainRules,
+    /// 生效的最多保留 cookie 条数。
+    pub max_cookies: usize,
+}
+
+/// 从进程环境与 `~/.config/abx/config.toml` 加载配置。
+///
+/// # Errors
+///
+/// 无法确定主目录、配置文件读取/解析失败或环境变量取值非法时返回错误。
+pub fn load() -> Result<LoadedConfig> {
+    let home = home_dir()?;
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    load_from(&home, &|key| env.get(key).cloned())
+}
+
+/// 可测试入口：给定主目录与环境变量查找函数加载配置。
+///
+/// # Errors
+///
+/// 同 [`load`]。
+pub fn load_from<F>(home: &Path, get_env: &F) -> Result<LoadedConfig>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut paths = Paths::resolve(home, get_env);
+    let config = if paths.config_path.exists() {
+        let text = std::fs::read_to_string(&paths.config_path)
+            .with_context(|| format!("读取配置文件失败: {}", paths.config_path.display()))?;
+        Config::parse(&text).map_err(|e| anyhow!("{e}（文件: {}）", paths.config_path.display()))?
+    } else {
+        Config::default()
+    };
+    let mut config = config;
+    config.apply_env(get_env).map_err(|e| anyhow!("{e}（来自环境变量）"))?;
+    let state_path = resolve_path_override(
+        "ABX_STATE_PATH",
+        get_env,
+        config.state_path.as_deref(),
+        &paths.state_path,
+        home,
+    );
+    let sidecar_db = resolve_path_override(
+        "ABX_SIDECAR_DB",
+        get_env,
+        config.sidecar_db.as_deref(),
+        &paths.sidecar_db,
+        home,
+    );
+    let rules = config
+        .domain_rules()
+        .map_err(|e| anyhow!("{e}（文件: {}）", paths.config_path.display()))?;
+    let max_cookies = if config.cookie.max == 0 {
+        abx_core::config::DEFAULT_COOKIE_MAX
+    } else {
+        config.cookie.max
+    };
+    paths.state_path = state_path;
+    paths.sidecar_db = sidecar_db;
+    Ok(LoadedConfig { config, paths, rules, max_cookies })
+}
+
+impl LoadedConfig {
+    /// 最终生效的 storageState 路径。
+    #[must_use]
+    pub fn state_path(&self) -> &Path {
+        &self.paths.state_path
+    }
+
+    /// 最终生效的 sidecar 路径。
+    #[must_use]
+    pub fn sidecar_db(&self) -> &Path {
+        &self.paths.sidecar_db
+    }
+}
+
+/// 路径优先级：环境变量（已由 [`Paths::resolve`] 处理）> 配置文件 > 默认值。
+fn resolve_path_override<F>(
+    env_name: &str,
+    get_env: &F,
+    config_value: Option<&Path>,
+    env_or_default: &Path,
+    home: &Path,
+) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if get_env(env_name).is_some_and(|v| !v.is_empty()) {
+        return env_or_default.to_path_buf();
+    }
+    config_value.map_or_else(|| env_or_default.to_path_buf(), |p| expand_tilde(p, home))
+}
+
+/// 用户主目录：优先 `HOME`，Windows 回退 `USERPROFILE`。
+///
+/// # Errors
+///
+/// 两个变量都未设置时返回错误。
+pub fn home_dir() -> Result<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home));
+    }
+    #[cfg(windows)]
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home));
+    }
+    Err(anyhow!("无法确定用户主目录（HOME 未设置）"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn missing_file_uses_defaults() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = load_from(home.path(), &|_| None).unwrap();
+        assert_eq!(loaded.state_path(), home.path().join(".cache/abx/state.json"));
+        assert_eq!(loaded.sidecar_db(), home.path().join(".agentcookie/cookies-plain.db"));
+        assert_eq!(loaded.max_cookies, 3000);
+        assert_eq!(loaded.config.relay.listen, "127.0.0.1:9999");
+    }
+
+    #[test]
+    fn config_file_overrides_default_paths_with_tilde_expansion() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg_dir = home.path().join(".config/abx");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("config.toml"),
+            "state_path = \"~/custom/state.json\"\nsidecar_db = \"/abs/cookies.db\"\n[cookie]\nmax = 50\n",
+        )
+        .unwrap();
+        let loaded = load_from(home.path(), &|_| None).unwrap();
+        assert_eq!(loaded.state_path(), home.path().join("custom/state.json"));
+        assert_eq!(loaded.sidecar_db(), Path::new("/abs/cookies.db"));
+        assert_eq!(loaded.max_cookies, 50);
+    }
+
+    #[test]
+    fn env_wins_over_config_file() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg_dir = home.path().join(".config/abx");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(cfg_dir.join("config.toml"), "state_path = \"/from/config.json\"\n").unwrap();
+        let env: BTreeMap<&str, &str> =
+            [("ABX_STATE_PATH", "/from/env.json")].into_iter().collect();
+        let loaded = load_from(home.path(), &|k| env.get(k).map(|v| (*v).to_string())).unwrap();
+        assert_eq!(loaded.state_path(), Path::new("/from/env.json"));
+    }
+
+    #[test]
+    fn invalid_config_reports_path() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg_dir = home.path().join(".config/abx");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        fs::write(&cfg_path, "state_path = [\n").unwrap();
+        let err = load_from(home.path(), &|_| None).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("config.toml"), "{msg}");
+    }
+}

@@ -5,3 +5,4 @@
 | 编号 | 标题 | 状态 |
 | --- | --- | --- |
 | [0001](0001-workspace-and-distribution.md) | Rust workspace 结构、工具链 harness 与 npm 优先分发 | 已接受 |
+| [0002](0002-m1-config-sync-relay.md) | M1：配置模型、sidecar 读取与 storageState 生成、`abx relay` | 已接受 |

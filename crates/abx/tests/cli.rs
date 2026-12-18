@@ -1,6 +1,59 @@
-//! CLI 行为测试：先覆盖 `--help` / `--version` 契约，后续里程碑再补充功能测试。
+//! CLI 行为测试：`--help` / `--version` 契约、`abx sync` 与 `abx relay` 的端到端行为。
 
-use std::process::Command;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+
+/// 构造隔离环境的 `abx` 命令：HOME 指向临时目录，并清掉可能继承的 `ABX_*` 变量。
+fn abx(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_abx"));
+    cmd.env("HOME", home);
+    for key in [
+        "ABX_CONFIG",
+        "ABX_STATE_PATH",
+        "ABX_SIDECAR_DB",
+        "ABX_CACHE_DIR",
+        "ABX_DATA_DIR",
+        "ABX_AGENT_BROWSER",
+        "ABX_RELAY_LISTEN",
+        "ABX_RELAY_TARGET",
+        "ABX_REMOTE_HOST",
+        "ABX_REMOTE_PORT",
+        "ABX_WATCH_INTERVAL_MS",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+#[expect(clippy::unwrap_used, reason = "测试辅助函数：准备数据失败即 panic")]
+fn create_sidecar(path: &Path, rows: &[(&str, &str, &str, i64)]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE cookies (
+            host_key TEXT, name TEXT, value TEXT, path TEXT,
+            expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER,
+            last_access_utc INTEGER, has_expires INTEGER, is_persistent INTEGER, samesite INTEGER
+        );",
+    )
+    .unwrap();
+    for (host, name, value, samesite) in rows {
+        conn.execute(
+            "INSERT INTO cookies (host_key, name, value, path, expires_utc, is_secure, \
+             is_httponly, last_access_utc, has_expires, is_persistent, samesite) \
+             VALUES (?, ?, ?, '/', CAST(13476619201693726 AS INTEGER), 1, 0, \
+             CAST(13476619201693726 AS INTEGER), 0, 0, ?)",
+            rusqlite::params![host, name, value, samesite],
+        )
+        .unwrap();
+    }
+}
 
 #[test]
 fn abx_help_lists_subcommands() {
@@ -47,4 +100,171 @@ fn abw_version_prints_package_version() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim(), format!("abw {}", env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn sync_json_without_sidecar_is_ok_and_not_rebuilt() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).args(["sync", "--json"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(json["ok"], true);
+    let expected_state = home.path().join(".cache/abx/state.json");
+    let expected_sidecar = home.path().join(".agentcookie/cookies-plain.db");
+    assert_eq!(json["data"]["statePath"], serde_json::json!(expected_state));
+    assert_eq!(json["data"]["sidecarDb"], serde_json::json!(expected_sidecar));
+    assert_eq!(json["data"]["rebuilt"], false);
+    assert!(json["data"]["stats"].is_null());
+    assert!(!expected_state.exists());
+}
+
+#[test]
+fn sync_json_builds_state_then_reports_up_to_date() {
+    let home = tempfile::tempdir().unwrap();
+    let sidecar = home.path().join(".agentcookie/cookies-plain.db");
+    create_sidecar(
+        &sidecar,
+        &[(".example.com", "sid", "abc", 1), ("example.com", "__Host-x", "y", 0)],
+    );
+    let first_out = abx(home.path()).args(["sync", "--json"]).output().unwrap();
+    assert!(first_out.status.success(), "stderr: {}", String::from_utf8_lossy(&first_out.stderr));
+    let first: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&first_out.stdout).trim()).unwrap();
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["data"]["rebuilt"], true);
+    assert_eq!(first["data"]["stats"]["total"], 2);
+    assert_eq!(first["data"]["stats"]["kept"], 2);
+    let state_path = home.path().join(".cache/abx/state.json");
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(state["cookies"].as_array().unwrap().len(), 2);
+    assert_eq!(state["origins"], serde_json::json!([]));
+    // __Host- 前缀与 session cookie 原样保留
+    let host_cookie =
+        state["cookies"].as_array().unwrap().iter().find(|c| c["name"] == "__Host-x").unwrap();
+    assert_eq!(host_cookie["domain"], "example.com");
+    assert_eq!(host_cookie["session"], true);
+    assert_eq!(host_cookie["expires"], -1);
+    assert_eq!(host_cookie["sameSite"], "None");
+
+    let second_out = abx(home.path()).args(["sync", "--json"]).output().unwrap();
+    assert!(second_out.status.success());
+    let second: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&second_out.stdout).trim()).unwrap();
+    assert_eq!(second["ok"], true);
+    assert_eq!(second["data"]["rebuilt"], false);
+    assert!(second["data"]["stats"].is_null());
+
+    // --force 无条件重建
+    let forced_out = abx(home.path()).args(["sync", "--json", "--force"]).output().unwrap();
+    assert!(forced_out.status.success());
+    let forced: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&forced_out.stdout).trim()).unwrap();
+    assert_eq!(forced["data"]["rebuilt"], true);
+}
+
+#[test]
+fn sync_human_output_mentions_state_path() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).arg("sync").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("sidecar 不存在"), "{stdout}");
+
+    create_sidecar(
+        &home.path().join(".agentcookie/cookies-plain.db"),
+        &[(".example.com", "sid", "abc", 1)],
+    );
+    let out = abx(home.path()).arg("sync").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("已重建 state"), "{stdout}");
+    assert!(stdout.contains("state.json"), "{stdout}");
+}
+
+#[test]
+fn sync_json_reports_invalid_config_as_error_envelope() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join(".config/abx");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(cfg_dir.join("config.toml"), "domain_allowlist = [\n").unwrap();
+    let out = abx(home.path()).args(["sync", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(json["ok"], false);
+    let error = json["error"].as_str().unwrap();
+    assert!(error.contains("config.toml"), "{error}");
+}
+
+#[test]
+fn relay_rejects_invalid_address_with_usage_exit_code() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).args(["relay", "--listen", "not-an-address"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("无效"), "{stderr}");
+}
+
+#[expect(clippy::unwrap_used, reason = "测试辅助函数：分配端口失败即 panic")]
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+fn wait_for_connect(addr: &str) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match TcpStream::connect(addr) {
+            Ok(stream) => return stream,
+            Err(err) if Instant::now() < deadline => {
+                let _ = err;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => panic!("无法连接 {addr}: {err}"),
+        }
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn relay_forwards_tcp_through_cli() {
+    let home = tempfile::tempdir().unwrap();
+    // 本地 echo server
+    let echo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_thread = std::thread::spawn(move || {
+        if let Ok((mut socket, _)) = echo_listener.accept() {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = socket.read(&mut buf) {
+                let _ = socket.write_all(&buf[..n]);
+            }
+        }
+    });
+
+    let listen_port = free_port();
+    let listen_addr = format!("127.0.0.1:{listen_port}");
+    let child = abx(home.path())
+        .args(["relay", "--listen", &listen_addr, "--target", &echo_addr.to_string()])
+        .spawn()
+        .unwrap();
+    let _guard = ChildGuard(child);
+
+    let mut client = wait_for_connect(&listen_addr);
+    client.write_all(b"ping").unwrap();
+    let mut buf = [0u8; 4];
+    client.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"ping");
+    echo_thread.join().unwrap();
 }

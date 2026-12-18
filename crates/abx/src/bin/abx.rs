@@ -1,9 +1,11 @@
 //! `abx` 主命令：初始化、同步、watch、relay、remote 隧道、agentcookie 包装、skill 安装与诊断。
 //!
-//! M0 阶段仅提供命令行骨架与 `--help` / `--version`；各子命令在后续里程碑实现。
+//! M1 已实现 `sync` 与 `relay`；其余子命令仍为命令行骨架，在后续里程碑实现。
 
 use std::process::ExitCode;
 
+use abx_core::parse_host_port;
+use anyhow::Error;
 use clap::{CommandFactory, Parser, Subcommand};
 
 /// abx — sync Chrome logins to remote agent browsers (agentcookie + agent-browser kit).
@@ -73,7 +75,7 @@ enum Command {
     },
     /// TCP 转发（远端对外地址:9999 → 127.0.0.1:9999）。
     Relay {
-        /// 监听地址 host:port。
+        /// 监听地址 host:port（也支持裸端口与 [ipv6]:port）。
         #[arg(long, value_name = "HOST:PORT")]
         listen: Option<String>,
         /// 目标地址 host:port。
@@ -176,19 +178,108 @@ fn main() -> ExitCode {
         println!();
         return ExitCode::from(2);
     };
-    let name = match &command {
-        Command::Init { .. } => "init",
-        Command::Uninstall { .. } => "uninstall",
-        Command::Sync { .. } => "sync",
-        Command::Watch { .. } => "watch",
-        Command::Inject { .. } => "inject",
-        Command::Relay { .. } => "relay",
-        Command::Remote { .. } => "remote",
-        Command::Agentcookie { .. } => "agentcookie",
-        Command::Skill { .. } => "skill",
-        Command::Doctor { .. } => "doctor",
-        Command::Status { .. } => "status",
-    };
-    eprintln!("abx: `{name}` 尚未实现（当前为 M0 工程脚手架）");
+    match command {
+        Command::Sync { force, json } => cmd_sync(force, json),
+        Command::Relay { listen, target } => cmd_relay(listen, target),
+        other => {
+            let name = match &other {
+                Command::Init { .. } => "init",
+                Command::Uninstall { .. } => "uninstall",
+                Command::Watch { .. } => "watch",
+                Command::Inject { .. } => "inject",
+                Command::Remote { .. } => "remote",
+                Command::Agentcookie { .. } => "agentcookie",
+                Command::Skill { .. } => "skill",
+                Command::Doctor { .. } => "doctor",
+                Command::Status { .. } => "status",
+                Command::Sync { .. } | Command::Relay { .. } => unreachable!(),
+            };
+            eprintln!("abx: `{name}` 尚未实现（M1 仅实现 sync 与 relay）");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// 统一的错误输出：`--json` 时向 stdout 打印 `{ "ok": false, "error": ... }`，否则写 stderr。
+fn report_error(json: bool, err: &Error) -> ExitCode {
+    let message = format!("{err:#}");
+    if json {
+        let envelope = serde_json::json!({ "ok": false, "error": message });
+        println!("{envelope}");
+    } else {
+        eprintln!("abx: {message}");
+    }
     ExitCode::from(1)
+}
+
+fn cmd_sync(force: bool, json: bool) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(json, &err),
+    };
+    let options = abx::sync::SyncOptions::from_loaded(&loaded, force);
+    let outcome = match abx::sync::sync(&options) {
+        Ok(outcome) => outcome,
+        Err(err) => return report_error(json, &err),
+    };
+    if json {
+        let envelope = serde_json::json!({ "ok": true, "data": outcome });
+        println!("{envelope}");
+    } else if !outcome.sidecar_exists {
+        println!("sidecar 不存在：{}（跳过 sync，未生成 state）", outcome.sidecar_db.display());
+    } else if !outcome.rebuilt {
+        println!("state 已是最新：{}", outcome.state_path.display());
+    } else if let Some(stats) = &outcome.stats {
+        println!(
+            "已重建 state：{}（共 {} 行，保留 {} 条，过期 {}，sealed {}，超上限丢弃 {}，{} 字节）",
+            outcome.state_path.display(),
+            stats.total,
+            stats.kept,
+            stats.expired,
+            stats.sealed_skipped,
+            stats.dropped_by_cap,
+            stats.bytes
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_relay(listen: Option<String>, target: Option<String>) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("abx relay: {err:#}");
+            return ExitCode::from(1);
+        }
+    };
+    let listen_text = listen.unwrap_or_else(|| loaded.config.relay.listen.clone());
+    let target_text = target.unwrap_or_else(|| loaded.config.relay.target.clone());
+    let listen_addr = match parse_host_port(&listen_text) {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("abx relay: 无效的 --listen 地址 `{listen_text}`：{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let target_addr = match parse_host_port(&target_text) {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("abx relay: 无效的 --target 地址 `{target_text}`：{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("abx relay: 初始化异步运行时失败: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    match runtime.block_on(abx::relay::run(&listen_addr, &target_addr)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("abx relay: {err:#}");
+            ExitCode::from(1)
+        }
+    }
 }

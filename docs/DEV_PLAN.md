@@ -1,6 +1,6 @@
 # abx 开发计划（交接给开发 Agent）
 
-- 状态：M0 已完成，M1–M6 待开发
+- 状态：M0、M1 已完成，M2–M6 待开发
 - 日期：2026-12-19
 - 配套文档：产品需求 [`docs/PRD.md`](PRD.md)、开发约定 [`AGENTS.md`](../AGENTS.md)、架构决策 [`docs/adr/`](adr/)
 - 仓库：`github.com/yinhangfeng/abx`（本地 `gwm` 布局：`/data00/home/yinhangfeng/onenet-workdir/github/yinhangfeng/abx`）
@@ -108,7 +108,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 
 > 建议按里程碑拆 PR（一个 PR 一个里程碑，或一个里程碑内按任务分多个 PR）。每个任务完成后勾掉复选框并更新 PR 描述里的验收证据（测试名/命令输出）。
 
-### M1 — 核心纯逻辑 + `abx sync` + `abx relay`
+### M1 — 核心纯逻辑 + `abx sync` + `abx relay`（已完成）
 
 **M1.1 配置模块（`abx-core::config` + `crates/abx/src/config.rs`）**
 
@@ -144,6 +144,15 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 
 - 在 `crates/abx-core/src/lib.rs` 导出新模块；`crates/abx` 引入 `abx-core`、`anyhow`、`tokio`、`serde_json`、`rusqlite`、`toml`、`directories`（或 `etcetera`）、`tempfile`（如需要）。
 - 校验链全绿后提交：`feat: 实现配置、sidecar 转 storageState、abx sync 与 abx relay`。
+
+**M1 实施备注（已交付）**
+
+- 工作区依赖新增：`toml = "1"`、`rusqlite = { version = "0.44", features = ["bundled"] }`、`tempfile = "3"`（dev）；`tokio` 增加 `io-util` feature（`copy_bidirectional`）。`abx` crate 新增 `src/lib.rs`（暴露 `config` / `sync` / `relay` 模块供 bin 与测试复用）。
+- 配置：`abx-core::config::Config`（`#[serde(default)]`，未知字段忽略以向前兼容）、`DomainRules` / `DomainPattern`（原文说「域」我写成 `Domain` 前缀）；除文档列出的环境变量外，额外支持 `ABX_WATCH_INTERVAL_MS`、`ABX_RELAY_LISTEN`、`ABX_RELAY_TARGET` 覆盖 `[watch]` / `[relay]`。路径优先级由 `config::load_from` 合并（env > 配置文件 > 默认），配置里 `~/` 会按 `HOME` 展开。
+- state：`StateBuildStats.bytes` 定义为生成的 state JSON 字节数；域过滤发生在逐行映射之前；`row_to_state_cookie` 返回 `Result<StateCookie, RowSkip>`（`RowSkip = EmptyNameOrHost | Sealed | Expired`）。`abx-core::state::SidecarRow` 直接承载 `CAST(... AS TEXT)` 读出的时间戳字符串。
+- sync：sidecar 只读打开（`SQLITE_OPEN_READ_ONLY`），SQL 用 `CAST(expires_utc AS TEXT)` / `CAST(last_access_utc AS TEXT)`；`write_atomic` 写同目录临时文件（0600）并 `fsync` 后 rename，目录设为 0700。`abx sync` 在 sidecar 不存在时打印提示并以 0 退出，`--json` 输出 `rebuilt:false, stats:null`。
+- relay：`abx-core::net::parse_host_port` 返回 `HostPort { host, port }`，再由 tokio `lookup_host` 解析为 `SocketAddr`；`--listen`/`--target` 非法时退出码 2（stderr 提示）；`abx relay::serve` 对每连接 `tokio::spawn`，SIGINT/SIGTERM 优雅退出。
+- 测试：`cargo test --workspace` 共 54 个（abx-core 32、abx 单元 12、CLI 集成 10）。
 
 ### M2 — CDP 注入 + session 注册表 + `abx inject` + `abx watch`
 
