@@ -1,6 +1,7 @@
 //! `abx` 主命令：初始化、同步、watch、relay、remote 隧道、agentcookie 包装、skill 安装与诊断。
 //!
-//! 已实现 `sync`、`relay`、`inject`、`watch`；其余子命令仍为命令行骨架，在后续里程碑实现。
+//! 已实现 `init`、`uninstall`、`sync`、`relay`、`inject`、`watch`、`agentcookie`；
+//! 其余子命令仍为命令行骨架，在后续里程碑实现。
 
 use std::process::ExitCode;
 
@@ -33,6 +34,9 @@ enum Command {
         /// 只展示将要执行的动作，不落盘。
         #[arg(long)]
         dry_run: bool,
+        /// macOS source 角色的 sink URL（生成 source.yaml 用）。
+        #[arg(long, value_name = "URL")]
+        sink_url: Option<String>,
     },
     /// 撤销 abx 写入的 shim、服务单元与配置。
     Uninstall {
@@ -94,6 +98,7 @@ enum Command {
         command: RemoteCommand,
     },
     /// 透传到托管的 agentcookie 二进制。
+    #[command(disable_help_flag = true, disable_version_flag = true)]
     Agentcookie {
         /// 原样传给 agentcookie 的参数。
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -187,25 +192,30 @@ fn main() -> ExitCode {
     match command {
         Command::Sync { force, json } => cmd_sync(force, json),
         Command::Relay { listen, target } => cmd_relay(listen, target),
+        Command::Init { r#as, dry_run, sink_url } => cmd_init(r#as, dry_run, sink_url),
+        Command::Uninstall { dry_run } => cmd_uninstall(dry_run),
+        Command::Agentcookie { args } => cmd_agentcookie(&args),
         Command::Watch { interval, dry_run, json } => cmd_watch(interval, dry_run, json),
         Command::Inject { session, cdp, all_managed, no_sync, json } => {
             cmd_inject(session, cdp, all_managed, no_sync, json)
         }
         other => {
             let name = match &other {
-                Command::Init { .. } => "init",
-                Command::Uninstall { .. } => "uninstall",
                 Command::Remote { .. } => "remote",
-                Command::Agentcookie { .. } => "agentcookie",
                 Command::Skill { .. } => "skill",
                 Command::Doctor { .. } => "doctor",
                 Command::Status { .. } => "status",
-                Command::Sync { .. }
+                Command::Init { .. }
+                | Command::Uninstall { .. }
+                | Command::Agentcookie { .. }
+                | Command::Sync { .. }
                 | Command::Relay { .. }
                 | Command::Watch { .. }
                 | Command::Inject { .. } => unreachable!(),
             };
-            eprintln!("abx: `{name}` 尚未实现（M2 已实现 sync、relay、inject 与 watch）");
+            eprintln!(
+                "abx: `{name}` 尚未实现（M4 已实现 init、uninstall、sync、relay、inject、watch、agentcookie）"
+            );
             ExitCode::from(1)
         }
     }
@@ -413,4 +423,53 @@ fn cmd_watch(interval: Option<u64>, dry_run: bool, json: bool) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => report_error(json, &err),
     }
+}
+
+fn print_init_summary(summary: &abx::init::InitSummary) {
+    let prefix = if summary.dry_run { "[dry-run] " } else { "" };
+    for action in &summary.actions {
+        println!("{prefix}{action}");
+    }
+    for warning in &summary.warnings {
+        eprintln!("{prefix}警告: {warning}");
+    }
+}
+
+fn cmd_init(role: Option<String>, dry_run: bool, sink_url: Option<String>) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    let opts = abx::init::InitOptions { role, dry_run, sink_url };
+    match abx::init::run_init(&loaded, &opts, &abx::system::RealSystem) {
+        Ok(summary) => {
+            print_init_summary(&summary);
+            ExitCode::SUCCESS
+        }
+        Err(err) => report_error(false, &err),
+    }
+}
+
+fn cmd_uninstall(dry_run: bool) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    match abx::init::run_uninstall(&loaded, dry_run, &abx::system::RealSystem) {
+        Ok(summary) => {
+            print_init_summary(&summary);
+            ExitCode::SUCCESS
+        }
+        Err(err) => report_error(false, &err),
+    }
+}
+
+fn cmd_agentcookie(args: &[String]) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    let get_env = |key: &str| std::env::var(key).ok();
+    let code = abx::agentcookie::proxy_args_exit_code(&loaded.paths, args, &get_env);
+    ExitCode::from(code)
 }

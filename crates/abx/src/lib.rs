@@ -4,10 +4,15 @@
 //! 也便于对 IO 行为写单元测试。
 
 pub mod agent_browser;
+pub mod agentcookie;
 pub mod cdp;
 pub mod config;
+pub mod init;
 pub mod inject;
 pub mod registry;
 pub mod relay;
+pub mod skill;
 pub mod sync;
+pub mod system;
+pub mod templates;
 pub mod watch;

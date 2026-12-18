@@ -1,6 +1,6 @@
 # abx 开发计划（交接给开发 Agent）
 
-- 状态：M0–M3 已完成，M4–M6 待开发
+- 状态：M0–M4 已完成，M5–M6 待开发
 - 日期：2026-12-19
 - 配套文档：产品需求 [`docs/PRD.md`](PRD.md)、开发约定 [`AGENTS.md`](../AGENTS.md)、架构决策 [`docs/adr/`](adr/)
 - 仓库：`github.com/yinhangfeng/abx`（本地 `gwm` 布局：`/data00/home/yinhangfeng/onenet-workdir/github/yinhangfeng/abx`）
@@ -243,7 +243,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - 退出码：正常退出原样透传（超出 u8 钳位到 255）；被信号终止按 `128 + signal`；spawn 失败（NotFound）127。
 - 测试：新增 `abx-core::wrapper` 14 个单测 + 8 个 `abw` CLI 集成测试（假 agent-browser 脚本记录 argv）：默认注入 state 并注册 managed、`--no-cookie-sync`、显式 `--state`、`--remote` / `ABX_REMOTE_PORT` / 显式 `--cdp`、退出码透传 + `AGENT_BROWSER_SESSION`、缺失 127 提示、PATH 中指向 abw 自身的 shim 被跳过。`cargo test --workspace` 共 109 个（abx-core 57、abx 单元 32、CLI 集成 20）。
 
-### M4 — `abx init` / `abx uninstall`、`abx agentcookie` 包装与 agentcookie 下载
+### M4 — `abx init` / `abx uninstall`、`abx agentcookie` 包装与 agentcookie 下载（已完成）
 
 **M4.1 托管 agentcookie 二进制**
 
@@ -266,6 +266,16 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
   - 安装全局 skill（默认覆盖 `~/.agents/skills/agent-browser/`）与 `abw`（见 M5）；提示在 Chrome 中启用远程调试（如需 `--remote`）。
 - `abx uninstall [--dry-run]`：删除 abx 生成的 systemd unit / LaunchAgent / skill（若有备份则恢复）/ 配置（保留数据目录选项另行确认）；不要删用户的 agentcookie 配置主文件，除非带标记。
 - 验收：核心生成逻辑做成纯函数/字符串模板单测（plist content 必须含 `--skip-local-storage`；sink.yaml 必须含 `live_cdp.enabled: false` 与 `skip_chrome_sqlite: true`）；文件写入/命令执行用 trait 注入在测试中 mock；`--dry-run` 不改文件。
+
+**M4 实施备注（已交付）**
+
+- 新增模块：`system`（`System` trait + `RealSystem`，文件/目录/命令/uid/macOS 判断均可注入 mock）、`templates`（纯字符串模板）、`skill`（改版 skill 安装/卸载/备份恢复）、`agentcookie`（下载校验与代理）、`init`（`init` / `uninstall` 编排）。
+- 模板：`config.toml`、`sink.yaml`、`source.yaml` 与 systemd 单元均带 `# managed by abx`，LaunchAgent plist 带 `<!-- managed by abx -->`；`sink.yaml` 已有内容时仅补齐缺失的 `live_cdp`/`skip_chrome_sqlite`/`listen` 并保留用户字段（写前备份 `*.bak.<ts>`）；`source.yaml` 已有内容时保留，缺 `--sink-url` 则跳过并警告；plist 必含 `--skip-local-storage`、`RunAtLoad`、`KeepAlive SuccessfulExit=false`、`ThrottleInterval 10`。
+- `abx init [--as <source|sink|sink-only|runner>] [--dry-run] [--sink-url <URL>]`：按 OS 推断角色；写 `~/.config/abx/config.toml`（0600，仅不存在时）；非 runner 角色先确保托管 agentcookie（`~/.local/share/abx/bin/agentcookie-<version>`，默认 `v1.11.0`，`ABX_AGENTCOOKIE` 直接指定已有二进制、`ABX_AGENTCOOKIE_MIRROR`/`ABX_AGENTCOOKIE_ASSET` 覆盖下载源，下载用系统 `curl`，sha256 校验，macOS 额外 `codesign --verify --deep --strict`）；sink 生成 `sink.yaml` 与 3 个 systemd user 单元（`agentcookie-sink.service`、`abx-relay.service`、`abx-watch.service`）并调用 `systemctl --user daemon-reload` 与 `enable --now`，sink-only 仅生成 relay+watch；source 生成 `source.yaml`、LaunchAgent plist（`launchctl bootout/bootstrap`）、安装 skill 并把 `abw` 复制到 `~/.local/bin/abw`（找不到仅警告）；`systemctl`/`launchctl` 失败时降级为警告并给出可手工执行的命令；`--dry-run` 不写文件、不执行命令，动作以 `[dry-run]` 前缀输出。
+- `abx uninstall [--dry-run]`：仅删除带 managed 标记的 systemd 单元 / LaunchAgent / 配置，非托管文件保留并提示；停用移除的单元；skill 有备份则恢复否则删除；保留数据目录。
+- `abx agentcookie <args...>`：禁用 clap 对子命令的 `--help/--version` 拦截，参数原样转发给托管二进制并透传退出码（信号 128+n）；找不到时打印提示并退出 127。
+- 测试：新增 `abx` 单元测试至 68 个（模板/plist/合并、skill 转换与备份恢复、sha256/codesign/下载幂等/代理退出码、init 各角色/uninstall/dry-run/失败降级）与 4 个 CLI 集成测试（init dry-run、sink init→幂等→uninstall 回合、agentcookie 缺失 127、参数与退出码透传）；`cargo test --workspace` 共 149 个（abx-core 57、abx 单元 68、CLI 集成 24）。
+- 限制：本机无法访问 `github.com` https，agentcookie Release asset 命名（`agentcookie-<os>-<arch>`）与 `checksums.txt` 格式按常见约定实现并以 mock 下载器验证，真实下载与 n37/Mac 端到端待有网环境验证；`codesign` 仅 macOS 运行时调用。
 
 ### M5 — `abx remote`、`abx skill`、`abx doctor/status`
 

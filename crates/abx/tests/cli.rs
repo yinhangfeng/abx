@@ -20,6 +20,9 @@ fn abx(home: &Path) -> Command {
         "ABX_CACHE_DIR",
         "ABX_DATA_DIR",
         "ABX_AGENT_BROWSER",
+        "ABX_AGENTCOOKIE",
+        "ABX_AGENTCOOKIE_MIRROR",
+        "ABX_AGENTCOOKIE_ASSET",
         "ABX_RELAY_LISTEN",
         "ABX_RELAY_TARGET",
         "ABX_REMOTE_HOST",
@@ -370,6 +373,9 @@ fn abw(home: &Path) -> Command {
         "ABX_CACHE_DIR",
         "ABX_DATA_DIR",
         "ABX_AGENT_BROWSER",
+        "ABX_AGENTCOOKIE",
+        "ABX_AGENTCOOKIE_MIRROR",
+        "ABX_AGENTCOOKIE_ASSET",
         "ABX_RELAY_LISTEN",
         "ABX_RELAY_TARGET",
         "ABX_REMOTE_HOST",
@@ -612,4 +618,95 @@ fn abw_skips_shim_pointing_to_itself_when_resolving_from_path() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     // 由真正的 fake 执行并记录 argv（而不是递归调用 abw 自身）
     assert_eq!(read_argv(home.path()).last().map(String::as_str), Some("https://x"));
+}
+
+#[test]
+fn init_dry_run_plans_without_writing_files() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).args(["init", "--as", "sink", "--dry-run"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[dry-run]"), "{stdout}");
+    assert!(stdout.contains("systemctl --user daemon-reload"), "{stdout}");
+    assert!(!home.path().join(".config/abx/config.toml").exists());
+    assert!(!home.path().join(".config/agentcookie/sink.yaml").exists());
+    assert!(!home.path().join(".config/systemd/user").exists());
+}
+
+#[test]
+fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
+    let home = tempfile::tempdir().unwrap();
+    let fake_agentcookie = home.path().join("agentcookie-bin");
+    fs::write(&fake_agentcookie, "#!/bin/sh\nexit 0\n").unwrap();
+    let out = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["init", "--as", "sink"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let config_text = fs::read_to_string(home.path().join(".config/abx/config.toml")).unwrap();
+    assert!(config_text.contains("# managed by abx"));
+    let sink_yaml = fs::read_to_string(home.path().join(".config/agentcookie/sink.yaml")).unwrap();
+    assert!(sink_yaml.contains("live_cdp:"));
+    assert!(sink_yaml.contains("skip_chrome_sqlite: true"));
+    for unit in ["agentcookie-sink.service", "abx-relay.service", "abx-watch.service"] {
+        let path = home.path().join(".config/systemd/user").join(unit);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# managed by abx"), "{unit}");
+    }
+
+    // 再次 init：幂等，不生成 sink.yaml 备份
+    let second = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["init", "--as", "sink"])
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(stdout.contains("sink.yaml 已包含所需配置"), "{stdout}");
+    let sink_dir_entries: Vec<String> = fs::read_dir(home.path().join(".config/agentcookie"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !sink_dir_entries.iter().any(|n| n.starts_with("sink.yaml.bak.")),
+        "{sink_dir_entries:?}"
+    );
+
+    // uninstall 清理 abx 生成的文件
+    let un = abx(home.path()).arg("uninstall").output().unwrap();
+    assert!(un.status.success(), "stderr: {}", String::from_utf8_lossy(&un.stderr));
+    assert!(!home.path().join(".config/abx/config.toml").exists());
+    assert!(!home.path().join(".config/agentcookie/sink.yaml").exists());
+    assert!(!home.path().join(".config/systemd/user/agentcookie-sink.service").exists());
+    assert!(!home.path().join(".config/systemd/user/abx-relay.service").exists());
+    assert!(!home.path().join(".config/systemd/user/abx-watch.service").exists());
+}
+
+#[test]
+fn agentcookie_missing_binary_exits_127_with_hint() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).args(["agentcookie", "--version"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(127));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("abx init"), "{stderr}");
+    assert!(stderr.contains("ABX_AGENTCOOKIE"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn agentcookie_proxy_passes_arguments_and_exit_code() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let fake = home.path().join("my-agentcookie");
+    fs::write(&fake, "#!/bin/sh\necho \"args:$*\"\nexit 7\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake)
+        .args(["agentcookie", "--version", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "args:--version --json");
 }
