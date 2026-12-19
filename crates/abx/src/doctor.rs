@@ -111,10 +111,10 @@ fn check_agentcookie(loaded: &LoadedConfig, sys: &dyn System, report: &mut Docto
     let get_env = |key: &str| std::env::var(key).ok();
     if let Some(binary) = resolve_binary(&loaded.paths, &get_env, sys) {
         let path = binary.display().to_string();
-        let version = match sys.run(&path, &["--version"]) {
+        let version = match sys.run(&path, &["version"]) {
             Ok(out) if out.success => out.stdout.trim().to_string(),
-            Ok(out) => format!("--version 退出码 {:?}：{}", out.code, out.stderr.trim()),
-            Err(err) => format!("--version 执行失败：{err:#}"),
+            Ok(out) => format!("version 退出码 {:?}：{}", out.code, out.stderr.trim()),
+            Err(err) => format!("version 执行失败：{err:#}"),
         };
         let status = if version.contains("执行失败") || version.contains("退出码") {
             CheckStatus::Warn

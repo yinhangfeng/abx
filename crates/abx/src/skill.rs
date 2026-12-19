@@ -154,7 +154,7 @@ pub fn extension_section() -> &'static str {
 
 - `abx doctor`：检查 agent-browser / agentcookie 二进制、sidecar / state 新鲜度、systemd/LaunchAgent、注册表、remote 隧道与 skill。
 - `abx status`：查看 state / sidecar 摘要、managed session 数与最后注入时间。
-- `abx agentcookie --version`：确认托管的 agentcookie 可用（找不到时运行 `abx init`）。
+- `abx agentcookie version`：确认托管的 agentcookie 可用（找不到时运行 `abx init`）。
 
 ### 局限
 

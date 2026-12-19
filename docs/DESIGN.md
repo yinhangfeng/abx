@@ -140,7 +140,7 @@ abx 生成的文件带 `# managed by abx`（plist 用 `<!-- managed by abx -->`�
 6. 隔离：`abw --no-cookie-sync --session test-public open ...` 与 `abw --remote ...` 不出现在注入列表。
 7. remote：Mac 开启 `chrome://inspect/#remote-debugging` 的 Allow remote debugging；`abx remote up --host n37`、`abx remote status --json` 为 running；n37 上 `abw --remote open https://example.com` 可用；`abx remote down` 后 ssh 进程组退出且 pid 文件删除；断网/断开后看护循环 3 秒重连。
 8. skill：`abx skill install` 后 `~/.agents/skills/agent-browser/SKILL.md` 含 `abw` 与「abx 扩展」；`abx skill uninstall` 恢复安装前备份。
-9. 卸载：`abx uninstall` 仅移除带 managed 标记的单元/plist/配置，保留用户自写配置与数据目录；`abx agentcookie --version` 仍可用（未删数据目录）。
+9. 卸载：`abx uninstall` 仅移除带 managed 标记的单元/plist/配置，保留用户自写配置与数据目录；`abx agentcookie version` 仍可用（未删数据目录）。
 
 ## 6. 已知限制
 

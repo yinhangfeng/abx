@@ -377,6 +377,8 @@ fn init_sink(
             sys.write_file(&path, &unit.content, 0o644)?;
         }
     }
+    ensure_abw_installed(home, sys, dry_run, summary)?;
+    install_skill_report(loaded, sys, dry_run, summary);
     let manual = format!(
         "systemctl --user daemon-reload && systemctl --user enable --now {}",
         unit_names.join(" ")
@@ -946,9 +948,8 @@ mod tests {
         let loaded = loaded_in(home.path());
         let sys = FakeSys { uid: Some(501), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys);
-        // 预置 skill 及其备份（模拟之前由 abx 安装时备份了旧官方 skill）
+        // 预置旧官方 skill 备份（init 会安装托管 skill，uninstall 应恢复备份）
         let skill_path = home.path().join(".agents/skills/agent-browser/SKILL.md");
-        sys.seed(&skill_path, "ABW SKILL");
         sys.seed(&skill_path.with_file_name("SKILL.md.bak.1"), "OLD OFFICIAL SKILL");
         // 预置用户自有配置（无标记）
         let user_cfg = home.path().join(".config/agentcookie/custom.yaml");
