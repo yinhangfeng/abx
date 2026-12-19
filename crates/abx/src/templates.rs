@@ -298,10 +298,14 @@ WantedBy=default.target\n"
     units
 }
 
-/// 默认 systemd/LaunchAgent 使用的 `PATH`（透传常见用户目录，保证能找到 `node`/`agent-browser`）。
+/// 生成服务单元/LaunchAgent 使用的 `PATH`（使用真实家目录，避免 systemd/launchd 不展开 `$HOME`）。
 #[must_use]
-pub fn default_path_env() -> String {
-    "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:$HOME/.local/bin:$HOME/.cargo/bin".to_string()
+pub fn default_path_env(home: &Path) -> String {
+    format!(
+        "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:{}:{}",
+        home.join(".local/bin").display(),
+        home.join(".cargo/bin").display()
+    )
 }
 
 fn systemd_quote(value: &str) -> String {

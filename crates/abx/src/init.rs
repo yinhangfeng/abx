@@ -273,7 +273,8 @@ fn init_source(
     let log_path = home.join(".agentcookie/agentcookie-source.log");
     let bin_path = agentcookie_path
         .map_or_else(|| agentcookie::managed_binary_path(&loaded.paths), Path::to_path_buf);
-    let plist = templates::launch_agent_plist(&bin_path, &log_path, &templates::default_path_env());
+    let plist =
+        templates::launch_agent_plist(&bin_path, &log_path, &templates::default_path_env(home));
     let plist_existing = sys.read_to_string(&plist_path)?;
     if plist_existing.as_deref() == Some(plist.as_str()) {
         summary.action(format!("LaunchAgent 已是最新: {}", plist_path.display()));
@@ -350,7 +351,7 @@ fn init_sink(
         &abx_exe,
         &loaded.config.relay.listen,
         &loaded.config.relay.target,
-        &templates::default_path_env(),
+        &templates::default_path_env(home),
     );
     let units_dir = home.join(".config/systemd/user");
     let mut unit_names: Vec<&str> = Vec::new();
