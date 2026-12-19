@@ -18,4 +18,5 @@ pub mod status;
 pub mod sync;
 pub mod system;
 pub mod templates;
+pub mod tunnel;
 pub mod watch;

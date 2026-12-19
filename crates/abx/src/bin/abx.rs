@@ -37,6 +37,75 @@ enum Command {
         /// macOS source 角色的 sink URL（生成 source.yaml 用）。
         #[arg(long, value_name = "URL")]
         sink_url: Option<String>,
+        /// hub/node 角色的节点 id。
+        #[arg(long = "id", value_name = "ID")]
+        node_id: Option<String>,
+        /// hub/node 角色的监听地址（默认 0.0.0.0:7940）。
+        #[arg(long, value_name = "HOST:PORT")]
+        listen: Option<String>,
+        /// hub/node 角色的直连公告地址。
+        #[arg(long, value_name = "HOST:PORT")]
+        advertise: Option<String>,
+        /// node 角色要加入的 hub 地址。
+        #[arg(long, value_name = "HOST:PORT")]
+        hub: Option<String>,
+        /// 节点网络共享 token。
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+    },
+    /// 运行 hub 节点（同一套 abx；承担注册、发现与中继兜底）。
+    Hub {
+        /// 节点 id（缺省取配置 `[node].id`）。
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// 监听地址（缺省取配置 `[node].listen`）。
+        #[arg(long, value_name = "HOST:PORT")]
+        listen: Option<String>,
+        /// 注册/返回给其他节点的直连地址。
+        #[arg(long, value_name = "HOST:PORT")]
+        advertise: Option<String>,
+        /// 共享 token（缺省取配置 `[node].token`）。
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+    },
+    /// 运行普通 node：监听直连请求并主动连接 hub 注册。
+    Node {
+        /// 节点 id（缺省取配置 `[node].id`）。
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// 监听地址（缺省取配置 `[node].listen`）。
+        #[arg(long, value_name = "HOST:PORT")]
+        listen: Option<String>,
+        /// 注册给 hub 的直连地址（缺省取配置 `[node].advertise`）。
+        #[arg(long, value_name = "HOST:PORT")]
+        advertise: Option<String>,
+        /// hub 地址（缺省取配置 `[node].hub`）。
+        #[arg(long, value_name = "HOST:PORT")]
+        hub: Option<String>,
+        /// 共享 token（缺省取配置 `[node].token`）。
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+    },
+    /// 将本地端口经节点网络转发到目标 node 的指定端口。
+    Connect {
+        /// 目标节点 id。
+        #[arg(long, value_name = "NODE_ID")]
+        node: String,
+        /// 目标节点端口（缺省使用 `remote.port` / 9222）。
+        #[arg(long, value_name = "PORT")]
+        remote: Option<u16>,
+        /// 本地监听地址（缺省 `127.0.0.1:<remote_port>`）。
+        #[arg(long, value_name = "HOST:PORT")]
+        local: Option<String>,
+        /// hub 地址（缺省取配置 `[node].hub`）。
+        #[arg(long, value_name = "HOST:PORT")]
+        hub: Option<String>,
+        /// 共享 token（缺省取配置 `[node].token`）。
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+        /// 处理一个连接后退出（测试/一次性用途）。
+        #[arg(long)]
+        once: bool,
     },
     /// 撤销 abx 写入的 shim、服务单元与配置。
     Uninstall {
@@ -195,9 +264,18 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     match command {
+        Command::Hub { id, listen, advertise, token } => cmd_hub(id, listen, advertise, token),
+        Command::Node { id, listen, advertise, hub, token } => {
+            cmd_node(id, listen, advertise, hub, token)
+        }
+        Command::Connect { node, remote, local, hub, token, once } => {
+            cmd_connect(node, remote, local, hub, token, once)
+        }
         Command::Sync { force, json } => cmd_sync(force, json),
         Command::Relay { listen, target } => cmd_relay(listen, target),
-        Command::Init { r#as, dry_run, sink_url } => cmd_init(r#as, dry_run, sink_url),
+        Command::Init { r#as, dry_run, sink_url, node_id, listen, advertise, hub, token } => {
+            cmd_init(InitCli { r#as, dry_run, sink_url, node_id, listen, advertise, hub, token })
+        }
         Command::Uninstall { dry_run } => cmd_uninstall(dry_run),
         Command::Agentcookie { args } => cmd_agentcookie(&args),
         Command::Watch { interval, dry_run, json } => cmd_watch(interval, dry_run, json),
@@ -221,6 +299,180 @@ fn report_error(json: bool, err: &Error) -> ExitCode {
         eprintln!("abx: {message}");
     }
     ExitCode::from(1)
+}
+
+fn cmd_hub(
+    id: Option<String>,
+    listen: Option<String>,
+    advertise: Option<String>,
+    token: Option<String>,
+) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    let node_id = match id.or_else(|| loaded.config.node.id.clone()) {
+        Some(v) if !v.trim().is_empty() => v,
+        _ => {
+            eprintln!("abx hub: 需要 --id 或配置 [node].id");
+            return ExitCode::from(2);
+        }
+    };
+    let listen_text = listen.unwrap_or_else(|| loaded.config.node.listen.clone());
+    let Some(token) = token.or_else(|| {
+        let t = loaded.config.node.token.clone();
+        (!t.trim().is_empty()).then_some(t)
+    }) else {
+        eprintln!("abx hub: 需要 --token 或配置 [node].token");
+        return ExitCode::from(2);
+    };
+    let advertise =
+        advertise.or_else(|| loaded.config.node.advertise.clone()).filter(|v| !v.trim().is_empty());
+    let listen_hp = match parse_host_port(&listen_text) {
+        Ok(hp) => hp,
+        Err(err) => {
+            eprintln!("abx hub: 无效的 --listen 地址 `{listen_text}`：{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match async_runtime() {
+        Ok(runtime) => runtime,
+        Err(message) => {
+            eprintln!("abx hub: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    let result = runtime.block_on(async move {
+        let addr = abx::tunnel::resolve_socket_addr(&listen_hp.to_string()).await?;
+        abx::tunnel::run_hub(addr, node_id, token, advertise).await
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => report_error(false, &err),
+    }
+}
+
+fn cmd_node(
+    id: Option<String>,
+    listen: Option<String>,
+    advertise: Option<String>,
+    hub: Option<String>,
+    token: Option<String>,
+) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    let node_id = match id.or_else(|| loaded.config.node.id.clone()) {
+        Some(v) if !v.trim().is_empty() => v,
+        _ => {
+            eprintln!("abx node: 需要 --id 或配置 [node].id");
+            return ExitCode::from(2);
+        }
+    };
+    let listen_text = listen.unwrap_or_else(|| loaded.config.node.listen.clone());
+    let Some(token) = token.or_else(|| {
+        let t = loaded.config.node.token.clone();
+        (!t.trim().is_empty()).then_some(t)
+    }) else {
+        eprintln!("abx node: 需要 --token 或配置 [node].token");
+        return ExitCode::from(2);
+    };
+    let hub_text = match hub.or_else(|| loaded.config.node.hub.clone()) {
+        Some(v) if !v.trim().is_empty() => v,
+        _ => {
+            eprintln!("abx node: 需要 --hub 或配置 [node].hub");
+            return ExitCode::from(2);
+        }
+    };
+    let advertise =
+        advertise.or_else(|| loaded.config.node.advertise.clone()).filter(|v| !v.trim().is_empty());
+    let listen_hp = match parse_host_port(&listen_text) {
+        Ok(hp) => hp,
+        Err(err) => {
+            eprintln!("abx node: 无效的 --listen 地址 `{listen_text}`：{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match async_runtime() {
+        Ok(runtime) => runtime,
+        Err(message) => {
+            eprintln!("abx node: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    let result = runtime.block_on(async move {
+        let addr = abx::tunnel::resolve_socket_addr(&listen_hp.to_string()).await?;
+        let hub_addr = abx::tunnel::resolve_socket_addr(&hub_text).await?;
+        abx::tunnel::run_node(addr, node_id, token, advertise, Some(hub_addr)).await
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => report_error(false, &err),
+    }
+}
+
+fn cmd_connect(
+    node: String,
+    remote: Option<u16>,
+    local: Option<String>,
+    hub: Option<String>,
+    token: Option<String>,
+    once: bool,
+) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    let remote_port = remote.unwrap_or(loaded.config.remote.port);
+    if remote_port == 0 {
+        eprintln!("abx connect: --remote 端口不能为 0");
+        return ExitCode::from(2);
+    }
+    let local_text = local.unwrap_or_else(|| format!("127.0.0.1:{remote_port}"));
+    let local_hp = match parse_host_port(&local_text) {
+        Ok(hp) => hp,
+        Err(err) => {
+            eprintln!("abx connect: 无效的 --local 地址 `{local_text}`：{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let hub_text = match hub.or_else(|| loaded.config.node.hub.clone()) {
+        Some(v) if !v.trim().is_empty() => v,
+        _ => {
+            eprintln!("abx connect: 需要 --hub 或配置 [node].hub");
+            return ExitCode::from(2);
+        }
+    };
+    let Some(token) = token.or_else(|| {
+        let t = loaded.config.node.token.clone();
+        (!t.trim().is_empty()).then_some(t)
+    }) else {
+        eprintln!("abx connect: 需要 --token 或配置 [node].token");
+        return ExitCode::from(2);
+    };
+    let runtime = match async_runtime() {
+        Ok(runtime) => runtime,
+        Err(message) => {
+            eprintln!("abx connect: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    let result = runtime.block_on(async move {
+        let hub_addr = abx::tunnel::resolve_socket_addr(&hub_text).await?;
+        let local_addr = abx::tunnel::resolve_socket_addr(&local_hp.to_string()).await?;
+        let listener = tokio::net::TcpListener::bind(local_addr)
+            .await
+            .map_err(|err| anyhow::anyhow!("监听本地地址 {local_addr} 失败: {err}"))?;
+        let bound =
+            listener.local_addr().map_err(|err| anyhow::anyhow!("获取本地监听地址失败: {err}"))?;
+        println!("listening on {bound} → node {node}:{remote_port}（hub {hub_addr}）");
+        abx::tunnel::serve_local_forwarder(listener, hub_addr, token, node, remote_port, once).await
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => report_error(false, &err),
+    }
 }
 
 fn cmd_sync(force: bool, json: bool) -> ExitCode {
@@ -433,12 +685,32 @@ fn print_init_summary(summary: &abx::init::InitSummary) {
     }
 }
 
-fn cmd_init(role: Option<String>, dry_run: bool, sink_url: Option<String>) -> ExitCode {
+struct InitCli {
+    r#as: Option<String>,
+    dry_run: bool,
+    sink_url: Option<String>,
+    node_id: Option<String>,
+    listen: Option<String>,
+    advertise: Option<String>,
+    hub: Option<String>,
+    token: Option<String>,
+}
+
+fn cmd_init(cli: InitCli) -> ExitCode {
     let loaded = match abx::config::load() {
         Ok(loaded) => loaded,
         Err(err) => return report_error(false, &err),
     };
-    let opts = abx::init::InitOptions { role, dry_run, sink_url };
+    let opts = abx::init::InitOptions {
+        role: cli.r#as,
+        dry_run: cli.dry_run,
+        sink_url: cli.sink_url,
+        node_id: cli.node_id,
+        listen: cli.listen,
+        advertise: cli.advertise,
+        hub: cli.hub,
+        token: cli.token,
+    };
     match abx::init::run_init(&loaded, &opts, &abx::system::RealSystem) {
         Ok(summary) => {
             print_init_summary(&summary);
@@ -702,6 +974,13 @@ fn cmd_status(json: bool) -> ExitCode {
             "skill: {}（{}）",
             if report.skill.installed { "已安装" } else { "未安装" },
             report.skill.path.display()
+        );
+        println!(
+            "node: id={} listen={} hub={} token={}",
+            report.node.id.as_deref().unwrap_or("-"),
+            report.node.listen,
+            report.node.hub.as_deref().unwrap_or("-"),
+            if report.node.has_token { "已配置" } else { "未配置" }
         );
     }
     ExitCode::SUCCESS

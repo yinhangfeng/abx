@@ -2,14 +2,14 @@
 
 Agent Browser eXtension Kit — 把 Mac Chrome 的登录态（通过 [agentcookie](https://github.com/mvanhorn/agentcookie)）同步给远端机器上的 [agent-browser](https://github.com/vercel-labs/agent-browser)，并提供多 session、按需注入、远程 Chrome 隧道与 skill 安装。
 
-> 状态：**M0–M6 已完成（v0.1）**：全部 CLI 子命令（`init` / `uninstall` / `sync` / `watch` / `inject` / `relay` / `remote` / `agentcookie` / `skill` / `doctor` / `status`）与 `abw` wrapper 已实现，校验链（fmt / clippy / rustdoc / test）全绿，npm 打包流程已做 dry-run 验证。真实环境（n37 + Mac）端到端需在真机复核，步骤见 [docs/DESIGN.md](docs/DESIGN.md)。
+> 状态：**v0.1（M0–M6）+ v0.2 节点网络已实现**：全部 CLI 子命令（含 `hub` / `node` / `connect`）与 `abw --node` 已实现，校验链（fmt / clippy / rustdoc / test）通过。agentcookie source/sink 对称化、push 事件触发注入等后续方向见 [docs/DEV_PLAN.md](docs/DEV_PLAN.md)。
 >
 > 产品需求见 [docs/PRD.md](docs/PRD.md)，实现契约与架构见 [docs/DESIGN.md](docs/DESIGN.md)，开发计划见 [docs/DEV_PLAN.md](docs/DEV_PLAN.md)，决策记录见 [docs/adr/](docs/adr/)，开发约定见 [AGENTS.md](AGENTS.md)。
 
 ## 两个命令
 
-- `abx`：初始化、sync、watch、inject、relay、remote 隧道、agentcookie 包装、skill 安装、doctor/status
-- `abw`：agent-browser wrapper（默认注入同步后的 cookie state，可 `--no-cookie-sync` 关闭；`--remote` 连接本地 Mac Chrome）
+- `abx`：初始化、sync、watch、inject、relay、remote 隧道、节点网络（hub/node/connect）、agentcookie 包装、skill 安装、doctor/status
+- `abw`：agent-browser wrapper（默认注入同步后的 cookie state，可 `--no-cookie-sync` 关闭；`--remote` 连接指定 Chrome；`--node` 经节点网络连接任意节点的 Chrome）
 
 ## 工作原理
 
@@ -28,6 +28,32 @@ Mac（source）                                       远端 Linux（sink，如 
 
 - 默认 `abw ...` 会先刷新 `state.json`，并在启动新浏览器时传入 `--state`；之后由 `abx watch` 在 sidecar 变化时给已注册的 managed session 增量注入。
 - `abw --no-cookie-sync`、`ABX_NO_COOKIE_SYNC=1`、`--cdp` / `--remote` 启动的 session 不会被注入。
+
+## 节点网络（hub / node / connect）
+
+v0.2 增加一张始终保持连接的节点网络：每个安装同一套 `abx` 的机器都是节点，其中一个固定地址节点作为 `hub`（hub 自身也是普通节点）；所有节点主动连接 hub 注册。连接目标节点时优先直连其公告地址，直连失败（NAT / 防火墙 / 不同网段）自动经 hub 中继，运行期不依赖 SSH。局域网或 WireGuard 虚拟网络下体验最佳。
+
+```bash
+# 1) 在固定地址节点（如 10.66.0.5）初始化 hub
+abx init --as hub --id hub-1 --token <shared-token> [--listen 0.0.0.0:7940 --advertise 10.66.0.5:7940]
+
+# 2) 在 Mac（或其他机器）初始化为 node，加入 hub
+abx init --as node --id mac-1 --hub 10.66.0.5:7940 --token <shared-token>
+
+# 3) 任意节点上：把远端节点的 Chrome 端口转发到本地
+abx connect --node mac-1 --local 127.0.0.1:9222
+abx connect --node mac-1 --remote 9222 --local 127.0.0.1:9223 --once
+
+# 4) 任意节点上的 abw 直接连任意节点的 Chrome（本地起临时转发，再展开为 --cdp <本地端口> --pin-tab）
+abw --node mac-1 open https://example.com
+abw --node mac-1:9333 --session s1 open https://example.com
+```
+
+- 配置在 `~/.config/abx/config.toml` 的 `[node]`：`id` / `listen` / `advertise` / `hub` / `token`；`abx init --as hub|node` 会自动写入并安装常驻服务（macOS LaunchAgent，Linux systemd user unit `abx-hub.service` / `abx-node.service`）。
+- hub、node 的常驻命令分别是 `abx hub`、`abx node`；`--node` 的 hub/token 取 `[node].hub` / `[node].token`（可用 `ABX_NODE_HUB` / `ABX_NODE_TOKEN` 覆盖），目标端口默认 `remote.port`（9222）。
+- 直连：连接方先向 hub 查询目标节点公告地址，尝试直接连接目标节点的监听端口（900ms 超时），失败则改为 hub 中继；hub 自身作为目标时同样适用。
+- 安全：节点控制协议与转发连接都校验共享 token（不可为空）；token 只保存在 0600 配置文件，不在日志/状态中泄露。
+- 节点角色与 agentcookie source/sink 相互独立：同一台机器可先 `abx init --as hub|node`，再执行 `abx init --as source|sink` 叠加 cookie 同步能力。
 
 ## 安装
 
@@ -121,7 +147,7 @@ abw --remote open https://example.com   # 展开为 --cdp 9222 --pin-tab，连�
 ### 5. 诊断、状态与卸载
 
 ```bash
-abx doctor [--json]      # config / agent-browser / agentcookie / sidecar / state / registry / service / port / remote / skill
+abx doctor [--json]      # config / agent-browser / agentcookie / sidecar / state / registry / service / port / node / remote / skill
 abx status [--json]      # state/sidecar 时间与数量、managed session 数、最后注入时间、remote、skill
 abx skill install [--name <name>] [--force] [--dry-run]
 abx skill uninstall [--name <name>] [--dry-run]
@@ -136,11 +162,19 @@ abx uninstall [--dry-run]   # 仅删除带 # managed by abx 标记的文件/服�
 | `sink` | Linux | 写 `sink.yaml` + 3 个 systemd user 单元（agentcookie sink、abx relay、abx watch），并安装 `abw` 与改版 skill |
 | `sink-only` | Linux | 只装 `abx-relay` + `abx-watch`（sink 已在别处运行），并安装 `abw` 与改版 skill |
 | `runner` | 任意 | 只写默认配置、安装 `abw`/skill（以及运行 `abx agentcookie ...` 前由用户自行准备），不安装常驻服务 |
+| `hub` | 任意 | 节点网络 hub：写入 `[node]`、安装 `abx hub` 常驻服务（macOS LaunchAgent / Linux systemd）、`abw`/skill |
+| `node` | 任意 | 节点网络普通节点：写入 `[node]`（含 hub）、安装 `abx node` 常驻服务、`abw`/skill |
 
 ## 命令速查
 
 ```
-abx init [--as <source|sink|sink-only|runner>] [--sink-url <url>] [--dry-run]
+abx init [--as <source|sink|sink-only|runner|hub|node>] [--sink-url <url>]
+         [--id <node-id>] [--listen <host:port>] [--advertise <host:port>]
+         [--hub <host:port>] [--token <token>] [--dry-run]
+abx hub [--id <id>] [--listen <host:port>] [--advertise <host:port>] [--token <token>]
+abx node [--id <id>] [--listen <host:port>] [--advertise <host:port>]
+         [--hub <host:port>] [--token <token>]
+abx connect --node <id> [--remote <port>] [--local <host:port>] [--hub <host:port>] [--token <token>] [--once]
 abx uninstall [--dry-run]
 abx sync [--force] [--json]
 abx watch [--interval <ms>] [--dry-run] [--json]
@@ -157,7 +191,7 @@ abx skill uninstall [--name <name>] [--dry-run]
 abx doctor [--json]
 abx status [--json]
 
-abw [--no-cookie-sync] [--strict-cookie-sync] [--remote [port]] <agent-browser 参数...>
+abw [--no-cookie-sync] [--strict-cookie-sync] [--remote [port|host:port]] [--node <id[:port]>] <agent-browser 参数...>
 ```
 
 所有支持 `--json` 的命令统一输出 envelope：`{ "ok": true, "data": ... }` 或 `{ "ok": false, "error": "..." }`。
@@ -177,10 +211,16 @@ target = "127.0.0.1:9998"
 port = 9222
 [cookie]
 max = 3000
+[node]
+# id = "mac-1"
+listen = "0.0.0.0:7940"
+# advertise = "192.168.1.10:7940"
+# hub = "10.66.0.5:7940"
+token = ""
 # 可选：agent_browser_path / state_path / sidecar_db / domain_allowlist / domain_blocklist
 ```
 
-常用环境变量：`ABX_CONFIG`、`ABX_STATE_PATH`、`ABX_SIDECAR_DB`、`ABX_AGENT_BROWSER`、`ABX_AGENTCOOKIE`、`ABX_AGENTCOOKIE_MIRROR`、`ABX_AGENTCOOKIE_ASSET`、`ABX_REMOTE_HOST`、`ABX_REMOTE_PORT`、`ABX_WATCH_INTERVAL_MS`、`ABX_RELAY_LISTEN`、`ABX_RELAY_TARGET`、`ABX_NO_COOKIE_SYNC`、`AGENT_BROWSER_SESSION`。
+常用环境变量：`ABX_CONFIG`、`ABX_STATE_PATH`、`ABX_SIDECAR_DB`、`ABX_AGENT_BROWSER`、`ABX_AGENTCOOKIE`、`ABX_AGENTCOOKIE_MIRROR`、`ABX_AGENTCOOKIE_ASSET`、`ABX_REMOTE_HOST`、`ABX_REMOTE_PORT`、`ABX_WATCH_INTERVAL_MS`、`ABX_RELAY_LISTEN`、`ABX_RELAY_TARGET`、`ABX_NO_COOKIE_SYNC`、`ABX_NODE_ID`、`ABX_NODE_LISTEN`、`ABX_NODE_ADVERTISE`、`ABX_NODE_HUB`、`ABX_NODE_TOKEN`、`AGENT_BROWSER_SESSION`。
 
 ## 排错
 
@@ -190,7 +230,8 @@ max = 3000
 - 下载 agentcookie 失败（GitHub https 被拦）：设置 `ABX_AGENTCOOKIE_MIRROR` / `ABX_AGENTCOOKIE_ASSET`，或手动把二进制放到 `~/.local/share/abx/bin/agentcookie-v1.11.0`。
 - 登录态没同步：确认 Mac 上 LaunchAgent 已加载（`launchctl print gui/$(id -u)/com.yinhangfeng.agentcookie-source`）、n37 上 sink/relay/watch 三个 unit 为 `active`、`abx status` 中 `state`/`sidecar` 时间在更新；`abx sync --force` 与 `abx inject --all-managed --dry-run` 可手动验证链路。
 - 哪些站点无法同步：只同步 cookie，不含 localStorage / IndexedDB；DBSC 绑定会话的站点（如 Google）复制 cookie 无效；`abx skill` 安装的 `agent-browser` skill 中「abx 扩展」章节有完整说明。
-- 跳过注入的 session：`abx inject --all-managed --dry-run` / `abx watch --dry-run` 的 `skipped` 会显示 `disabled`（`--no-cookie-sync`）、`external`（`--cdp` / `--remote`）、`unregistered`。
+- 跳过注入的 session：`abx inject --all-managed --dry-run` / `abx watch --dry-run` 的 `skipped` 会显示 `disabled`（`--no-cookie-sync`）、`external`（`--cdp` / `--remote` / `--node`）、`unregistered`。
+- `abw --node` 连不上：先确认提示里的 hub 地址与 token（`abx status` 看 `node` 行）、目标节点已运行 `abx node` 且与本机网络可达；临时用 `abx connect --node <id> --once` 验证隧道，再检查目标 Chrome 是否开启远程调试端口。
 
 ## 本地开发
 
@@ -200,7 +241,7 @@ just test         # cargo nextest run --workspace --all-features
 just lint
 ```
 
-当前测试共 171 个（`abx-core` 57、`abx` 单元 83、CLI 集成 31）。npm 打包演练（无需登录，仅 dry-run）：
+当前测试共 186 个（`abx-core` 61、`abx` 单元 92、CLI 集成 33）。npm 打包演练（无需登录，仅 dry-run）：
 
 ```bash
 cd npm/abx-cli && npm pack --dry-run

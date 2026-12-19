@@ -28,6 +28,11 @@ fn abx(home: &Path) -> Command {
         "ABX_REMOTE_HOST",
         "ABX_REMOTE_PORT",
         "ABX_WATCH_INTERVAL_MS",
+        "ABX_NODE_ID",
+        "ABX_NODE_LISTEN",
+        "ABX_NODE_ADVERTISE",
+        "ABX_NODE_HUB",
+        "ABX_NODE_TOKEN",
     ] {
         cmd.env_remove(key);
     }
@@ -75,6 +80,9 @@ fn abx_help_lists_subcommands() {
         "skill",
         "doctor",
         "status",
+        "hub",
+        "node",
+        "connect",
     ] {
         assert!(stdout.contains(sub), "help 缺少子命令 {sub}: {stdout}");
     }
@@ -851,4 +859,42 @@ fn skill_uninstall_dry_run_keeps_file() {
     let real = abx(home.path()).args(["skill", "uninstall"]).output().unwrap();
     assert!(real.status.success());
     assert!(!path.exists());
+}
+
+#[test]
+fn abw_help_and_node_requires_hub_config() {
+    let out = Command::new(env!("CARGO_BIN_EXE_abw")).arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--node"), "{stdout}");
+
+    let home = tempfile::tempdir().unwrap();
+    let out = abw(home.path()).args(["--node", "mac-1", "open", "https://x"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("ABX_NODE_HUB") || stderr.contains("[node].hub"), "{stderr}");
+}
+
+#[test]
+fn init_node_role_dry_run_validates_and_plans_service() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path())
+        .args([
+            "init",
+            "--as",
+            "node",
+            "--dry-run",
+            "--id",
+            "mac-1",
+            "--hub",
+            "10.66.0.5:7940",
+            "--token",
+            "secret",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[dry-run]"), "{stdout}");
+    assert!(!home.path().join(".config/abx/config.toml").exists());
 }

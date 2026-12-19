@@ -1,4 +1,4 @@
-# abx 设计说明与已实现契约（v0.1）
+# abx 设计说明与已实现契约（v0.1 + v0.2 节点网络）
 
 本文档记录 M0–M6 实现完成后的架构、关键契约与与 PRD 草案的差异；产品目标见 [PRD.md](PRD.md)，每个里程碑的实施决策见 [adr/](adr/)。
 
@@ -113,6 +113,27 @@ abx 生成的文件带 `# managed by abx`（plist 用 `<!-- managed by abx -->`�
 
 - `doctor` 检查项：`config`、`agent-browser`（缺失 fail）、`agentcookie`、`sidecar`、`state`（解析失败 fail）、`registry`、`service`、`port`（Linux 初始化后）、`remote`、`skill`；配置损坏时 `config::load_lenient` 退回默认并报告 fail；单项异常不影响其余检查。
 - `status` 输出（camelCase）：`state{path,exists,modifiedAt,count}`、`sidecar{...}`、`registry{path,entries,activeManaged}`、`lastInject{lastInjectAt,sessions,cookies}|null`、`remote{pid,running,host,port,logPath,pidPath}`、`skill{name,path,installed}`。watcher 在非 dry-run 且实际有注入时写 `watch-state.json`。
+
+### 3.12 节点网络（v0.2）
+
+- **模型**：每台机器运行同一套 `abx`，一个固定地址节点充当 `hub`（同时也是普通节点）；其余节点运行 `abx node` 主动连接 hub 注册，保持控制长连接（断开 2 秒重连）。任意节点都可以作为 `abx connect` / `abw --node` 的发起端。
+- **协议**（`abx-core::node::NodeMessage`，单行 JSON，`type` 字段 snake_case；握手后同一条 TCP 连接进入裸字节流）：
+  - `register` / `register_ok`：节点注册（token、node_id、listen_port、可选 advertise）；hub 记录其直连地址（advertise，否则来源 IP + listen_port）。
+  - `lookup` / `lookup_ok`：查询目标节点在线状态与直连地址；查询 hub 自身时使用 hub 的 `advertise`。
+  - `connect` / `connect_ok`：直连目标节点的监听端口并指定 `target_port`，随后裸字节转发到目标本地 `127.0.0.1:target_port`。
+  - `relay_open` / `relay_open_ok` + `relay_request` / `relay_join` / `relay_join_ok`：直连不可达或未知时由 hub 牵线，在 hub 上把发起连接与目标节点主动回连的 TCP 流配对后双向复制。目标为 hub 自身时直接连接本机 `target_port`。
+  - `error`：token 错误、节点不在线等。
+- **连接选择**：`open_tunnel` 先向 hub `lookup`；有直连地址时尝试直连（总超时 900ms），失败或没有直连地址才走 hub 中继；每步日志输出到 stderr。
+- **握手读取**：控制行逐字节读到 `\n`（上限 64KiB），避免 `BufReader` 预读吞掉紧随其后的裸数据。
+- **`abx connect`**：监听本地地址（默认 `127.0.0.1:<remote_port>`），每个本地连接建立一条到目标节点 `target_port` 的隧道并双向复制；`--once` 处理一个连接后退出。hub/token 缺省取 `[node].hub` / `[node].token`。
+- **`abw --node <id[:port]>`**：在后台线程启动仅监听 `127.0.0.1:0` 的临时转发器，把参数改写为 `--remote <本地端口>`（external 模式，不注入 cookie state），随后按 `--remote` 规则展开 `--cdp <本地端口> --pin-tab`。使用前要求配置 `[node].hub` 与非空 `[node].token`。
+- **`abx init --as hub|node`**：把 `--id/--listen/--advertise/--hub/--token` 合并进 `config.toml` 的 `[node]` 节（保留其他段与注释），写入平台常驻服务：
+  - macOS：`~/Library/LaunchAgents/com.yinhangfeng.abx-{hub,node}.plist`，执行 `abx hub` / `abx node`。
+  - Linux：`~/.config/systemd/user/abx-{hub,node}.service`，`systemctl --user enable --now`。
+  - 这两个角色不下载 agentcookie，可与 `source`/`sink` 角色叠加执行。
+- **卸载**：`abx uninstall` 同样清理 `abx-hub` / `abx-node` 的服务单元/plist。
+- **诊断与状态**：`abx doctor` 增加 `node` 项（是否配置 id/hub 与 token）；`abx status` 的 `node` 字段输出 id/listen/hub 与 `hasToken`（不输出 token 明文）。
+- **限制/后续**：当前协议为单 hub、无 TLS（依赖局域网 / WireGuard 等可信网络）；多 endpoint/profile/domain ACL、agentcookie source/sink 对称化、push 事件触发注入、本地 agent-browser 同步仍在后续计划中。
 
 ## 4. 与 PRD 草案的差异 / 已定决策
 

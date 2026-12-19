@@ -12,8 +12,10 @@ use crate::skill::{self, SkillInstallOptions};
 use crate::sync::unix_now;
 use crate::system::System;
 use crate::templates::{
-    self, DEFAULT_CHROME_DB_REL, LAUNCH_AGENT_FILE, LAUNCH_AGENT_LABEL, MANAGED_MARKER,
-    PLIST_MARKER, SourceYamlDecision, UNIT_ABX_RELAY, UNIT_ABX_WATCH, UNIT_AGENTCOOKIE_SINK,
+    self, DEFAULT_CHROME_DB_REL, LAUNCH_AGENT_FILE, LAUNCH_AGENT_HUB_FILE, LAUNCH_AGENT_HUB_LABEL,
+    LAUNCH_AGENT_LABEL, LAUNCH_AGENT_NODE_FILE, LAUNCH_AGENT_NODE_LABEL, MANAGED_MARKER,
+    PLIST_MARKER, SourceYamlDecision, UNIT_ABX_HUB, UNIT_ABX_NODE, UNIT_ABX_RELAY, UNIT_ABX_WATCH,
+    UNIT_AGENTCOOKIE_SINK,
 };
 
 /// `abx init --as` 支持的角色。
@@ -27,6 +29,10 @@ pub enum Role {
     SinkOnly,
     /// 只装配置、abw 与 skill，不配置 sink/source 服务。
     Runner,
+    /// 节点网络 hub：安装配置与 `abx hub` 常驻服务（同一套 abx，自身也是节点）。
+    Hub,
+    /// 节点网络普通节点：安装配置与 `abx node` 常驻服务并加入 hub。
+    Node,
 }
 
 impl Role {
@@ -34,16 +40,18 @@ impl Role {
     ///
     /// # Errors
     ///
-    /// 取值不是 `source` / `sink` / `sink-only` / `runner` 时返回错误。
+    /// 取值不是已知角色时返回错误。
     pub fn parse(raw: &str) -> Result<Self> {
         match raw {
             "source" => Ok(Self::Source),
             "sink" => Ok(Self::Sink),
             "sink-only" => Ok(Self::SinkOnly),
             "runner" => Ok(Self::Runner),
-            other => {
-                Err(anyhow!("无效的 --as 角色 `{other}`（可选：source、sink、sink-only、runner）"))
-            }
+            "hub" => Ok(Self::Hub),
+            "node" => Ok(Self::Node),
+            other => Err(anyhow!(
+                "无效的 --as 角色 `{other}`（可选：source、sink、sink-only、runner、hub、node）"
+            )),
         }
     }
 
@@ -55,6 +63,8 @@ impl Role {
             Self::Sink => "sink",
             Self::SinkOnly => "sink-only",
             Self::Runner => "runner",
+            Self::Hub => "hub",
+            Self::Node => "node",
         }
     }
 
@@ -74,6 +84,16 @@ pub struct InitOptions {
     pub dry_run: bool,
     /// macOS source 的 `sink.url`（生成 source.yaml 用）。
     pub sink_url: Option<String>,
+    /// `hub` / `node` 角色的节点 id。
+    pub node_id: Option<String>,
+    /// `hub` / `node` 角色的监听地址。
+    pub listen: Option<String>,
+    /// `hub` / `node` 角色的直连公告地址。
+    pub advertise: Option<String>,
+    /// `node` 角色要加入的 hub 地址。
+    pub hub: Option<String>,
+    /// 节点网络共享 token。
+    pub token: Option<String>,
 }
 
 /// `abx init` / `abx uninstall` 的摘要（`--json` 输出）。
@@ -145,7 +165,13 @@ pub fn run_init_with(
     // 1) 默认配置（仅在不存在时写入，不覆盖用户修改）
     ensure_default_config(loaded, sys, dry_run, &mut summary)?;
 
-    // 2) 托管 agentcookie 二进制（runner 不需要）
+    // 2) 节点网络角色（hub / node）：不依赖 agentcookie，只安装配置、服务、abw 与 skill
+    if matches!(role, Role::Hub | Role::Node) {
+        init_node_network(loaded, opts, role == Role::Hub, sys, dry_run, home, &mut summary)?;
+        return Ok(summary);
+    }
+
+    // 3) 托管 agentcookie 二进制（runner 不需要）
     let agentcookie_path = if role == Role::Runner {
         None
     } else {
@@ -171,8 +197,179 @@ pub fn run_init_with(
             summary.action("runner 角色：仅安装配置、abw 与 skill；不配置 sink/source 服务");
             install_abw_and_skill(loaded, home, sys, dry_run, &mut summary)?;
         }
+        Role::Hub | Role::Node => {}
     }
     Ok(summary)
+}
+
+fn init_node_network(
+    loaded: &LoadedConfig,
+    opts: &InitOptions,
+    is_hub: bool,
+    sys: &dyn System,
+    dry_run: bool,
+    home: &Path,
+    summary: &mut InitSummary,
+) -> Result<()> {
+    let current = &loaded.config.node;
+    let id = opts
+        .node_id
+        .clone()
+        .or_else(|| current.id.clone())
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+        anyhow!("init --as {} 需要 --id（或配置 [node].id）", if is_hub { "hub" } else { "node" })
+    })?;
+    let token = opts
+        .token
+        .clone()
+        .or_else(|| Some(current.token.clone()).filter(|v| !v.trim().is_empty()))
+        .ok_or_else(|| {
+            anyhow!(
+                "init --as {} 需要 --token（或配置 [node].token）",
+                if is_hub { "hub" } else { "node" }
+            )
+        })?;
+    let listen = opts.listen.clone().unwrap_or_else(|| current.listen.clone());
+    abx_core::parse_host_port(&listen)
+        .map_err(|err| anyhow!("无效的 --listen 地址 `{listen}`：{err}"))?;
+    let advertise = opts.advertise.clone().or_else(|| current.advertise.clone());
+    if let Some(addr) = advertise.as_deref().filter(|v| !v.trim().is_empty()) {
+        abx_core::parse_host_port(addr)
+            .map_err(|err| anyhow!("无效的 --advertise 地址 `{addr}`：{err}"))?;
+    }
+    let hub = if is_hub {
+        opts.hub.clone().or_else(|| current.hub.clone())
+    } else {
+        let hub = opts
+            .hub
+            .clone()
+            .or_else(|| current.hub.clone())
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| anyhow!("init --as node 需要 --hub（或配置 [node].hub）"))?;
+        abx_core::parse_host_port(&hub)
+            .map_err(|err| anyhow!("无效的 --hub 地址 `{hub}`：{err}"))?;
+        Some(hub)
+    };
+    let node_cfg = abx_core::config::NodeConfig {
+        id: Some(id.trim().to_string()),
+        listen,
+        advertise,
+        hub,
+        token: token.trim().to_string(),
+    };
+
+    // 1) 更新 config.toml 的 [node] 节（保留其他配置与注释）
+    let config_path = &loaded.paths.config_path;
+    let existing = sys.read_to_string(config_path)?.unwrap_or_default();
+    let base = if existing.trim().is_empty() {
+        templates::default_config_toml()
+    } else {
+        existing.clone()
+    };
+    let merged = templates::merge_node_config(&base, &node_cfg);
+    // 校验合并后的配置仍可解析
+    abx_core::config::Config::parse(&merged)
+        .map_err(|err| anyhow!("合并 [node] 配置后解析失败：{err}"))?;
+    if existing.trim().is_empty() || merged != existing {
+        summary.action(format!("更新节点配置 [node]: {}", config_path.display()));
+        if !dry_run {
+            sys.write_file(config_path, &merged, 0o600)?;
+        }
+    } else {
+        summary.action(format!("节点配置 [node] 已是最新: {}", config_path.display()));
+    }
+
+    // 2) 安装常驻服务
+    install_node_service(is_hub, sys, dry_run, home, summary)?;
+
+    // 3) abw 与 skill
+    install_abw_and_skill(loaded, home, sys, dry_run, summary)?;
+    summary.warn(format!(
+        "节点已配置为运行 `abx {}`；如需同时在该机器同步 cookie，可再执行 abx init --as source/sink",
+        if is_hub { "hub" } else { "node" }
+    ));
+    summary.warn(
+        "如需用 abw --node 连接其他节点 Chrome，请确认目标 Chrome 已开启远程调试端口（默认 9222）",
+    );
+    Ok(())
+}
+
+fn install_node_service(
+    is_hub: bool,
+    sys: &dyn System,
+    dry_run: bool,
+    home: &Path,
+    summary: &mut InitSummary,
+) -> Result<()> {
+    let abx_exe = sys.current_exe()?;
+    if sys.is_macos() {
+        let (label, file, log_file) = if is_hub {
+            (LAUNCH_AGENT_HUB_LABEL, LAUNCH_AGENT_HUB_FILE, "abx-hub.log")
+        } else {
+            (LAUNCH_AGENT_NODE_LABEL, LAUNCH_AGENT_NODE_FILE, "abx-node.log")
+        };
+        let plist_path = home.join("Library/LaunchAgents").join(file);
+        let log_path = home.join(".abx").join(log_file);
+        let plist = templates::node_launch_agent_plist(
+            is_hub,
+            &abx_exe,
+            &log_path,
+            &templates::default_path_env(home),
+        );
+        if sys.read_to_string(&plist_path)?.as_deref() == Some(plist.as_str()) {
+            summary.action(format!("LaunchAgent 已是最新: {}", plist_path.display()));
+        } else {
+            summary.action(format!("写入 LaunchAgent: {}", plist_path.display()));
+            if !dry_run {
+                sys.write_file(&plist_path, &plist, 0o644)?;
+            }
+        }
+        let label_domain = format!("gui/{}", sys.uid().unwrap_or(501));
+        let manual = format!("launchctl bootstrap {label_domain} \"{}\"", plist_path.display());
+        if dry_run {
+            summary.action(format!("将执行: {manual}"));
+        } else {
+            let bootout_target = format!("{label_domain}/{label}");
+            let _ = sys.run("launchctl", &["bootout", &bootout_target]);
+            match sys.run("launchctl", &["bootstrap", &label_domain, &plist_path.to_string_lossy()])
+            {
+                Ok(out) if out.success => {
+                    summary.action(format!("已启动 {label}（{label_domain}）"));
+                }
+                Ok(out) => summary.warn(format!(
+                    "launchctl bootstrap 失败: {}；请手工执行: {manual}",
+                    out.stderr.trim()
+                )),
+                Err(err) => {
+                    summary.warn(format!("无法执行 launchctl（{err:#}）；请手工执行: {manual}"));
+                }
+            }
+        }
+    } else {
+        let unit =
+            templates::node_systemd_unit(is_hub, &abx_exe, &templates::default_path_env(home));
+        let unit_path = home.join(".config/systemd/user").join(unit.name);
+        if sys.read_to_string(&unit_path)?.as_deref() == Some(unit.content.as_str()) {
+            summary.action(format!("systemd 单元已是最新: {}", unit_path.display()));
+        } else {
+            summary.action(format!("写入 systemd 单元: {}", unit_path.display()));
+            if !dry_run {
+                sys.write_file(&unit_path, &unit.content, 0o644)?;
+            }
+        }
+        let manual = format!(
+            "systemctl --user daemon-reload && systemctl --user enable --now {}",
+            unit.name
+        );
+        if dry_run {
+            summary.action(format!("将执行: {manual}"));
+        } else {
+            activate_systemd_units(&[unit.name], sys, &manual, summary);
+        }
+    }
+
+    Ok(())
 }
 
 fn ensure_default_config(
@@ -527,7 +724,8 @@ fn uninstall_systemd_units(
 ) -> Result<()> {
     let units_dir = home.join(".config/systemd/user");
     let mut removed_units: Vec<&str> = Vec::new();
-    for name in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_RELAY, UNIT_ABX_WATCH] {
+    for name in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_RELAY, UNIT_ABX_WATCH, UNIT_ABX_HUB, UNIT_ABX_NODE]
+    {
         let path = units_dir.join(name);
         let Some(text) = sys.read_to_string(&path)? else {
             continue;
@@ -574,26 +772,32 @@ fn uninstall_launch_agent(
     sys: &dyn System,
     summary: &mut InitSummary,
 ) -> Result<()> {
-    let plist_path = home.join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE);
-    let Some(text) = sys.read_to_string(&plist_path)? else {
-        return Ok(());
-    };
-    if !text.contains(PLIST_MARKER) {
-        summary.action(format!("保留非 abx 管理的 LaunchAgent: {}", plist_path.display()));
-        return Ok(());
-    }
-    summary.action(format!("删除 LaunchAgent: {}", plist_path.display()));
-    if dry_run {
-        return Ok(());
-    }
     let domain = format!("gui/{}", sys.uid().unwrap_or(501));
-    let target = format!("{domain}/{LAUNCH_AGENT_LABEL}");
-    match sys.run("launchctl", &["bootout", &target]) {
-        Ok(out) if out.success => summary.action(format!("已停止 LaunchAgent（{target}）")),
-        Ok(_) => {}
-        Err(err) => summary.warn(format!("无法执行 launchctl（{err:#}）")),
+    for (file, label) in [
+        (LAUNCH_AGENT_FILE, LAUNCH_AGENT_LABEL),
+        (LAUNCH_AGENT_HUB_FILE, LAUNCH_AGENT_HUB_LABEL),
+        (LAUNCH_AGENT_NODE_FILE, LAUNCH_AGENT_NODE_LABEL),
+    ] {
+        let plist_path = home.join("Library/LaunchAgents").join(file);
+        let Some(text) = sys.read_to_string(&plist_path)? else {
+            continue;
+        };
+        if !text.contains(PLIST_MARKER) {
+            summary.action(format!("保留非 abx 管理的 LaunchAgent: {}", plist_path.display()));
+            continue;
+        }
+        summary.action(format!("删除 LaunchAgent: {}", plist_path.display()));
+        if dry_run {
+            continue;
+        }
+        let target = format!("{domain}/{label}");
+        match sys.run("launchctl", &["bootout", &target]) {
+            Ok(out) if out.success => summary.action(format!("已停止 LaunchAgent（{target}）")),
+            Ok(_) => {}
+            Err(err) => summary.warn(format!("无法执行 launchctl（{err:#}）")),
+        }
+        sys.remove_file(&plist_path)?;
     }
-    sys.remove_file(&plist_path)?;
     Ok(())
 }
 
@@ -911,6 +1115,7 @@ mod tests {
             role: Some("source".into()),
             dry_run: false,
             sink_url: Some("http://10.37.52.33:9999".into()),
+            ..InitOptions::default()
         };
         let summary = run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
         assert_eq!(summary.role, "source");
@@ -1016,5 +1221,37 @@ mod tests {
         let summary = run_uninstall(&loaded, false, &sys).unwrap();
         assert!(sys.exists(&unit));
         assert!(summary.actions.iter().any(|a| a.contains("保留非 abx 管理的单元")));
+    }
+
+    #[test]
+    fn init_node_role_writes_config_unit_and_skips_agentcookie() {
+        let home = tempfile::TempDir::new().unwrap();
+        let loaded = LoadedConfig {
+            config: Config::default(),
+            paths: Paths::resolve(home.path(), |_| None),
+            rules: DomainRules::default(),
+            max_cookies: 3000,
+        };
+        let sys = FakeSys { is_macos: false, uid: Some(501), ..FakeSys::default() };
+        let opts = InitOptions {
+            role: Some("node".into()),
+            node_id: Some("mac-1".into()),
+            listen: Some("0.0.0.0:7940".into()),
+            hub: Some("10.66.0.5:7940".into()),
+            token: Some("secret".into()),
+            ..InitOptions::default()
+        };
+        let summary = run_init_with(&loaded, &opts, &sys, &CurlDownloader, &|_| None).unwrap();
+        assert_eq!(summary.role, "node");
+        let config_text = sys.get(&loaded.paths.config_path).unwrap();
+        let config = Config::parse(&config_text).unwrap();
+        assert_eq!(config.node.id.as_deref(), Some("mac-1"));
+        assert_eq!(config.node.hub.as_deref(), Some("10.66.0.5:7940"));
+        assert_eq!(config.node.token, "secret");
+        let unit = sys.get(&home.path().join(".config/systemd/user/abx-node.service")).unwrap();
+        assert!(unit.contains("ExecStart="), "{unit}");
+        assert!(unit.contains(" node\n"), "{unit}");
+        // node 角色不下载 agentcookie
+        assert!(sys.commands.borrow().iter().all(|c| !c.contains("agentcookie")));
     }
 }

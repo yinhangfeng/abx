@@ -1,6 +1,6 @@
 # abx 开发计划（交接给开发 Agent）
 
-- 状态：M0–M6 全部完成（v0.1）
+- 状态：M0–M6 全部完成（v0.1）；v0.2 节点网络基础已完成（hub/node/connect + `abw --node`）
 - 日期：2026-12-19
 - 配套文档：产品需求 [`docs/PRD.md`](PRD.md)、开发约定 [`AGENTS.md`](../AGENTS.md)、架构决策 [`docs/adr/`](adr/)
 - 仓库：`github.com/yinhangfeng/abx`（本地 `gwm` 布局：`/data00/home/yinhangfeng/onenet-workdir/github/yinhangfeng/abx`）
@@ -425,3 +425,17 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - watcher 注入策略定为「sidecar 变化时对 managed session 全量重发 state cookies（`Storage.setCookies` 只增/覆盖）」，不做跨轮 diff；如后续有性能需要再做增量。
 - `abx remote setup <host>` 的远端安装命令：通过 SSH 执行 npm 安装 abx（`npm install -g abx-cli` 或配置的 registry），远端缺 `node>=22` / `npm` 时**直接报错**，不自动装 node；不通过 SCP 复制本地文件。
 - `abx init` 是否自动完成 agentcookie 配对（sink URL / shared_secret）：当前默认为不自动生成密钥，缺失时提示用户手动提供或用 `abx agentcookie` 原生命令完成。
+
+---
+
+## 7. v0.2 节点网络（已交付基础）
+
+- [x] `abx-core`：`[node]` 配置（`id`/`listen`/`advertise`/`hub`/`token`，`ABX_NODE_*` 覆盖）与 `NodeMessage` 协议模型。
+- [x] `abx`：`tunnel` 模块（TCP JSON 行控制协议 + 裸字节转发；节点注册/发现/直连/中继）+ 单元测试（直连、不可达回退中继、token 拒绝、本地转发）。
+- [x] CLI：`abx hub`、`abx node`、`abx connect [--once]`。
+- [x] `abw --node <id[:port]>`：临时本地转发 + 改写为 `--remote`（external）。
+- [x] `abx init --as hub|node`：合并 `[node]` 配置、安装 LaunchAgent/systemd 常驻服务；`uninstall` 清理。
+- [x] `abx doctor` / `abx status` 节点配置检查与展示。
+- [x] 文档（README / DESIGN）更新与本地校验链。
+- [x] Mac ↔ win11 真机验证（hub/node/connect/中继）。
+- 后续方向（未开始）：agentcookie source/sink 对称化（Linux source → Mac sink、同节点多角色）；push 成功事件直接触发 watch 注入（轮询仅低频兜底）；本地 agent-source → 本机 abw 同步；多 endpoint/profile/domain 隔离与 ACL；可选 SSH bootstrap 自动安装另一节点。

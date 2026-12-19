@@ -4,6 +4,8 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use abx_core::config::NodeConfig;
+
 /// 配置文件 / YAML / systemd 单元中的托管标记（行注释）。
 pub const MANAGED_MARKER: &str = "# managed by abx";
 /// plist 中的托管标记（XML 注释）。
@@ -12,12 +14,24 @@ pub const PLIST_MARKER: &str = "<!-- managed by abx -->";
 pub const LAUNCH_AGENT_LABEL: &str = "com.yinhangfeng.agentcookie-source";
 /// `LaunchAgent` 文件名。
 pub const LAUNCH_AGENT_FILE: &str = "com.yinhangfeng.agentcookie-source.plist";
+/// node 网络 hub 角色的 `LaunchAgent` label。
+pub const LAUNCH_AGENT_HUB_LABEL: &str = "com.yinhangfeng.abx-hub";
+/// node 网络 hub 角色的 `LaunchAgent` 文件名。
+pub const LAUNCH_AGENT_HUB_FILE: &str = "com.yinhangfeng.abx-hub.plist";
+/// node 网络 node 角色的 `LaunchAgent` label。
+pub const LAUNCH_AGENT_NODE_LABEL: &str = "com.yinhangfeng.abx-node";
+/// node 网络 node 角色的 `LaunchAgent` 文件名。
+pub const LAUNCH_AGENT_NODE_FILE: &str = "com.yinhangfeng.abx-node.plist";
 /// systemd 单元名：agentcookie sink。
 pub const UNIT_AGENTCOOKIE_SINK: &str = "agentcookie-sink.service";
 /// systemd 单元名：abx relay。
 pub const UNIT_ABX_RELAY: &str = "abx-relay.service";
 /// systemd 单元名：abx watch。
 pub const UNIT_ABX_WATCH: &str = "abx-watch.service";
+/// systemd 单元名：abx hub。
+pub const UNIT_ABX_HUB: &str = "abx-hub.service";
+/// systemd 单元名：abx node。
+pub const UNIT_ABX_NODE: &str = "abx-node.service";
 /// macOS Chrome 默认 Cookies 数据库路径（相对用户主目录）。
 pub const DEFAULT_CHROME_DB_REL: &str = "Library/Application Support/Google/Chrome/Default/Cookies";
 
@@ -47,8 +61,77 @@ target = \"127.0.0.1:9998\"\n\
 port = 9222\n\
 \n\
 [cookie]\n\
-max = 3000\n"
+max = 3000\n\
+\n\
+[node]\n\
+# 节点 id（abx hub / abx node / abw --node 使用；可用 ABX_NODE_ID 覆盖）\n\
+# id = \"mac-1\"\n\
+listen = \"{listen}\"\n\
+# 注册给 hub 的直连地址（留空则由 hub 使用来源 IP + listen 端口）\n\
+# advertise = \"192.168.1.10:7940\"\n\
+# 上游 hub 地址（abx node / abw --node / abx connect 使用）\n\
+# hub = \"10.66.0.5:7940\"\n\
+token = \"\"\n",
+        listen = abx_core::config::DEFAULT_NODE_LISTEN,
     )
+}
+
+/// 生成或替换 `[node]` 配置节，保留文件中其他内容与注释。
+#[must_use]
+pub fn merge_node_config(existing: &str, node: &NodeConfig) -> String {
+    let mut section = String::from("[node]\n");
+    if let Some(id) = node.id.as_deref().filter(|v| !v.trim().is_empty()) {
+        let _ = writeln!(section, "id = {}", toml_string(id));
+    }
+    let _ = writeln!(section, "listen = {}", toml_string(&node.listen));
+    if let Some(advertise) = node.advertise.as_deref().filter(|v| !v.trim().is_empty()) {
+        let _ = writeln!(section, "advertise = {}", toml_string(advertise));
+    }
+    if let Some(hub) = node.hub.as_deref().filter(|v| !v.trim().is_empty()) {
+        let _ = writeln!(section, "hub = {}", toml_string(hub));
+    }
+    let _ = writeln!(section, "token = {}", toml_string(&node.token));
+
+    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
+    let start = lines.iter().position(|line| is_table_header(line, "node"));
+    let mut output = String::new();
+    if let Some(start) = start {
+        let end = lines
+            .iter()
+            .enumerate()
+            .skip(start + 1)
+            .find(|(_, line)| line.trim_start().starts_with('['))
+            .map_or(lines.len(), |(idx, _)| idx);
+        for line in &lines[..start] {
+            output.push_str(line);
+        }
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&section);
+        for line in &lines[end..] {
+            output.push_str(line);
+        }
+    } else {
+        output.push_str(existing);
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        if !output.is_empty() && !output.ends_with("\n\n") {
+            output.push('\n');
+        }
+        output.push_str(&section);
+    }
+    output
+}
+
+fn is_table_header(line: &str, name: &str) -> bool {
+    let before_comment = line.split('#').next().unwrap_or("").trim();
+    before_comment == format!("[{name}]")
+}
+
+fn toml_string(value: &str) -> String {
+    toml::Value::String(value.to_string()).to_string()
 }
 
 /// 新建 sink.yaml 的模板（含 `live_cdp.enabled: false` 与 `skip_chrome_sqlite: true`）。
@@ -174,9 +257,41 @@ pub fn blocklist_yaml_template() -> String {
 /// 生成 macOS `LaunchAgent` plist（`ProgramArguments` 必须包含 `--skip-local-storage`）。
 #[must_use]
 pub fn launch_agent_plist(agentcookie_path: &Path, log_path: &Path, path_env: &str) -> String {
-    let bin = xml_escape(&agentcookie_path.to_string_lossy());
+    let args = vec![
+        agentcookie_path.to_string_lossy().into_owned(),
+        "source".to_string(),
+        "--watch".to_string(),
+        "--skip-local-storage".to_string(),
+    ];
+    launch_agent_with_args(LAUNCH_AGENT_LABEL, &args, log_path, path_env)
+}
+
+/// 生成 `abx hub` / `abx node` 常驻服务的 macOS `LaunchAgent` plist。
+#[must_use]
+pub fn node_launch_agent_plist(
+    is_hub: bool,
+    abx_path: &Path,
+    log_path: &Path,
+    path_env: &str,
+) -> String {
+    let (label, subcommand) =
+        if is_hub { (LAUNCH_AGENT_HUB_LABEL, "hub") } else { (LAUNCH_AGENT_NODE_LABEL, "node") };
+    let args = vec![abx_path.to_string_lossy().into_owned(), subcommand.to_string()];
+    launch_agent_with_args(label, &args, log_path, path_env)
+}
+
+fn launch_agent_with_args(
+    label: &str,
+    program_args: &[String],
+    log_path: &Path,
+    path_env: &str,
+) -> String {
     let log = xml_escape(&log_path.to_string_lossy());
     let env_path = xml_escape(path_env);
+    let mut args_xml = String::new();
+    for arg in program_args {
+        let _ = writeln!(args_xml, "    <string>{}</string>", xml_escape(arg));
+    }
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -184,13 +299,10 @@ pub fn launch_agent_plist(agentcookie_path: &Path, log_path: &Path, path_env: &s
 <plist version=\"1.0\">\n\
 <dict>\n\
   <key>Label</key>\n\
-  <string>{LAUNCH_AGENT_LABEL}</string>\n\
+  <string>{label}</string>\n\
   <key>ProgramArguments</key>\n\
   <array>\n\
-    <string>{bin}</string>\n\
-    <string>source</string>\n\
-    <string>--watch</string>\n\
-    <string>--skip-local-storage</string>\n\
+{args_xml}\
   </array>\n\
   <key>RunAtLoad</key>\n\
   <true/>\n\
@@ -301,6 +413,38 @@ WantedBy=default.target\n"
         ),
     });
     units
+}
+
+/// 生成 `abx hub` / `abx node` 常驻服务的 Linux `systemd` user 单元。
+#[must_use]
+pub fn node_systemd_unit(is_hub: bool, abx_path: &Path, path_env: &str) -> SystemdUnit {
+    let (name, subcommand, desc) = if is_hub {
+        (UNIT_ABX_HUB, "hub", "abx hub 节点网络（由 abx 管理）")
+    } else {
+        (UNIT_ABX_NODE, "node", "abx node 节点网络（由 abx 管理）")
+    };
+    let abx = systemd_quote(&abx_path.to_string_lossy());
+    SystemdUnit {
+        name,
+        content: format!(
+            "{MANAGED_MARKER}\n\
+[Unit]\n\
+Description={desc}\n\
+After=network-online.target\n\
+Wants=network-online.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+WorkingDirectory=%h\n\
+Environment=\"PATH={path_env}\"\n\
+ExecStart={abx} {subcommand}\n\
+Restart=on-failure\n\
+RestartSec=3\n\
+\n\
+[Install]\n\
+WantedBy=default.target\n"
+        ),
+    }
 }
 
 /// 生成服务单元/LaunchAgent 使用的 `PATH`（使用真实家目录，避免 systemd/launchd 不展开 `$HOME`）。
@@ -478,5 +622,46 @@ mod tests {
             "/usr/bin",
         );
         assert!(units[0].content.contains("ExecStart=\"/Users/me/My Apps/abx\" relay"));
+    }
+
+    #[test]
+    fn merge_node_config_inserts_and_replaces_preserving_other_sections() {
+        let node = NodeConfig {
+            id: Some("mac-1".into()),
+            listen: "0.0.0.0:7940".into(),
+            advertise: None,
+            hub: Some("10.66.0.5:7940".into()),
+            token: "secret".into(),
+        };
+        let inserted = merge_node_config("# top\n[watch]\ninterval_ms = 7000\n", &node);
+        assert!(inserted.contains("# top"), "{inserted}");
+        assert!(inserted.contains("interval_ms = 7000"), "{inserted}");
+        let parsed = Config::parse(&inserted).unwrap();
+        assert_eq!(parsed.node.id.as_deref(), Some("mac-1"));
+        assert_eq!(parsed.node.hub.as_deref(), Some("10.66.0.5:7940"));
+        assert_eq!(parsed.watch.interval_ms, 7000);
+
+        let updated = merge_node_config(&inserted, &NodeConfig { token: "new".into(), ..node });
+        let parsed = Config::parse(&updated).unwrap();
+        assert_eq!(parsed.node.token, "new");
+        assert_eq!(updated.matches("[node]").count(), 1, "{updated}");
+    }
+
+    #[test]
+    fn node_service_templates_use_hub_and_node_subcommands() {
+        let abx = Path::new("/tmp/abx");
+        let log = Path::new("/tmp/x.log");
+        let plist = node_launch_agent_plist(false, abx, log, "/usr/bin");
+        assert!(plist.contains(LAUNCH_AGENT_NODE_LABEL), "{plist}");
+        assert!(plist.contains("<string>node</string>"), "{plist}");
+        let hub_plist = node_launch_agent_plist(true, abx, log, "/usr/bin");
+        assert!(hub_plist.contains(LAUNCH_AGENT_HUB_LABEL), "{hub_plist}");
+        assert!(hub_plist.contains("<string>hub</string>"), "{hub_plist}");
+        let unit = node_systemd_unit(false, abx, "/usr/bin");
+        assert_eq!(unit.name, UNIT_ABX_NODE);
+        assert!(unit.content.contains("ExecStart=/tmp/abx node"), "{}", unit.content);
+        let hub_unit = node_systemd_unit(true, abx, "/usr/bin");
+        assert_eq!(hub_unit.name, UNIT_ABX_HUB);
+        assert!(hub_unit.content.contains("ExecStart=/tmp/abx hub"), "{}", hub_unit.content);
     }
 }

@@ -13,6 +13,8 @@ pub const FLAG_NO_COOKIE_SYNC: &str = "--no-cookie-sync";
 pub const FLAG_STRICT_COOKIE_SYNC: &str = "--strict-cookie-sync";
 /// `--remote` 长选项。
 pub const FLAG_REMOTE: &str = "--remote";
+/// `--node` 长选项：经 abx 节点网络连接远端节点 Chrome。
+pub const FLAG_NODE: &str = "--node";
 /// agent-browser 的显式 state 选项。
 pub const FLAG_STATE: &str = "--state";
 /// agent-browser 的 CDP 选项。
@@ -28,6 +30,55 @@ pub enum WrapperError {
     /// `--remote` 的取值非法。
     #[error("无效的 --remote 取值 `{0}`（需要端口号、host:port，或省略以使用默认端口）")]
     InvalidRemote(String),
+    /// `--node` 的取值非法。
+    #[error("无效的 --node 取值 `{0}`（需要 node_id 或 node_id:port）")]
+    InvalidNode(String),
+}
+
+/// `--node` 的取值：节点 id + 可选远端 Chrome 端口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeSpec {
+    /// 目标 node id。
+    pub node_id: String,
+    /// 目标节点上的 Chrome 调试端口（缺省使用配置 `remote.port`）。
+    pub port: Option<u16>,
+}
+
+impl NodeSpec {
+    /// 解析 `node_id` 或 `node_id:port`。
+    ///
+    /// # Errors
+    ///
+    /// node id 为空或端口非法时返回 [`WrapperError::InvalidNode`]。
+    pub fn parse(raw: &str) -> Result<Self, WrapperError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(WrapperError::InvalidNode(raw.to_string()));
+        }
+        if let Some((id, port_text)) = trimmed.rsplit_once(':') {
+            if !port_text.is_empty() && port_text.bytes().all(|b| b.is_ascii_digit()) {
+                let port = port_text
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or_else(|| WrapperError::InvalidNode(raw.to_string()))?;
+                if id.trim().is_empty() {
+                    return Err(WrapperError::InvalidNode(raw.to_string()));
+                }
+                return Ok(Self { node_id: id.trim().to_string(), port: Some(port) });
+            }
+        }
+        if trimmed.chars().any(char::is_whitespace) {
+            return Err(WrapperError::InvalidNode(raw.to_string()));
+        }
+        Ok(Self { node_id: trimmed.to_string(), port: None })
+    }
+
+    /// 返回目标端口：显式端口优先，否则使用默认端口。
+    #[must_use]
+    pub fn port_or(&self, default_port: u16) -> u16 {
+        self.port.unwrap_or(default_port)
+    }
 }
 
 /// `--remote` 的取值。
@@ -65,6 +116,8 @@ pub struct WrapperArgs {
     pub strict_cookie_sync: bool,
     /// `--remote` 的取值（未出现为 `None`）。
     pub remote: Option<RemoteSpec>,
+    /// `--node` 的取值（未出现为 `None`）。
+    pub node: Option<NodeSpec>,
     /// 透传给 agent-browser 的参数（已去掉 `--` 分隔符）。
     pub pass: Vec<String>,
 }
@@ -97,6 +150,18 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
             parsed.no_cookie_sync = true;
         } else if arg == FLAG_STRICT_COOKIE_SYNC {
             parsed.strict_cookie_sync = true;
+        } else if arg == FLAG_NODE {
+            let Some(next) = argv.get(i + 1) else {
+                return Err(WrapperError::InvalidNode(String::new()));
+            };
+            if next.starts_with('-') {
+                return Err(WrapperError::InvalidNode(next.clone()));
+            }
+            parsed.node = Some(NodeSpec::parse(next)?);
+            i += 2;
+            continue;
+        } else if let Some(value) = arg.strip_prefix("--node=") {
+            parsed.node = Some(NodeSpec::parse(value)?);
         } else if arg == FLAG_REMOTE {
             if let Some(next) = argv.get(i + 1) {
                 if looks_like_remote_spec(next) {
@@ -281,6 +346,18 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
         };
     }
     let register = session.is_some();
+    // 0) --node：由 abw 主入口先建立本地转发并把 --node 解析成 --cdp；这里保底为 external
+    if input.args.node.is_some() {
+        return Plan {
+            argv: pass.clone(),
+            refresh_state: false,
+            inject_state: false,
+            mode: LaunchMode::External,
+            register,
+            info_only: false,
+            session,
+        };
+    }
     // 1) --remote 或显式 --cdp/--auto-connect：external，不注入、不刷新
     if let Some(remote) = &input.args.remote {
         let mut argv = remote.expand(input.remote_port);
@@ -593,6 +670,27 @@ mod tests {
             parse_args(&args(&["--remote", "--no-cookie-sync", "--session", "s", "open"])).unwrap();
         let plan = build_plan(&input(&parsed, "/s.json"));
         assert_eq!(plan.mode, LaunchMode::External);
+    }
+
+    #[test]
+    fn node_flag_parses_and_builds_external_plan() {
+        let parsed = parse_args(&args(&["--node", "mac-1", "open", "https://x"])).unwrap();
+        assert_eq!(parsed.node, Some(NodeSpec { node_id: "mac-1".into(), port: None }));
+        assert_eq!(parsed.pass, args(&["open", "https://x"]));
+        let plan = build_plan(&input(&parsed, "/s.json"));
+        assert_eq!(plan.mode, LaunchMode::External);
+        assert!(!plan.inject_state);
+        assert!(!plan.refresh_state);
+
+        let parsed = parse_args(&args(&["--node=mac-1:9333", "--session", "s", "open"])).unwrap();
+        assert_eq!(parsed.node, Some(NodeSpec { node_id: "mac-1".into(), port: Some(9333) }));
+        assert_eq!(parsed.pass, args(&["--session", "s", "open"]));
+        assert_eq!(NodeSpec::parse("mac-1:9333").unwrap().port_or(9222), 9333);
+        assert_eq!(NodeSpec::parse("mac-1").unwrap().port_or(9222), 9222);
+        assert!(parse_args(&args(&["--node", "open"])).is_ok());
+        assert!(parse_args(&args(&["--node"])).is_err());
+        assert!(NodeSpec::parse("mac-1:0").is_err());
+        assert!(NodeSpec::parse(":9222").is_err());
     }
 
     #[test]

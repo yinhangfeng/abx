@@ -15,6 +15,8 @@ pub const DEFAULT_WATCH_INTERVAL_MS: u64 = 5000;
 pub const DEFAULT_REMOTE_PORT: u16 = 9222;
 /// 默认保留的最多 cookie 条数。
 pub const DEFAULT_COOKIE_MAX: usize = 3000;
+/// 默认的 node 监听地址。
+pub const DEFAULT_NODE_LISTEN: &str = "0.0.0.0:7940";
 
 /// 配置相关错误。
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -64,6 +66,8 @@ pub struct Config {
     pub relay: RelayConfig,
     /// remote 隧道配置。
     pub remote: RemoteConfig,
+    /// 节点网络配置（hub / node / connect）。
+    pub node: NodeConfig,
     /// 域白名单（为空表示不过滤）。
     pub domain_allowlist: Vec<String>,
     /// 域黑名单（优先于白名单）。
@@ -118,6 +122,34 @@ impl Default for RemoteConfig {
     }
 }
 
+/// `[node]` 配置节：节点身份、监听地址与 hub 加入信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeConfig {
+    /// 本节点 id（`abx node` / `abx hub` 未通过 CLI 指定时使用）。
+    pub id: Option<String>,
+    /// 本节点监听地址（同时用于直连与 node 控制协议）。
+    pub listen: String,
+    /// 注册给 hub 的直连地址（留空时 hub 使用连接来源 IP + listen 端口）。
+    pub advertise: Option<String>,
+    /// 上游 hub 地址（`abx node` 使用；`abx hub` 忽略）。
+    pub hub: Option<String>,
+    /// 节点网络共享令牌。
+    pub token: String,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            id: None,
+            listen: DEFAULT_NODE_LISTEN.to_string(),
+            advertise: None,
+            hub: None,
+            token: String::new(),
+        }
+    }
+}
+
 /// `[cookie]` 配置节。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -148,7 +180,8 @@ impl Config {
     ///
     /// 支持的变量：`ABX_STATE_PATH`、`ABX_SIDECAR_DB`、`ABX_AGENT_BROWSER`、
     /// `ABX_REMOTE_HOST`、`ABX_REMOTE_PORT`、`ABX_WATCH_INTERVAL_MS`、
-    /// `ABX_RELAY_LISTEN`、`ABX_RELAY_TARGET`。
+    /// `ABX_RELAY_LISTEN`、`ABX_RELAY_TARGET`、`ABX_NODE_ID`、`ABX_NODE_LISTEN`、
+    /// `ABX_NODE_ADVERTISE`、`ABX_NODE_HUB`、`ABX_NODE_TOKEN`。
     ///
     /// # Errors
     ///
@@ -181,6 +214,21 @@ impl Config {
         }
         if let Some(v) = lookup("ABX_RELAY_TARGET") {
             self.relay.target = v;
+        }
+        if let Some(v) = lookup("ABX_NODE_ID") {
+            self.node.id = Some(v);
+        }
+        if let Some(v) = lookup("ABX_NODE_LISTEN") {
+            self.node.listen = v;
+        }
+        if let Some(v) = lookup("ABX_NODE_ADVERTISE") {
+            self.node.advertise = Some(v);
+        }
+        if let Some(v) = lookup("ABX_NODE_HUB") {
+            self.node.hub = Some(v);
+        }
+        if let Some(v) = lookup("ABX_NODE_TOKEN") {
+            self.node.token = v;
         }
         Ok(())
     }
@@ -481,5 +529,40 @@ max = 100
             Config::parse("domain_allowlist = [\"\"]"),
             Err(ConfigError::InvalidDomainPattern { .. })
         ));
+    }
+
+    #[test]
+    fn parses_node_config_and_env_overrides() {
+        let cfg = Config::parse("[node]\nid = \"mac-1\"\nlisten = \"0.0.0.0:7940\"\n\n[node]\n");
+        // duplicate table is invalid TOML; verify single table below instead
+        assert!(cfg.is_err());
+
+        let cfg = Config::parse(
+            "[node]\nid = \"mac-1\"\nlisten = \"0.0.0.0:7940\"\nadvertise = \"10.0.0.2:7940\"\nhub = \"10.0.0.1:7940\"\ntoken = \"t\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.node.id.as_deref(), Some("mac-1"));
+        assert_eq!(cfg.node.listen, "0.0.0.0:7940");
+        assert_eq!(cfg.node.advertise.as_deref(), Some("10.0.0.2:7940"));
+        assert_eq!(cfg.node.hub.as_deref(), Some("10.0.0.1:7940"));
+        assert_eq!(cfg.node.token, "t");
+
+        let mut cfg = Config::default();
+        let env: BTreeMap<String, String> = [
+            ("ABX_NODE_ID", "from-env"),
+            ("ABX_NODE_LISTEN", "127.0.0.1:8888"),
+            ("ABX_NODE_ADVERTISE", "host:8888"),
+            ("ABX_NODE_HUB", "hub:7940"),
+            ("ABX_NODE_TOKEN", "secret"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        cfg.apply_env(|k| env.get(k).cloned()).unwrap();
+        assert_eq!(cfg.node.id.as_deref(), Some("from-env"));
+        assert_eq!(cfg.node.listen, "127.0.0.1:8888");
+        assert_eq!(cfg.node.advertise.as_deref(), Some("host:8888"));
+        assert_eq!(cfg.node.hub.as_deref(), Some("hub:7940"));
+        assert_eq!(cfg.node.token, "secret");
     }
 }

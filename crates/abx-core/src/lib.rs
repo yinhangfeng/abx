@@ -7,19 +7,22 @@
 pub mod cdp;
 pub mod config;
 pub mod net;
+pub mod node;
 pub mod paths;
 pub mod registry;
 pub mod state;
 pub mod wrapper;
 
 pub use cdp::{CdpCookieParam, CdpSameSite, state_cookie_to_cdp_param};
-pub use config::{Config, ConfigError, DomainPattern, DomainRules};
+pub use config::{Config, ConfigError, DomainPattern, DomainRules, NodeConfig};
 pub use net::{AddrError, HostPort, parse_host_port};
+pub use node::NodeMessage;
 pub use paths::Paths;
 pub use registry::{REGISTRY_VERSION, Registry, RegistryError, SessionEntry, SessionKind};
 pub use state::{
     BrowserState, RowSkip, SidecarRow, StateBuildOptions, StateBuildStats, StateCookie, StateError,
 };
 pub use wrapper::{
-    LaunchMode, Plan, PlanInput, RemoteSpec, WrapperArgs, WrapperError, build_plan, parse_args,
+    LaunchMode, NodeSpec, Plan, PlanInput, RemoteSpec, WrapperArgs, WrapperError, build_plan,
+    parse_args,
 };

@@ -10,8 +10,8 @@ use abx::config::LoadedConfig;
 use abx::registry::RegistryStore;
 use abx_core::paths::Paths;
 use abx_core::wrapper::{
-    LaunchMode, Plan, PlanInput, WrapperArgs, build_plan, is_truthy, parse_args,
-    strip_state_injection,
+    LaunchMode, Plan, PlanInput, RemoteSpec, WrapperArgs, build_plan, is_info_command, is_truthy,
+    parse_args, strip_state_injection,
 };
 
 const HELP: &str = "\
@@ -27,6 +27,10 @@ abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）
   --strict-cookie-sync      state 同步失败时中止（默认只告警并继续启动）
   --remote [PORT|HOST:PORT] 连接 Mac Chrome：展开为 --cdp <PORT> --pin-tab
                             （默认端口取配置 remote.port / ABX_REMOTE_PORT / 9222）
+  --node <ID[:PORT]>        经 abx 节点网络连接远端节点 Chrome：先建立本地转发，
+                            再展开为 --cdp <本地端口> --pin-tab
+                            （hub / token 取配置 [node].hub / [node].token，
+                            端口缺省取 remote.port / 9222）
   -h, --help                显示本帮助
   -V, --version             显示 abw 版本
 
@@ -53,7 +57,7 @@ fn main() -> ExitCode {
             _ => {}
         }
     }
-    let parsed = match parse_args(&argv) {
+    let mut parsed = match parse_args(&argv) {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("abw: {err}");
@@ -65,6 +69,17 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let loaded = load_config_lenient();
+    if let Some(node) = parsed.node.clone() {
+        if !is_info_command(&parsed.pass) {
+            match prepare_node_forward(&loaded, &node, &mut parsed) {
+                Ok(()) => {}
+                Err(err) => {
+                    eprintln!("abw: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
     let browser = match AgentBrowser::resolve(&loaded) {
         Ok(browser) => browser,
         Err(err) => {
@@ -132,6 +147,41 @@ fn load_config_lenient() -> LoadedConfig {
             }
         }
     }
+}
+
+/// 为 `--node` 建立到远端 node 的本地 TCP 转发，并把参数改写成指向本地端口的 `--remote`。
+fn prepare_node_forward(
+    loaded: &LoadedConfig,
+    node: &abx_core::wrapper::NodeSpec,
+    parsed: &mut WrapperArgs,
+) -> Result<(), String> {
+    let hub = loaded
+        .config
+        .node
+        .hub
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            "使用 --node 需要先配置 hub（[node].hub 或环境变量 ABX_NODE_HUB）".to_string()
+        })?;
+    let token = loaded.config.node.token.trim();
+    if token.is_empty() {
+        return Err(
+            "使用 --node 需要配置节点网络 token（[node].token 或 ABX_NODE_TOKEN）".to_string()
+        );
+    }
+    let target_port = node.port_or(loaded.config.remote.port);
+    let local_port = abx::tunnel::spawn_forwarder_thread(
+        hub.to_string(),
+        token.to_string(),
+        node.node_id.clone(),
+        target_port,
+    )
+    .map_err(|err| format!("启动节点转发失败: {err}"))?;
+    parsed.remote = Some(RemoteSpec::Port(local_port));
+    parsed.node = None;
+    Ok(())
 }
 
 fn make_plan(loaded: &LoadedConfig, parsed: &WrapperArgs) -> Plan {

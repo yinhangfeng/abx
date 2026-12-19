@@ -301,6 +301,34 @@ fn check_linux_services(
     }
 }
 
+fn check_node(loaded: &LoadedConfig, report: &mut DoctorReport) {
+    let node = &loaded.config.node;
+    let has_id = node.id.as_deref().is_some_and(|v| !v.trim().is_empty());
+    let has_hub = node.hub.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if !has_id && !has_hub {
+        report.push(
+            "node",
+            CheckStatus::Warn,
+            "未配置节点网络（可运行 abx init --as hub/node 配置 [node]）",
+        );
+        return;
+    }
+    if node.token.trim().is_empty() {
+        report.push("node", CheckStatus::Warn, "节点网络缺少 [node].token");
+        return;
+    }
+    report.push(
+        "node",
+        CheckStatus::Ok,
+        format!(
+            "id={} listen={} hub={}",
+            node.id.as_deref().unwrap_or("-"),
+            node.listen,
+            node.hub.as_deref().unwrap_or("-（hub 自身）")
+        ),
+    );
+}
+
 fn check_remote(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
     let port = if loaded.config.remote.port == 0 {
         abx_core::config::DEFAULT_REMOTE_PORT
@@ -369,6 +397,7 @@ pub fn run_doctor_with(
     } else {
         check_linux_services(loaded, sys, probe, &mut report);
     }
+    check_node(loaded, &mut report);
     check_remote(loaded, sys, &mut report);
     check_skill(loaded, sys, &mut report);
     report

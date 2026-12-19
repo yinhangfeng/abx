@@ -90,6 +90,20 @@ pub struct SkillStatus {
     pub installed: bool,
 }
 
+/// 节点网络配置摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeStatus {
+    /// 本节点 id。
+    pub id: Option<String>,
+    /// 监听地址。
+    pub listen: String,
+    /// 上游 hub 地址。
+    pub hub: Option<String>,
+    /// 是否配置了共享 token（只报告布尔值，不泄露 token）。
+    pub has_token: bool,
+}
+
 /// `abx status` 汇总结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +120,8 @@ pub struct StatusReport {
     pub remote: RemoteStatus,
     /// skill 状态。
     pub skill: SkillStatus,
+    /// 节点网络配置。
+    pub node: NodeStatus,
 }
 
 /// 收集状态摘要（不因单项读取失败而失败）。
@@ -174,6 +190,12 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
             name: DEFAULT_SKILL_NAME.to_string(),
             path: skill_path,
             installed: skill_installed,
+        },
+        node: NodeStatus {
+            id: loaded.config.node.id.clone(),
+            listen: loaded.config.node.listen.clone(),
+            hub: loaded.config.node.hub.clone(),
+            has_token: !loaded.config.node.token.trim().is_empty(),
         },
     }
 }
