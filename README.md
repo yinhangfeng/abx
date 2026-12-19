@@ -59,7 +59,7 @@ cargo build --release --workspace
 ### 依赖与自动下载
 
 - `agent-browser`：外部依赖，`abw` 从 `PATH` 解析（也可用 `ABX_AGENT_BROWSER` 或配置 `agent_browser_path`）。
-- `agentcookie`：由 `abx init` 自动下载并托管到 `~/.local/share/abx/bin/agentcookie-v1.11.0`（sha256 校验；macOS 额外 `codesign --verify --deep --strict`）。GitHub 不可达时可设置 `ABX_AGENTCOOKIE_MIRROR`（镜像目录，直接拼文件名）或 `ABX_AGENTCOOKIE_ASSET`；已有二进制可直接用 `ABX_AGENTCOOKIE=/path/to/agentcookie`。
+- `agentcookie`：由 `abx init` 自动下载官方 `.tar.gz`、解压并托管到 `~/.local/share/abx/bin/agentcookie-v1.11.0`（sha256 校验；macOS 额外 `codesign --verify --deep --strict`）。GitHub 不可达时可设置 `ABX_AGENTCOOKIE_MIRROR`（镜像目录，直接拼文件名）或 `ABX_AGENTCOOKIE_ASSET`；已有二进制可直接用 `ABX_AGENTCOOKIE=/path/to/agentcookie`。
 
 ## 快速开始（Mac source + n37 sink）
 

@@ -91,7 +91,7 @@ abx 生成的文件带 `# managed by abx`（plist 用 `<!-- managed by abx -->`�
 
 ### 3.7 agentcookie 托管下载
 
-默认版本 `v1.11.0`，URL 基址 `https://github.com/mvanhorn/agentcookie/releases/download/<tag>/<asset>`，asset 命名 `agentcookie-<linux|darwin>-<amd64|arm64>`，校验 `checksums.txt`（支持 `hash  file`、`hash *file`、BSD 格式）。用系统 `curl` 下载（不引入 HTTPS 客户端依赖）；目标已存在则跳过；写临时文件→校验 sha256→chmod 0700→可选 codesign→rename；失败清理临时文件。覆盖项：`ABX_AGENTCOOKIE`（已有二进制路径）、`ABX_AGENTCOOKIE_MIRROR`（镜像目录，拼 `<mirror>/<asset>`）、`ABX_AGENTCOOKIE_ASSET`（覆盖 asset 文件名）。
+默认版本 `v1.11.0`，URL 基址 `https://github.com/mvanhorn/agentcookie/releases/download/<tag>/<asset>`，官方 asset 为压缩包 `agentcookie_1.11.0_{linux_amd64|linux_arm64|darwin_universal}.tar.gz`，校验 `checksums.txt`（支持 `hash  file`、`hash *file`、BSD 格式）。用系统 `curl` 下载（不引入 HTTPS 客户端依赖）；目标已存在则跳过；写临时文件→校验压缩包 sha256→用系统 `tar -xzf` 解压并取 `agentcookie` 二进制→chmod 0700→可选 codesign→rename；失败清理临时文件与解压目录。覆盖项：`ABX_AGENTCOOKIE`（已有二进制路径）、`ABX_AGENTCOOKIE_MIRROR`（镜像目录，拼 `<mirror>/<asset>`）、`ABX_AGENTCOOKIE_ASSET`（覆盖 asset 文件名）。
 
 ### 3.8 常驻服务
 
@@ -133,7 +133,7 @@ abx 生成的文件带 `# managed by abx`（plist 用 `<!-- managed by abx -->`�
 本机（WSL2，无 `github.com` https 直连、无 n37/Mac 访问）无法执行真实下载与跨机链路，已完成 mock/离线测试、npm `pack --dry-run`、`scripts/publish-npm.sh --dry-run`（假 dist）。在有网真机环境按以下步骤验收：
 
 1. 发布/安装：`npm install -g abx-cli` 或使用 release 产物；`abx --version`、`abw --version`。
-2. 下载 agentcookie：在 Mac 与 n37 运行 `abx init`，确认 `~/.local/share/abx/bin/agentcookie-v1.11.0` 下载并通过 sha256（macOS 另 `codesign --verify --deep --strict`）；若 404 需按实际 release 资产名调整 `agentcookie.rs` 中 asset 命名或设置 `ABX_AGENTCOOKIE_ASSET`。
+2. 下载 agentcookie：在 Mac 与 n37 运行 `abx init`，确认 `~/.local/share/abx/bin/agentcookie-v1.11.0` 从官方 `.tar.gz` 包下载解压并通过 sha256（macOS 另 `codesign --verify --deep --strict`）。
 3. Mac source：`abx init --as source --sink-url http://<n37-可达地址>:9999`，`launchctl print gui/$(id -u)/com.yinhangfeng.agentcookie-source` 为运行态；Chrome 登录后 `~/.agentcookie/agentcookie-source.log` 有同步日志。
 4. n37 sink：`abx init --as sink`（或从 Mac `abx remote setup n37`）；`systemctl --user status agentcookie-sink abx-relay abx-watch` 均 active；`ss -ltnp | grep 9999` 有监听；`abx doctor` 各项为 ok（`port` 可连、`sidecar` 行数增长）。
 5. 同步与注入：n37 上 `abx sync` 生成 `state.json`；`abw --session test open https://example.com` 后页面已登录；更新 Mac Chrome 登录态，`abx watch` 日志出现注入；`abx status` 的 `lastInject` 更新；`abx inject --all-managed --dry-run` 仅列出 managed session。

@@ -59,10 +59,8 @@ pub fn sink_yaml_template(listen_addr: &str) -> String {
     format!(
         "{MANAGED_MARKER}\n\
 # agentcookie sink 配置（由 abx 生成；shared_secret / 配对等请按 agentcookie 文档补充，abx 不覆盖已有字段）\n\
-listen:\n\
-  addr: \"{listen_addr}\"\n\
-live_cdp:\n\
-  enabled: false\n\
+listen:\n  addr: \"{listen_addr}\"\n\
+live_cdp:\n  enabled: false\n\
 skip_chrome_sqlite: true\n"
     )
 }
@@ -107,12 +105,9 @@ pub fn source_yaml(sink_url: &str, chrome_db_path: &str) -> String {
     format!(
         "{MANAGED_MARKER}\n\
 # agentcookie source 配置（由 abx 生成；请按 agentcookie 文档填写 security.shared_secret 等配对字段）\n\
-sink:\n\
-  url: \"{}\"\n\
-chrome:\n\
-  db_path: \"{}\"\n\
-security:\n\
-  shared_secret: \"\"\n",
+sink:\n  url: \"{}\"\n\
+chrome:\n  db_path: \"{}\"\n\
+security:\n  shared_secret: \"\"\n",
         yaml_escape(sink_url),
         yaml_escape(chrome_db_path)
     )
@@ -346,6 +341,16 @@ mod tests {
         assert!(text.contains("enabled: false"));
         assert!(text.contains("skip_chrome_sqlite: true"));
         assert!(text.contains("addr: \"127.0.0.1:9999\""));
+        assert!(text.contains("listen:\n  addr: \"127.0.0.1:9999\"\n"), "{text}");
+        assert!(text.contains("live_cdp:\n  enabled: false\n"), "{text}");
+    }
+
+    #[test]
+    fn source_template_keeps_yaml_indentation() {
+        let text = source_yaml("http://10.66.0.5:9999", "/tmp/Cookies");
+        assert!(text.contains("sink:\n  url: \"http://10.66.0.5:9999\"\n"), "{text}");
+        assert!(text.contains("chrome:\n  db_path: \"/tmp/Cookies\"\n"), "{text}");
+        assert!(text.contains("security:\n  shared_secret: \"\"\n"), "{text}");
     }
 
     #[test]

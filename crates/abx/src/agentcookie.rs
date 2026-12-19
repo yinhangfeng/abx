@@ -23,22 +23,51 @@ pub fn managed_binary_path(paths: &Paths) -> PathBuf {
     paths.bin_dir().join(format!("agentcookie-{AGENTCOOKIE_VERSION}"))
 }
 
-/// 按平台与架构映射 GitHub Release asset 名。
+/// 按平台与架构映射 GitHub Release asset 名（官方 Release 为 `.tar.gz` 压缩包）。
 #[must_use]
-pub fn asset_name_for(os: &str, arch: &str) -> Option<&'static str> {
-    match (os, arch) {
-        ("linux", "x86_64") => Some("agentcookie-linux-amd64"),
-        ("linux", "aarch64") => Some("agentcookie-linux-arm64"),
-        ("macos", "aarch64") => Some("agentcookie-darwin-arm64"),
-        ("macos", "x86_64") => Some("agentcookie-darwin-amd64"),
-        _ => None,
-    }
+pub fn asset_name_for(os: &str, arch: &str) -> Option<String> {
+    let suffix = match (os, arch) {
+        ("linux", "x86_64") => "linux_amd64",
+        ("linux", "aarch64") => "linux_arm64",
+        ("macos", "aarch64" | "x86_64") => "darwin_universal",
+        _ => return None,
+    };
+    Some(format!("agentcookie_{}_{suffix}.tar.gz", AGENTCOOKIE_VERSION.trim_start_matches('v')))
 }
 
 /// 当前平台的 asset 名（不支持的平台返回 `None`，可用 `ABX_AGENTCOOKIE_ASSET` 覆盖）。
 #[must_use]
-pub fn current_asset_name() -> Option<&'static str> {
+pub fn current_asset_name() -> Option<String> {
     asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn is_tar_gz_asset(asset: &str) -> bool {
+    let lower = asset.to_ascii_lowercase();
+    lower.ends_with(".tar.gz") || Path::new(&lower).extension().is_some_and(|ext| ext == "tgz")
+}
+
+fn find_extracted_binary(root: &Path) -> Result<PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut candidates = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .with_context(|| format!("读取解压目录失败: {}", dir.display()))?
+        {
+            let entry = entry.context("读取解压目录条目失败")?;
+            let file_type = entry.file_type().context("读取解压条目类型失败")?;
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file() && entry.file_name().to_str() == Some("agentcookie") {
+                candidates.push(path);
+            }
+        }
+    }
+    match candidates.len() {
+        0 => bail!("agentcookie 归档中未找到 agentcookie 二进制"),
+        1 => Ok(candidates.remove(0)),
+        _ => bail!("agentcookie 归档中找到多个 agentcookie 二进制"),
+    }
 }
 
 /// 构造下载 URL：`mirror` 存在时替换整个 release 版本目录（`<mirror>/<file>`）。
@@ -214,14 +243,38 @@ pub fn install_from_downloader(
         .ok_or_else(|| anyhow!("{CHECKSUMS_FILE} 中未找到 {asset} 的校验和"))?;
     let asset_url = release_url(mirror, asset);
     let tmp = bin_dir.join(format!(".{asset}.download.{}", std::process::id()));
+    let extract_dir = bin_dir.join(format!(".{asset}.extract.{}", std::process::id()));
     let result = (|| -> Result<()> {
         downloader.download(&asset_url, &tmp)?;
         verify_sha256_file(&tmp, &expected)?;
+        let binary_tmp = if is_tar_gz_asset(asset) {
+            let _ = std::fs::remove_dir_all(&extract_dir);
+            std::fs::create_dir_all(&extract_dir)
+                .with_context(|| format!("创建解压目录失败: {}", extract_dir.display()))?;
+            let out = Command::new("tar")
+                .args(["-xzf", &tmp.to_string_lossy(), "-C", &extract_dir.to_string_lossy()])
+                .output()
+                .context("执行 tar 解压 agentcookie 归档失败")?;
+            if !out.status.success() {
+                bail!("解压 agentcookie 归档失败: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            find_extracted_binary(&extract_dir)?
+        } else {
+            tmp.clone()
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("设置可执行权限失败: {}", tmp.display()))?;
+            std::fs::set_permissions(&binary_tmp, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("设置可执行权限失败: {}", binary_tmp.display()))?;
+        }
+        if binary_tmp != tmp {
+            let stage_binary = bin_dir.join(format!(".agentcookie.binary.{}", std::process::id()));
+            let _ = std::fs::remove_file(&stage_binary);
+            std::fs::rename(&binary_tmp, &stage_binary)
+                .with_context(|| format!("暂存解压二进制失败: {}", binary_tmp.display()))?;
+            std::fs::rename(&stage_binary, &tmp)
+                .with_context(|| format!("移动到临时校验路径失败: {}", tmp.display()))?;
         }
         if verify_codesign {
             codesign(&tmp).context("macOS 代码签名校验失败")?;
@@ -230,6 +283,7 @@ pub fn install_from_downloader(
             .with_context(|| format!("安装到 {} 失败", target.display()))?;
         Ok(())
     })();
+    let _ = std::fs::remove_dir_all(&extract_dir);
     if let Err(err) = result {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -273,15 +327,13 @@ pub fn ensure_installed(
     }
     let asset = match get_env("ABX_AGENTCOOKIE_ASSET").filter(|v| !v.is_empty()) {
         Some(custom) => custom,
-        None => current_asset_name()
-            .ok_or_else(|| {
-                anyhow!(
-                    "当前平台（{} {}）没有预置的 agentcookie 构建；请设置 ABX_AGENTCOOKIE 或 ABX_AGENTCOOKIE_ASSET",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                )
-            })?
-            .to_string(),
+        None => current_asset_name().ok_or_else(|| {
+            anyhow!(
+                "当前平台（{} {}）没有预置的 agentcookie 构建；请设置 ABX_AGENTCOOKIE 或 ABX_AGENTCOOKIE_ASSET",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        })?,
     };
     let mirror = get_env("ABX_AGENTCOOKIE_MIRROR");
     let verify_codesign = cfg!(target_os = "macos");
@@ -386,8 +438,18 @@ mod tests {
 
     #[test]
     fn asset_names_cover_primary_platforms() {
-        assert_eq!(asset_name_for("linux", "x86_64"), Some("agentcookie-linux-amd64"));
-        assert_eq!(asset_name_for("macos", "aarch64"), Some("agentcookie-darwin-arm64"));
+        assert_eq!(
+            asset_name_for("linux", "x86_64").as_deref(),
+            Some("agentcookie_1.11.0_linux_amd64.tar.gz")
+        );
+        assert_eq!(
+            asset_name_for("macos", "aarch64").as_deref(),
+            Some("agentcookie_1.11.0_darwin_universal.tar.gz")
+        );
+        assert_eq!(
+            asset_name_for("macos", "x86_64").as_deref(),
+            Some("agentcookie_1.11.0_darwin_universal.tar.gz")
+        );
         assert_eq!(asset_name_for("windows", "x86_64"), None);
     }
 
@@ -561,6 +623,57 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let paths = paths_in(home.path());
         assert_eq!(proxy_args_exit_code(&paths, &["--version".to_string()], &|_| None), 127);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_extracts_tar_gz_and_verifies_extracted_binary() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = paths_in(home.path());
+        let build = home.path().join("build/agentcookie_1.11.0_linux_amd64");
+        std::fs::create_dir_all(&build).unwrap();
+        let script = b"#!/bin/sh\necho fake\nexit 0\n";
+        std::fs::write(build.join("agentcookie"), script).unwrap();
+        std::fs::write(build.join("README.md"), b"docs").unwrap();
+        let archive = home.path().join("agentcookie_1.11.0_linux_amd64.tar.gz");
+        let status = Command::new("tar")
+            .args([
+                "-czf",
+                &archive.to_string_lossy(),
+                "-C",
+                &home.path().join("build").to_string_lossy(),
+                "agentcookie_1.11.0_linux_amd64",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let body = std::fs::read(&archive).unwrap();
+        let asset = "agentcookie_1.11.0_linux_amd64.tar.gz";
+        let checksums = format!("{}  {asset}\n", sha256_hex(&body));
+        let downloader = MockDownloader::new(&checksums, &body);
+        let codesign_calls = RefCell::new(0);
+        let codesign = |p: &Path| -> Result<()> {
+            assert!(std::fs::read(p).unwrap().starts_with(b"#!/bin/sh"));
+            *codesign_calls.borrow_mut() += 1;
+            Ok(())
+        };
+        let target = install_from_downloader(
+            &paths,
+            &downloader,
+            Some("https://mirror.test/v1.11.0"),
+            asset,
+            true,
+            &codesign,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), script);
+        assert_eq!(*codesign_calls.borrow(), 1);
+        let leftovers: Vec<String> = std::fs::read_dir(paths.bin_dir())
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["agentcookie-v1.11.0"]);
     }
 
     #[cfg(unix)]

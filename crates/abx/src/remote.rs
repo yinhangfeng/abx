@@ -241,15 +241,26 @@ impl RemoteSpawner for RealSpawner {
             .try_clone()
             .with_context(|| format!("复制日志句柄失败: {}", spec.log_path.display()))?;
         let script = watch_loop_script(&spec.ssh_host, spec.port);
-        let child = Command::new("setsid")
-            .arg("sh")
-            .arg("-c")
-            .arg(&script)
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            // macOS 没有 util-linux 的 setsid；用系统自带 perl 调 POSIX::setsid() 建立独立进程组。
+            let mut cmd = Command::new("perl");
+            cmd.args(["-MPOSIX", "-e", "POSIX::setsid(); exec @ARGV", "--", "/bin/sh", "-c"])
+                .arg(&script);
+            cmd
+        };
+        #[cfg(not(target_os = "macos"))]
+        let mut command = {
+            let mut cmd = Command::new("setsid");
+            cmd.arg("sh").arg("-c").arg(&script);
+            cmd
+        };
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err))
             .spawn()
-            .context("启动 setsid 看护进程失败")?;
+            .context("启动独立会话的看护进程失败")?;
         Ok(child.id())
     }
 }
@@ -484,12 +495,18 @@ pub fn parse_node_major(output: &str) -> Option<u32> {
     major.parse::<u32>().ok()
 }
 
+/// `remote setup` 远端安装并初始化 sink 的命令（已有 `abx` 时直接初始化，避免重复从 npm 安装）。
+#[must_use]
+pub fn setup_install_command() -> String {
+    "if command -v abx >/dev/null 2>&1; then abx init --as sink; else npm install -g abx-cli && abx init --as sink; fi".to_string()
+}
+
 /// `remote setup` 要执行的两条远端命令。
 #[must_use]
 pub fn setup_remote_commands(host: &str) -> [String; 2] {
     [
         format!("ssh -o BatchMode=yes {host} 'node --version && npm --version'"),
-        format!("ssh -o BatchMode=yes {host} 'npm install -g abx-cli && abx init --as sink'"),
+        format!("ssh -o BatchMode=yes {host} '{}'", setup_install_command()),
     ]
 }
 
@@ -546,8 +563,9 @@ pub fn run_setup(ssh_host: &str, dry_run: bool, sys: &dyn System) -> Result<Setu
     if major < MIN_NODE_MAJOR {
         return Err(anyhow!("远端 `{host}` 的 Node.js 主版本为 {major}，需要 >= {MIN_NODE_MAJOR}"));
     }
+    let install_command = setup_install_command();
     let install = sys
-        .run("ssh", &["-o", "BatchMode=yes", host, "npm install -g abx-cli && abx init --as sink"])
+        .run("ssh", &["-o", "BatchMode=yes", host, &install_command])
         .with_context(|| format!("执行 ssh 安装远端 `{host}` 失败"))?;
     if !install.success {
         return Err(anyhow!(
