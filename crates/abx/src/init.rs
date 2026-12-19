@@ -169,8 +169,7 @@ pub fn run_init_with(
         }
         Role::Runner => {
             summary.action("runner 角色：仅安装配置、abw 与 skill；不配置 sink/source 服务");
-            ensure_abw_installed(home, sys, dry_run, &mut summary)?;
-            install_skill_report(loaded, sys, dry_run, &mut summary);
+            install_abw_and_skill(loaded, home, sys, dry_run, &mut summary)?;
         }
     }
     Ok(summary)
@@ -377,8 +376,7 @@ fn init_sink(
             sys.write_file(&path, &unit.content, 0o644)?;
         }
     }
-    ensure_abw_installed(home, sys, dry_run, summary)?;
-    install_skill_report(loaded, sys, dry_run, summary);
+    install_abw_and_skill(loaded, home, sys, dry_run, summary)?;
     let manual = format!(
         "systemctl --user daemon-reload && systemctl --user enable --now {}",
         unit_names.join(" ")
@@ -390,6 +388,29 @@ fn init_sink(
         }
         return Ok(());
     }
+    activate_systemd_units(&unit_names, sys, &manual, summary);
+    summary.warn("systemd user 单元里的 PATH 为通用默认值；如 agent-browser / node 安装在其他目录，请编辑单元中的 Environment=PATH=...");
+    Ok(())
+}
+
+fn install_abw_and_skill(
+    loaded: &LoadedConfig,
+    home: &Path,
+    sys: &dyn System,
+    dry_run: bool,
+    summary: &mut InitSummary,
+) -> Result<()> {
+    ensure_abw_installed(home, sys, dry_run, summary)?;
+    install_skill_report(loaded, sys, dry_run, summary);
+    Ok(())
+}
+
+fn activate_systemd_units(
+    unit_names: &[&str],
+    sys: &dyn System,
+    manual: &str,
+    summary: &mut InitSummary,
+) {
     let mut systemd_ok = true;
     match sys.run("systemctl", &["--user", "daemon-reload"]) {
         Ok(out) if out.success => {
@@ -407,22 +428,21 @@ fn init_sink(
             summary.warn(format!("无法执行 systemctl（{err:#}）；请手工执行: {manual}"));
         }
     }
-    if systemd_ok {
-        for name in &unit_names {
-            match sys.run("systemctl", &["--user", "enable", "--now", name]) {
-                Ok(out) if out.success => summary.action(format!("已启用并启动: {name}")),
-                Ok(out) => summary.warn(format!(
-                    "systemctl --user enable --now {name} 失败: {}；请手工执行: {manual}",
-                    out.stderr.trim()
-                )),
-                Err(err) => {
-                    summary.warn(format!("无法执行 systemctl（{err:#}）；请手工执行: {manual}"));
-                }
+    if !systemd_ok {
+        return;
+    }
+    for name in unit_names {
+        match sys.run("systemctl", &["--user", "enable", "--now", name]) {
+            Ok(out) if out.success => summary.action(format!("已启用并启动: {name}")),
+            Ok(out) => summary.warn(format!(
+                "systemctl --user enable --now {name} 失败: {}；请手工执行: {manual}",
+                out.stderr.trim()
+            )),
+            Err(err) => {
+                summary.warn(format!("无法执行 systemctl（{err:#}）；请手工执行: {manual}"));
             }
         }
     }
-    summary.warn("systemd user 单元里的 PATH 为通用默认值；如 agent-browser / node 安装在其他目录，请编辑单元中的 Environment=PATH=...");
-    Ok(())
 }
 
 fn ensure_abw_installed(
