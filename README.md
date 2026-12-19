@@ -97,7 +97,8 @@ abx sync                                        # sidecar → ~/.cache/abx/state
 abx watch                                       # 常驻监听 sidecar 变化并增量注入
 SESSION="$(abw session id --scope worktree)"    # 每个 worktree 独立 session
 abw --session "$SESSION" open https://example.com   # 默认同步 cookie 并注入 --state
-abx inject --session "$SESSION" --all-managed --dry-run   # 手动注入/观测
+abx inject --session "$SESSION" --no-sync       # 手动向单个 session 注入一次
+abx inject --all-managed --dry-run              # 只列出将要注入的 managed session
 ```
 
 ### 4. 远程使用 Mac 上的 Chrome（可选）
@@ -132,8 +133,8 @@ abx uninstall [--dry-run]   # 仅删除带 # managed by abx 标记的文件/服�
 | 角色 | 平台 | 作用 |
 | --- | --- | --- |
 | `source` | macOS | 读取 Chrome Cookies、运行 agentcookie source（LaunchAgent）、安装 `abw` 与改版 skill |
-| `sink` | Linux | 写 `sink.yaml` + 3 个 systemd user 单元（agentcookie sink、abx relay、abx watch） |
-| `sink-only` | Linux | 只装 `abx-relay` + `abx-watch`（sink 已在别处运行） |
+| `sink` | Linux | 写 `sink.yaml` + 3 个 systemd user 单元（agentcookie sink、abx relay、abx watch），并安装 `abw` 与改版 skill |
+| `sink-only` | Linux | 只装 `abx-relay` + `abx-watch`（sink 已在别处运行），并安装 `abw` 与改版 skill |
 | `runner` | 任意 | 只写默认配置、安装 `abw`/skill（以及运行 `abx agentcookie ...` 前由用户自行准备），不安装常驻服务 |
 
 ## 命令速查
@@ -143,7 +144,7 @@ abx init [--as <source|sink|sink-only|runner>] [--sink-url <url>] [--dry-run]
 abx uninstall [--dry-run]
 abx sync [--force] [--json]
 abx watch [--interval <ms>] [--dry-run] [--json]
-abx inject --session <name> | --cdp <url> | --all-managed [--no-sync] [--json]
+abx inject --session <name> | --cdp <url> | --all-managed [--no-sync] [--dry-run] [--json]
 abx relay [--listen host:port] [--target host:port]
 abx remote up [--host <ssh-host>] [--port <port>]
 abx remote status [--host <ssh-host>] [--port <port>] [--json]
