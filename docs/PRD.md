@@ -1,6 +1,6 @@
 # abx 产品需求文档（PRD）
 
-- 状态：草案（v0.1）
+- 状态：已实现（v0.1，M0–M6 完成；实现契约与差异见 [docs/DESIGN.md](DESIGN.md)）
 - 日期：2026-12-18
 - 仓库：https://github.com/yinhangfeng/abx
 - 主命令：`abx`；agent-browser wrapper 命令：`abw`
@@ -200,7 +200,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 ### F11 配置
 
 - 位置：`~/.config/abx/config.toml`（支持 `ABX_CONFIG` 覆盖）；首次 `abx init` 生成带注释的默认配置。
-- 字段（草案）：`agent_browser_path`、`state_path`、`sidecar_db`、`watch.interval_ms`、`relay.listen`、`relay.target`、`remote.host`、`remote.port`、`domain_allowlist`、`domain_blocklist`、`cookie.max`。
+- 字段（已实现）：`agent_browser_path`、`state_path`、`sidecar_db`、`watch.interval_ms`、`relay.listen`、`relay.target`、`remote.host`、`remote.port`、`domain_allowlist`、`domain_blocklist`、`cookie.max`。
 
 ## 7. 非功能需求
 
@@ -213,7 +213,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 ## 8. CLI 总览
 
 ```
-abx init [--as <role>] [--dry-run]
+abx init [--as <role>] [--sink-url <url>] [--dry-run]
 abx uninstall [--dry-run]
 abx sync [--force] [--json]
 abx watch [--interval <ms>] [--dry-run] [--json]
@@ -222,7 +222,8 @@ abx relay [--listen host:port] [--target host:port]
 abx remote up|status|down [--host <ssh-host>] [--port <port>] [--json]
 abx remote setup|uninstall <ssh-host> [--dry-run]
 abx agentcookie <args...>
-abx skill install|uninstall [--name <name>] [--force] [--dry-run]
+abx skill install [--name <name>] [--force] [--dry-run]
+abx skill uninstall [--name <name>] [--dry-run]
 abx doctor [--json]
 abx status [--json]
 
@@ -250,3 +251,13 @@ abw [--no-cookie-sync] [--remote [port]] <agent-browser 参数...>
 5. **配置格式**：TOML（Rust 生态常见）还是 JSON？
 6. **watcher 注入策略细化**：sidecar 变化时对 managed session 是「全量重写 3000 条」还是「仅增量变化」？是否需要注入限流/去抖（例如 sidecar 5 秒内多次变化合并一次）？
 7. **Mac 上是否默认安装 agentcookie source**：`abx init` 是否需要在 macOS 上自动完成 agentcookie source 的配置与配对（sink URL、shared_secret），还是将配对留给用户手动执行 `abx agentcookie pair`？
+
+### 10.1 决策结论（v0.1 已实现）
+
+1. **分发**：npm 主包 `abx-cli` + 4 个平台子包（`scripts/publish-npm.sh`）；GitHub Release 提供 `abx-<tag>-<platform>.tar.gz` 与 sha256。`abx remote setup` 走远端 `npm install -g abx-cli && abx init --as sink`（要求 Node.js >= 22 与 npm）。
+2. **agent-browser 获取**：`abw` 只解析已有的 agent-browser（`ABX_AGENT_BROWSER` / 配置 / PATH）；缺失时提示 `npm i -g agent-browser`，不自动安装。
+3. **agentcookie 版本策略**：固定版本 `v1.11.0` 随 abx 发布更新；托管于 `~/.local/share/abx/bin/agentcookie-v1.11.0`，支持 `ABX_AGENTCOOKIE` / `ABX_AGENTCOOKIE_MIRROR` / `ABX_AGENTCOOKIE_ASSET` 覆盖；未提供 `abx upgrade`。
+4. **skill 来源**：优先读取已安装 agent-browser 包内 `skills/agent-browser/SKILL.md`，找不到时使用内置 stub。
+5. **配置格式**：TOML（`~/.config/abx/config.toml`）。
+6. **watcher 注入策略**：sidecar mtime 变化时对活跃 managed session 全量分块 `Storage.setCookies`（每块 500 条）；watch 轮询间隔由 `watch.interval_ms` 控制（最小 500ms），不额外去抖。
+7. **配对**：`abx init` 只保证 `sink.yaml` / `source.yaml` 的关键字段（不覆盖已有字段与 `shared_secret`），配对与密钥交换由用户按 agentcookie 文档完成。

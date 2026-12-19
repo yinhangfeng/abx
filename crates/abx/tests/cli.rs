@@ -836,3 +836,19 @@ fn status_json_and_human_summary() {
     assert!(stdout.contains("state: 不存在"), "{stdout}");
     assert!(stdout.contains("remote: 未运行"), "{stdout}");
 }
+
+#[test]
+fn skill_uninstall_dry_run_keeps_file() {
+    let home = tempfile::tempdir().unwrap();
+    let install = abx(home.path()).args(["skill", "install"]).output().unwrap();
+    assert!(install.status.success());
+    let path = home.path().join(".agents/skills/agent-browser/SKILL.md");
+    assert!(path.exists());
+    let dry = abx(home.path()).args(["skill", "uninstall", "--dry-run"]).output().unwrap();
+    assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("[dry-run]"));
+    assert!(path.exists(), "dry-run 不应删除 skill");
+    let real = abx(home.path()).args(["skill", "uninstall"]).output().unwrap();
+    assert!(real.status.success());
+    assert!(!path.exists());
+}

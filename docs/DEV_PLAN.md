@@ -1,6 +1,6 @@
 # abx 开发计划（交接给开发 Agent）
 
-- 状态：M0–M5 已完成，M6 待开发
+- 状态：M0–M6 全部完成（v0.1）
 - 日期：2026-12-19
 - 配套文档：产品需求 [`docs/PRD.md`](PRD.md)、开发约定 [`AGENTS.md`](../AGENTS.md)、架构决策 [`docs/adr/`](adr/)
 - 仓库：`github.com/yinhangfeng/abx`（本地 `gwm` 布局：`/data00/home/yinhangfeng/onenet-workdir/github/yinhangfeng/abx`）
@@ -327,7 +327,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - 测试：新增 `abx` 单元测试至 83 个（remote 10、doctor 3、status 2）与 6 个 CLI 集成测试（skill dry-run/force 备份/uninstall 恢复、自定义 skill 名、remote status/setup dry-run/down、remote up 端口未监听报错、doctor JSON 结构、status JSON/文本摘要）；`cargo test --workspace` 共 170 个（abx-core 57、abx 单元 83、CLI 集成 30）。
 - 限制：真实 ssh 隧道（Mac + n37）与 `remote setup` 实际远端安装无法在本机验证，由 mock/参数单测覆盖；`abw --remote` 已在 M3 接入。
 
-### M6 — 文档、打包验证、端到端
+### M6 — 文档、打包验证、端到端（已完成）
 
 - 更新 `README.md`：安装（`npm install -g abx-cli`、`abx init`、Mac/Linux 角色说明）、快速开始（Mac source + n37 sink：`abx init`、`abx remote setup`、`abw` 用法、`abw --remote`）、排错。
 - `docs/DESIGN.md` 或扩展 `docs/PRD.md` 中的"已实现契约"章节（PRD 目前是草案，实现完成后把状态改成已实现并同步差异）。
@@ -336,6 +336,14 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - 补全 ADR（例如 sidecar 读取、注册表格式、npm 发布方案），确保与代码一致。
 
 ---
+
+**M6 实施备注（已交付）**
+
+- 文档：重写 `README.md`（安装、原理图、Mac source + n37 sink 快速开始、角色表、命令速查、配置与环境变量、排错、本地开发）；新增 `docs/DESIGN.md`（模块结构、路径权限、关键契约、与 PRD 草案差异、真机端到端 9 步清单、已知限制）；`docs/PRD.md` 状态改为已实现、同步 CLI 总览（`--sink-url`、`skill uninstall --dry-run`）与 §10.1 决策结论；新增 ADR 0007。
+- 契约补齐：`abx skill uninstall` 增加 `--dry-run`（不删文件、输出 `[dry-run]` 前缀），并加 CLI 集成测试。
+- 打包验证：`cd npm/abx-cli && npm pack --dry-run --json` 通过（包含 `bin/abx.js`、`bin/abw.js`、`lib/run.js`、`package.json`，共 4 个文件）；构造 4 平台假 dist 运行 `bash scripts/publish-npm.sh 0.1.0 <dist> --dry-run` 通过（4 个平台子包 + 主包 `abx-cli` 均输出 dry-run 成功，退出码 0）。
+- 测试：`cargo test --workspace` 共 171 个（abx-core 57、abx 单元 83、CLI 集成 31）；fmt / clippy `-D warnings` / rustdoc `-D warnings` 全绿。
+- 限制：真实环境（Mac Chrome → agentcookie source → n37 relay/sink → `abx sync`/`abx watch` → `abw` 已登录，以及 `abx remote up` + `abw --remote`）与真实 agentcookie GitHub Release 下载无法在当前无对应设备/网络的 WSL2 环境执行，验收步骤已写入 `docs/DESIGN.md` §5 待有网真机复核。
 
 ## 4. 关键技术参考资料（已实测/原型验证过的事实）
 

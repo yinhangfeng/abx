@@ -177,6 +177,8 @@ enum SkillCommand {
     Uninstall {
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -600,19 +602,21 @@ fn cmd_skill(command: SkillCommand) -> ExitCode {
                 Err(err) => report_error(false, &err),
             }
         }
-        SkillCommand::Uninstall { name } => {
-            match abx::skill::uninstall(&loaded, name.as_deref(), false, &abx::system::RealSystem) {
+        SkillCommand::Uninstall { name, dry_run } => {
+            match abx::skill::uninstall(&loaded, name.as_deref(), dry_run, &abx::system::RealSystem)
+            {
                 Ok(outcome) => {
+                    let prefix = if outcome.dry_run { "[dry-run] " } else { "" };
                     if !outcome.changed {
-                        println!("未发现已安装的 skill：{}", outcome.path.display());
+                        println!("{prefix}未发现已安装的 skill：{}", outcome.path.display());
                     } else if let Some(restored) = &outcome.restored_from {
                         println!(
-                            "已恢复 skill 备份：{} → {}",
+                            "{prefix}已恢复 skill 备份：{} → {}",
                             restored.display(),
                             outcome.path.display()
                         );
                     } else {
-                        println!("已删除 skill：{}", outcome.path.display());
+                        println!("{prefix}已删除 skill：{}", outcome.path.display());
                     }
                     ExitCode::SUCCESS
                 }

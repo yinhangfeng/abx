@@ -10,3 +10,4 @@
 | [0004](0004-m3-abw-wrapper.md) | M3：`abw` wrapper 参数解析与 session 注册 | 已接受 |
 | [0005](0005-m4-init-agentcookie.md) | M4：`abx init` / `abx uninstall`、托管 agentcookie 与 `abx agentcookie` 透传 | 已接受 |
 | [0006](0006-m5-remote-skill-doctor-status.md) | M5：`abx remote` 隧道、skill CLI、`abx doctor` 与 `abx status` | 已接受 |
+| [0007](0007-m6-docs-packaging.md) | M6：文档定稿、已实现契约、npm 打包验证与端到端清单 | 已接受 |
