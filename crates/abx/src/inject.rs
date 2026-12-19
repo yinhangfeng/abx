@@ -57,6 +57,9 @@ pub struct InjectReport {
     pub skipped: Vec<SkippedEntry>,
     /// 错误列表。
     pub errors: Vec<ErrorEntry>,
+    /// dry-run 时将被注入的 session 名。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub would_inject: Vec<String>,
 }
 
 impl InjectReport {
@@ -220,6 +223,7 @@ pub async fn inject_managed_sessions(
 pub async fn inject_all_managed(
     loaded: &LoadedConfig,
     no_sync: bool,
+    dry_run: bool,
     querier: &dyn SessionQuerier,
     injector: &dyn CookieInjector,
 ) -> Result<InjectReport> {
@@ -233,10 +237,11 @@ pub async fn inject_all_managed(
         cookies: &cookies,
         querier,
         injector,
-        dry_run: false,
+        dry_run,
     };
     let result = inject_managed_sessions(&mut registry, &opts, &mut report).await;
-    if !result.pruned.is_empty() {
+    report.would_inject = result.would_inject;
+    if !dry_run && !result.pruned.is_empty() {
         store.save(&registry)?;
     }
     Ok(report)

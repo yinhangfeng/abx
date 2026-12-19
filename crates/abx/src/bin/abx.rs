@@ -79,6 +79,9 @@ enum Command {
         /// 不刷新 state，直接使用现有 state 文件。
         #[arg(long)]
         no_sync: bool,
+        /// 只列出 managed session，不实际注入。
+        #[arg(long)]
+        dry_run: bool,
         /// 输出 JSON envelope。
         #[arg(long)]
         json: bool,
@@ -198,8 +201,8 @@ fn main() -> ExitCode {
         Command::Uninstall { dry_run } => cmd_uninstall(dry_run),
         Command::Agentcookie { args } => cmd_agentcookie(&args),
         Command::Watch { interval, dry_run, json } => cmd_watch(interval, dry_run, json),
-        Command::Inject { session, cdp, all_managed, no_sync, json } => {
-            cmd_inject(session, cdp, all_managed, no_sync, json)
+        Command::Inject { session, cdp, all_managed, no_sync, dry_run, json } => {
+            cmd_inject(InjectCli { session, cdp, all_managed, no_sync, dry_run, json })
         }
         Command::Remote { command } => cmd_remote(command),
         Command::Skill { command } => cmd_skill(command),
@@ -299,13 +302,18 @@ fn async_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|err| format!("初始化异步运行时失败: {err}"))
 }
 
-fn cmd_inject(
+#[allow(clippy::struct_excessive_bools)]
+struct InjectCli {
     session: Option<String>,
     cdp: Option<String>,
     all_managed: bool,
     no_sync: bool,
+    dry_run: bool,
     json: bool,
-) -> ExitCode {
+}
+
+fn cmd_inject(cli: InjectCli) -> ExitCode {
+    let InjectCli { session, cdp, all_managed, no_sync, dry_run, json } = cli;
     let targets =
         usize::from(session.is_some()) + usize::from(cdp.is_some()) + usize::from(all_managed);
     if targets != 1 {
@@ -346,7 +354,7 @@ fn cmd_inject(
             inject_session(&querier, &session, &cookies, &injector, &mut report).await;
             return finish_inject(&report, json);
         }
-        match inject_all_managed(&loaded, no_sync, &querier, &injector).await {
+        match inject_all_managed(&loaded, no_sync, dry_run, &querier, &injector).await {
             Ok(report) => finish_inject(&report, json),
             Err(err) => report_error(json, &err),
         }
@@ -359,6 +367,9 @@ fn finish_inject(report: &InjectReport, json: bool) -> ExitCode {
         let envelope = serde_json::json!({ "ok": ok, "data": report });
         println!("{envelope}");
     } else {
+        for session in &report.would_inject {
+            println!("将注入 session `{session}`（dry-run）");
+        }
         for entry in &report.injected {
             let session = entry
                 .session
