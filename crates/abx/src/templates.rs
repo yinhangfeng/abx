@@ -164,6 +164,13 @@ pub fn decide_source_yaml(
     }
 }
 
+/// Linux 上 agentcookie 缺少 blocklist.yaml 时默认 allowlist-empty（不落地任何 cookie）；
+/// abx 生成显式 blocklist 策略，保持“默认同步全部域名、可自行加黑名单”的行为。
+#[must_use]
+pub fn blocklist_yaml_template() -> String {
+    format!("{MANAGED_MARKER}\nversion: 1\npolicy: blocklist\ndomains: []\n")
+}
+
 /// 生成 macOS `LaunchAgent` plist（`ProgramArguments` 必须包含 `--skip-local-storage`）。
 #[must_use]
 pub fn launch_agent_plist(agentcookie_path: &Path, log_path: &Path, path_env: &str) -> String {

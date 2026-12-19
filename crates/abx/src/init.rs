@@ -343,6 +343,16 @@ fn init_sink(
         } else {
             summary.action(format!("sink.yaml 已包含所需配置: {}", sink_yaml_path.display()));
         }
+        let blocklist_path = home.join(".config/agentcookie/blocklist.yaml");
+        if sys.read_to_string(&blocklist_path)?.is_none() {
+            summary.action(format!(
+                "写入 blocklist.yaml（policy: blocklist，默认同步全部域名）: {}",
+                blocklist_path.display()
+            ));
+            if !dry_run {
+                sys.write_file(&blocklist_path, &templates::blocklist_yaml_template(), 0o600)?;
+            }
+        }
     }
 
     let abx_exe = sys.current_exe()?;
@@ -576,6 +586,7 @@ fn uninstall_managed_configs(
         loaded.paths.config_path.clone(),
         home.join(".config/agentcookie/sink.yaml"),
         home.join(".config/agentcookie/source.yaml"),
+        home.join(".config/agentcookie/blocklist.yaml"),
     ] {
         let Some(text) = sys.read_to_string(&path)? else {
             continue;
@@ -770,6 +781,10 @@ mod tests {
         assert!(sink_yaml.contains("live_cdp:"));
         assert!(sink_yaml.contains("enabled: false"));
         assert!(sink_yaml.contains("skip_chrome_sqlite: true"));
+        // blocklist.yaml（Linux sink 缺省 allowlist-empty，必须显式生成 blocklist 策略）
+        let blocklist = sys.get(&home.path().join(".config/agentcookie/blocklist.yaml")).unwrap();
+        assert!(blocklist.contains(MANAGED_MARKER));
+        assert!(blocklist.contains("policy: blocklist"));
         // systemd 单元
         for unit in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_RELAY, UNIT_ABX_WATCH] {
             let text = sys.get(&home.path().join(".config/systemd/user").join(unit)).unwrap();
