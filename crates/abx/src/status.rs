@@ -1,0 +1,223 @@
+//! `abx status`：汇总 state / sidecar / 注册表 / 最近一次 watch 注入 / 远端隧道 / skill 状态。
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::config::LoadedConfig;
+use crate::inject::read_state_cookies;
+use crate::registry::RegistryStore;
+use crate::remote::{RemoteStatus, pid_path, process_alive, status_from_text};
+use crate::skill::{DEFAULT_SKILL_NAME, EXTENSION_HEADING, skill_file_path};
+use crate::sync::{read_sidecar, unix_now, write_atomic};
+use crate::system::System;
+
+/// watcher 最近一次注入记录文件名（位于 `<cache_dir>`）。
+pub const WATCH_STATE_FILE: &str = "watch-state.json";
+
+/// watcher 最近一次成功注入的摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchState {
+    /// 最近一次注入时间（Unix 秒）。
+    pub last_inject_at: i64,
+    /// 注入的 session 数。
+    pub sessions: usize,
+    /// 注入的 cookie 总数。
+    pub cookies: usize,
+}
+
+/// watch 状态文件路径。
+#[must_use]
+pub fn watch_state_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join(WATCH_STATE_FILE)
+}
+
+/// 记录最近一次注入（供 `abx status` / `abx doctor` 展示）。
+///
+/// # Errors
+///
+/// 序列化或写文件失败时返回错误。
+pub fn write_watch_state(cache_dir: &Path, sessions: usize, cookies: usize) -> Result<()> {
+    let state = WatchState { last_inject_at: unix_now(), sessions, cookies };
+    let json = serde_json::to_string(&state).context("序列化 watch 状态失败")?;
+    write_atomic(&watch_state_path(cache_dir), &format!("{json}\n"))
+}
+
+/// 读取最近一次注入摘要；不存在或解析失败返回 `None`。
+#[must_use]
+pub fn read_watch_state(cache_dir: &Path) -> Option<WatchState> {
+    let text = std::fs::read_to_string(watch_state_path(cache_dir)).ok()?;
+    serde_json::from_str::<WatchState>(text.trim()).ok()
+}
+
+/// state / sidecar 文件摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileStatus {
+    /// 文件路径。
+    pub path: PathBuf,
+    /// 是否存在。
+    pub exists: bool,
+    /// 修改时间（Unix 秒）。
+    pub modified_at: Option<i64>,
+    /// 条目数（state 为 cookie 数，sidecar 为行数）。
+    pub count: Option<usize>,
+}
+
+/// 注册表摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryStatus {
+    /// 注册表路径。
+    pub path: PathBuf,
+    /// 条目总数。
+    pub entries: usize,
+    /// 其中可注入的活跃 managed session 数。
+    pub active_managed: usize,
+}
+
+/// skill 状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillStatus {
+    /// skill 名。
+    pub name: String,
+    /// `SKILL.md` 路径。
+    pub path: PathBuf,
+    /// 是否已安装 abw 改版 skill。
+    pub installed: bool,
+}
+
+/// `abx status` 汇总结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusReport {
+    /// storageState 文件。
+    pub state: FileStatus,
+    /// sidecar SQLite 文件。
+    pub sidecar: FileStatus,
+    /// session 注册表。
+    pub registry: RegistryStatus,
+    /// 最近一次 watch 注入。
+    pub last_inject: Option<WatchState>,
+    /// 远端隧道状态。
+    pub remote: RemoteStatus,
+    /// skill 状态。
+    pub skill: SkillStatus,
+}
+
+/// 收集状态摘要（不因单项读取失败而失败）。
+#[must_use]
+pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
+    let state_path = loaded.state_path().to_path_buf();
+    let state_exists = sys.exists(&state_path);
+    let state_count =
+        if state_exists { read_state_cookies(&state_path).ok().map(|c| c.len()) } else { None };
+    let state = FileStatus {
+        modified_at: sys.modified(&state_path),
+        exists: state_exists,
+        count: state_count,
+        path: state_path,
+    };
+
+    let sidecar_path = loaded.sidecar_db().to_path_buf();
+    let sidecar_exists = sys.exists(&sidecar_path);
+    let sidecar_count =
+        if sidecar_exists { read_sidecar(&sidecar_path).ok().map(|rows| rows.len()) } else { None };
+    let sidecar = FileStatus {
+        modified_at: sys.modified(&sidecar_path),
+        exists: sidecar_exists,
+        count: sidecar_count,
+        path: sidecar_path,
+    };
+
+    let registry_path = loaded.paths.registry_path();
+    let registry = RegistryStore::new(registry_path.clone()).load().map_or_else(
+        |_| RegistryStatus { path: registry_path.clone(), entries: 0, active_managed: 0 },
+        |reg| RegistryStatus {
+            path: registry_path.clone(),
+            entries: reg.len(),
+            active_managed: reg.entries().filter(|(_, e)| e.injectable()).count(),
+        },
+    );
+
+    let port = if loaded.config.remote.port == 0 {
+        abx_core::config::DEFAULT_REMOTE_PORT
+    } else {
+        loaded.config.remote.port
+    };
+    let pid_text = sys.read_to_string(&pid_path(&loaded.paths.cache_dir, port)).ok().flatten();
+    let remote = status_from_text(
+        pid_text.as_deref(),
+        port,
+        &loaded.paths.cache_dir,
+        loaded.config.remote.host.as_deref(),
+        &process_alive,
+    );
+
+    let skill_path = skill_file_path(loaded, DEFAULT_SKILL_NAME);
+    let skill_installed = sys
+        .read_to_string(&skill_path)
+        .ok()
+        .flatten()
+        .is_some_and(|text| text.contains(EXTENSION_HEADING));
+
+    StatusReport {
+        state,
+        sidecar,
+        registry,
+        last_inject: read_watch_state(&loaded.paths.cache_dir),
+        remote,
+        skill: SkillStatus {
+            name: DEFAULT_SKILL_NAME.to_string(),
+            path: skill_path,
+            installed: skill_installed,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abx_core::config::{Config, DomainRules};
+    use abx_core::paths::Paths;
+
+    #[test]
+    fn collect_on_empty_home_reports_absent_files() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::resolve(home.path(), |_| None);
+        let loaded = LoadedConfig {
+            config: Config::default(),
+            paths,
+            rules: DomainRules::default(),
+            max_cookies: 3000,
+        };
+        let report = collect(&loaded, &crate::system::RealSystem);
+        assert!(!report.state.exists);
+        assert!(!report.sidecar.exists);
+        assert_eq!(report.registry.entries, 0);
+        assert_eq!(report.registry.active_managed, 0);
+        assert!(report.last_inject.is_none());
+        assert!(!report.remote.running);
+        assert_eq!(report.remote.port, 9222);
+        assert!(!report.skill.installed);
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json["state"]["exists"].is_boolean());
+        assert!(json["remote"]["running"].is_boolean());
+        assert!(json["skill"]["installed"].is_boolean());
+    }
+
+    #[test]
+    fn watch_state_roundtrip() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join(".cache/abx");
+        assert!(read_watch_state(&cache).is_none());
+        write_watch_state(&cache, 2, 42).unwrap();
+        let state = read_watch_state(&cache).unwrap();
+        assert_eq!(state.sessions, 2);
+        assert_eq!(state.cookies, 42);
+        assert!(state.last_inject_at > 0);
+    }
+}

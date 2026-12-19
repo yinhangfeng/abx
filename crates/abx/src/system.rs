@@ -85,6 +85,13 @@ pub trait System {
 
     /// 当前进程 uid（Unix）。
     fn uid(&self) -> Option<u32>;
+
+    /// 文件修改时间（Unix 秒）；不存在或无法获取时返回 `None`。
+    fn modified(&self, path: &Path) -> Option<i64> {
+        let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+        let secs = modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        i64::try_from(secs).ok()
+    }
 }
 
 /// 真实系统实现。

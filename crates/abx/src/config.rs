@@ -108,6 +108,32 @@ where
     config_value.map_or_else(|| env_or_default.to_path_buf(), |p| expand_tilde(p, home))
 }
 
+/// 用于诊断的宽松加载：配置解析失败时退回默认配置，并返回错误信息供 `abx doctor` 展示。
+///
+/// # Errors
+///
+/// 无法确定用户主目录时返回错误。
+pub fn load_lenient() -> Result<(LoadedConfig, Option<String>)> {
+    let home = home_dir()?;
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let get_env = |key: &str| env.get(key).cloned();
+    match load_from(&home, &get_env) {
+        Ok(loaded) => Ok((loaded, None)),
+        Err(err) => {
+            let paths = Paths::resolve(&home, get_env);
+            let config = Config::default();
+            let rules = config.domain_rules().unwrap_or_default();
+            let loaded = LoadedConfig {
+                config,
+                paths,
+                rules,
+                max_cookies: abx_core::config::DEFAULT_COOKIE_MAX,
+            };
+            Ok((loaded, Some(format!("{err:#}"))))
+        }
+    }
+}
+
 /// 用户主目录：优先 `HOME`，Windows 回退 `USERPROFILE`。
 ///
 /// # Errors

@@ -9,3 +9,4 @@
 | [0003](0003-m2-cdp-inject-watch.md) | M2：CDP 注入、session 注册表、`abx inject` 与 `abx watch` | 已接受 |
 | [0004](0004-m3-abw-wrapper.md) | M3：`abw` wrapper 参数解析与 session 注册 | 已接受 |
 | [0005](0005-m4-init-agentcookie.md) | M4：`abx init` / `abx uninstall`、托管 agentcookie 与 `abx agentcookie` 透传 | 已接受 |
+| [0006](0006-m5-remote-skill-doctor-status.md) | M5：`abx remote` 隧道、skill CLI、`abx doctor` 与 `abx status` | 已接受 |

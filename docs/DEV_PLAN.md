@@ -1,6 +1,6 @@
 # abx 开发计划（交接给开发 Agent）
 
-- 状态：M0–M4 已完成，M5–M6 待开发
+- 状态：M0–M5 已完成，M6 待开发
 - 日期：2026-12-19
 - 配套文档：产品需求 [`docs/PRD.md`](PRD.md)、开发约定 [`AGENTS.md`](../AGENTS.md)、架构决策 [`docs/adr/`](adr/)
 - 仓库：`github.com/yinhangfeng/abx`（本地 `gwm` 布局：`/data00/home/yinhangfeng/onenet-workdir/github/yinhangfeng/abx`）
@@ -277,7 +277,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - 测试：新增 `abx` 单元测试至 68 个（模板/plist/合并、skill 转换与备份恢复、sha256/codesign/下载幂等/代理退出码、init 各角色/uninstall/dry-run/失败降级）与 4 个 CLI 集成测试（init dry-run、sink init→幂等→uninstall 回合、agentcookie 缺失 127、参数与退出码透传）；`cargo test --workspace` 共 149 个（abx-core 57、abx 单元 68、CLI 集成 24）。
 - 限制：本机无法访问 `github.com` https，agentcookie Release asset 命名（`agentcookie-<os>-<arch>`）与 `checksums.txt` 格式按常见约定实现并以 mock 下载器验证，真实下载与 n37/Mac 端到端待有网环境验证；`codesign` 仅 macOS 运行时调用。
 
-### M5 — `abx remote`、`abx skill`、`abx doctor/status`
+### M5 — `abx remote`、`abx skill`、`abx doctor/status`（已完成）
 
 **M5.1 `abx remote up|status|down`（Mac 端反向隧道，对应"远端 abw 连本地 Chrome"）**
 
@@ -317,6 +317,15 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
   - skill 安装状态（`~/.agents/skills/<name>/SKILL.md` 是否存在且含 abw 标记）。
 - `abx status [--json]`：摘要（state 时间/数量、sidecar 时间、managed session 数、最后注入时间（watcher 可写一个 `~/.cache/abx/watch-state.json`）、remote 状态）。
 - 验收：对 fake 文件环境运行 doctor 断言 JSON 结构；不因单项失败而 panic。
+
+**M5 实施备注（已交付）**
+
+- `remote` 模块：`RemoteEndpoint::resolve` 合并 `--host/--port` 与 `[remote]` 配置 / `ABX_REMOTE_HOST` / `ABX_REMOTE_PORT`；`ssh_args` 构造 `BatchMode=yes`、`ExitOnForwardFailure=yes`、`ServerAliveInterval=15`、`ServerAliveCountMax=3`、`-N -R 127.0.0.1:<port>:127.0.0.1:<port> <host>`，`watch_loop_script` 包一层 `while true; ...; sleep 3; done`；`RealSpawner` 用 `setsid sh -c` 启动看护进程并把输出追加到 `~/.cache/abx/remote-<port>.log`（0600），pid 以 JSON `{pid,host}` 写入 `remote-<port>.pid`（0600）。`abx remote up` 先查 pid 存活（已在运行直接返回已有 pid），再用 `probe_local_port`（TCP 1.5s）探测本机端口，不可连时报错提示 `chrome://inspect/#remote-debugging` 且不 spawn；`status [--json]` 输出 `{pid,running,host,port,logPath,pidPath}`；`down` 对进程组 `kill -TERM -<pid>`（必要时 `-KILL`）并删 pid 文件；`setup <ssh-host> [--dry-run]` 先通过 ssh 检查 `node --version && npm --version`（解析主版本 >= 22，否则报错不继续），再 `npm install -g abx-cli && abx init --as sink`；`uninstall <ssh-host>` 远端执行 `abx uninstall`。探针/启动器/进程控制均以 trait 注入 mock 测试。
+- `abx skill install|uninstall`：接入已有 `abx::skill`，支持 `--name`、`--force`、`--dry-run`（打印目标路径、行数/字节与 `abx 扩展` 提示，不写文件）；uninstall 有备份时恢复最新 `SKILL.md.bak.*`，否则删除。
+- `doctor` 模块：检查项 `config`、`agent-browser`（路径+版本，缺失为 fail）、`agentcookie`（解析托管/`ABX_AGENTCOOKIE` 并跑 `--version`）、`sidecar`（行数+mtime）、`state`（cookie 数+mtime，解析失败 fail）、`registry`（条目与可注入 managed 数）、`service`（macOS LaunchAgent `launchctl print`；Linux 三个 systemd user 单元 `is-active` 汇总）、`port`（Linux 初始化后探测 relay 监听端口）、`remote`、`skill`（含 `abx 扩展` 标记）；`config::load_lenient` 在配置损坏时退回默认并记入 config fail；输出 JSON envelope `{ok,data:{checks:[{name,status,detail}]}}`，存在 fail 时退出码 1，单项失败不影响其余检查。
+- `status` 模块：`abx status [--json]` 汇总 `state`（存在性、mtime、cookie 数）、`sidecar`（存在性、mtime、行数）、`registry`（总条目、活跃 managed）、`lastInject`（watcher 每次非 dry-run 且实际注入后写 `~/.cache/abx/watch-state.json`：`{lastInjectAt,sessions,cookies}`）、`remote` 状态、`skill` 安装状态。`System` trait 增加默认方法 `modified(path)` 返回 mtime（Unix 秒）。
+- 测试：新增 `abx` 单元测试至 83 个（remote 10、doctor 3、status 2）与 6 个 CLI 集成测试（skill dry-run/force 备份/uninstall 恢复、自定义 skill 名、remote status/setup dry-run/down、remote up 端口未监听报错、doctor JSON 结构、status JSON/文本摘要）；`cargo test --workspace` 共 170 个（abx-core 57、abx 单元 83、CLI 集成 30）。
+- 限制：真实 ssh 隧道（Mac + n37）与 `remote setup` 实际远端安装无法在本机验证，由 mock/参数单测覆盖；`abw --remote` 已在 M3 接入。
 
 ### M6 — 文档、打包验证、端到端
 

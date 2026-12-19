@@ -88,6 +88,11 @@ pub async fn tick(
     if !dry_run && !tick_report.pruned.is_empty() {
         store.save(&registry)?;
     }
+    if !dry_run && !tick_report.report.injected.is_empty() {
+        let sessions = tick_report.report.injected.len();
+        let cookies: usize = tick_report.report.injected.iter().map(|e| e.cookies).sum();
+        let _ = crate::status::write_watch_state(&loaded.paths.cache_dir, sessions, cookies);
+    }
     Ok(tick_report)
 }
 

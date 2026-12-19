@@ -710,3 +710,129 @@ fn agentcookie_proxy_passes_arguments_and_exit_code() {
     assert_eq!(out.status.code(), Some(7));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "args:--version --json");
 }
+
+#[test]
+fn skill_install_dry_run_then_force_backup_and_uninstall_restore() {
+    let home = tempfile::tempdir().unwrap();
+    let skill = home.path().join(".agents/skills/agent-browser/SKILL.md");
+    let dry = abx(home.path()).args(["skill", "install", "--dry-run"]).output().unwrap();
+    assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
+    let stdout = String::from_utf8_lossy(&dry.stdout);
+    assert!(stdout.contains("[dry-run]"), "{stdout}");
+    assert!(stdout.contains("abx 扩展"), "{stdout}");
+    assert!(!skill.exists(), "dry-run 不应创建 skill");
+
+    let out = abx(home.path()).args(["skill", "install"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = fs::read_to_string(&skill).unwrap();
+    assert!(text.contains("## abx 扩展"));
+    assert!(text.contains("name: agent-browser"));
+    assert!(text.contains("Bash(abw:*)"), "{text}");
+    assert!(!text.contains("Bash(agent-browser:*)"));
+    // 内置 stub 的命令示例已改版为 abw
+    assert!(text.contains("abw open https://example.com"));
+    assert!(text.contains("abw skills get core"));
+
+    // 未 --force：拒绝覆盖
+    let again = abx(home.path()).args(["skill", "install"]).output().unwrap();
+    assert_eq!(again.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("--force"));
+
+    // 改写用户原文件后 --force 会备份，uninstall 恢复备份
+    fs::write(&skill, "CUSTOM OLD SKILL").unwrap();
+    let forced = abx(home.path()).args(["skill", "install", "--force"]).output().unwrap();
+    assert!(forced.status.success(), "stderr: {}", String::from_utf8_lossy(&forced.stderr));
+    assert!(fs::read_to_string(&skill).unwrap().contains("## abx 扩展"));
+
+    let un = abx(home.path()).args(["skill", "uninstall"]).output().unwrap();
+    assert!(un.status.success(), "stderr: {}", String::from_utf8_lossy(&un.stderr));
+    assert_eq!(fs::read_to_string(&skill).unwrap(), "CUSTOM OLD SKILL");
+}
+
+#[test]
+fn skill_install_custom_name() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).args(["skill", "install", "--name", "my-abw"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let path = home.path().join(".agents/skills/my-abw/SKILL.md");
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.starts_with("---\nname: my-abw\n"), "{text}");
+}
+
+#[test]
+fn remote_status_setup_dry_run_and_down_without_tunnel() {
+    let home = tempfile::tempdir().unwrap();
+    let status = abx(home.path())
+        .args(["remote", "status", "--host", "n37", "--port", "9222", "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "stderr: {}", String::from_utf8_lossy(&status.stderr));
+    let value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["data"]["running"], false);
+    assert_eq!(value["data"]["host"], "n37");
+    assert_eq!(value["data"]["port"], 9222);
+    assert!(value["data"]["pid"].is_null());
+    assert!(value["data"]["pidPath"].as_str().unwrap().ends_with("remote-9222.pid"));
+
+    let down = abx(home.path()).args(["remote", "down", "--host", "n37"]).output().unwrap();
+    assert!(down.status.success());
+    assert!(String::from_utf8_lossy(&down.stdout).contains("未在运行"));
+
+    let setup = abx(home.path()).args(["remote", "setup", "n37", "--dry-run"]).output().unwrap();
+    assert!(setup.status.success(), "stderr: {}", String::from_utf8_lossy(&setup.stderr));
+    let stdout = String::from_utf8_lossy(&setup.stdout);
+    assert!(stdout.contains("[dry-run]"), "{stdout}");
+    assert!(stdout.contains("npm install -g abx-cli"), "{stdout}");
+    assert!(stdout.contains("abx init --as sink"), "{stdout}");
+}
+
+#[test]
+fn remote_up_with_closed_port_fails_without_spawning() {
+    let home = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let out = abx(home.path())
+        .args(["remote", "up", "--host", "n37", "--port", &port.to_string()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("chrome://inspect/#remote-debugging"), "{stderr}");
+    assert!(!home.path().join(format!(".cache/abx/remote-{port}.pid")).exists());
+}
+
+#[test]
+fn doctor_json_lists_expected_checks() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).args(["doctor", "--json"]).output().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(value["ok"].is_boolean());
+    let checks = value["data"]["checks"].as_array().unwrap();
+    let names: Vec<&str> = checks.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    for expected in ["config", "sidecar", "state", "registry", "remote", "skill"] {
+        assert!(names.contains(&expected), "missing {expected}: {names:?}");
+    }
+    assert!(checks.iter().all(|c| matches!(c["status"].as_str(), Some("ok" | "warn" | "fail"))));
+    assert_eq!(out.status.code(), Some(i32::from(value["ok"] == false)));
+}
+
+#[test]
+fn status_json_and_human_summary() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).args(["status", "--json"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["data"]["state"]["exists"], false);
+    assert_eq!(value["data"]["sidecar"]["exists"], false);
+    assert_eq!(value["data"]["registry"]["entries"], 0);
+    assert_eq!(value["data"]["remote"]["running"], false);
+    assert_eq!(value["data"]["skill"]["installed"], false);
+    assert!(value["data"]["lastInject"].is_null());
+
+    let human = abx(home.path()).arg("status").output().unwrap();
+    assert!(human.status.success());
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("state: 不存在"), "{stdout}");
+    assert!(stdout.contains("remote: 未运行"), "{stdout}");
+}

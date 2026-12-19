@@ -1,7 +1,7 @@
 //! `abx` 主命令：初始化、同步、watch、relay、remote 隧道、agentcookie 包装、skill 安装与诊断。
 //!
-//! 已实现 `init`、`uninstall`、`sync`、`relay`、`inject`、`watch`、`agentcookie`；
-//! 其余子命令仍为命令行骨架，在后续里程碑实现。
+//! 已实现全部子命令：`init`、`uninstall`、`sync`、`relay`、`inject`、`watch`、`agentcookie`、
+//! `remote`、`skill`、`doctor`、`status`。
 
 use std::process::ExitCode;
 
@@ -199,25 +199,10 @@ fn main() -> ExitCode {
         Command::Inject { session, cdp, all_managed, no_sync, json } => {
             cmd_inject(session, cdp, all_managed, no_sync, json)
         }
-        other => {
-            let name = match &other {
-                Command::Remote { .. } => "remote",
-                Command::Skill { .. } => "skill",
-                Command::Doctor { .. } => "doctor",
-                Command::Status { .. } => "status",
-                Command::Init { .. }
-                | Command::Uninstall { .. }
-                | Command::Agentcookie { .. }
-                | Command::Sync { .. }
-                | Command::Relay { .. }
-                | Command::Watch { .. }
-                | Command::Inject { .. } => unreachable!(),
-            };
-            eprintln!(
-                "abx: `{name}` 尚未实现（M4 已实现 init、uninstall、sync、relay、inject、watch、agentcookie）"
-            );
-            ExitCode::from(1)
-        }
+        Command::Remote { command } => cmd_remote(command),
+        Command::Skill { command } => cmd_skill(command),
+        Command::Doctor { json } => cmd_doctor(json),
+        Command::Status { json } => cmd_status(json),
     }
 }
 
@@ -472,4 +457,247 @@ fn cmd_agentcookie(args: &[String]) -> ExitCode {
     let get_env = |key: &str| std::env::var(key).ok();
     let code = abx::agentcookie::proxy_args_exit_code(&loaded.paths, args, &get_env);
     ExitCode::from(code)
+}
+
+fn cmd_remote(command: RemoteCommand) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    match command {
+        RemoteCommand::Up { host, port } => {
+            match abx::remote::up(
+                &loaded,
+                host,
+                port,
+                &abx::remote::probe_local_port,
+                &abx::remote::RealSpawner,
+                &abx::system::RealSystem,
+            ) {
+                Ok(outcome) => {
+                    let status = &outcome.status;
+                    let pid = status.pid.map_or_else(|| "?".to_string(), |p| p.to_string());
+                    let host = status.host.as_deref().unwrap_or("?");
+                    if outcome.already_running {
+                        println!("隧道已在运行：pid={pid} host={host} port={}", status.port);
+                    } else {
+                        println!(
+                            "已启动隧道：pid={pid} host={host} port={}\n日志: {}",
+                            status.port,
+                            status.log_path.display()
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => report_error(false, &err),
+            }
+        }
+        RemoteCommand::Status { host, port, json } => {
+            match abx::remote::status(&loaded, host, port, &abx::system::RealSystem) {
+                Ok(status) => {
+                    if json {
+                        let envelope = serde_json::json!({ "ok": true, "data": status });
+                        println!("{envelope}");
+                    } else {
+                        println!("running: {}", status.running);
+                        println!(
+                            "pid: {}",
+                            status.pid.map_or_else(|| "-".to_string(), |p| p.to_string())
+                        );
+                        println!("host: {}", status.host.as_deref().unwrap_or("-"));
+                        println!("port: {}", status.port);
+                        println!("pidPath: {}", status.pid_path.display());
+                        println!("logPath: {}", status.log_path.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => report_error(json, &err),
+            }
+        }
+        RemoteCommand::Down { host, port } => match abx::remote::down(&loaded, host, port) {
+            Ok(outcome) => {
+                if outcome.stopped {
+                    let pid = outcome.pid.map_or_else(|| "?".to_string(), |p| p.to_string());
+                    println!("已停止隧道：pid={pid}");
+                } else {
+                    println!("隧道未在运行");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => report_error(false, &err),
+        },
+        RemoteCommand::Setup { ssh_host, dry_run } => {
+            match abx::remote::run_setup(&ssh_host, dry_run, &abx::system::RealSystem) {
+                Ok(outcome) => {
+                    let prefix = if outcome.dry_run { "[dry-run] " } else { "" };
+                    for cmd in &outcome.commands {
+                        println!("{prefix}{cmd}");
+                    }
+                    if let Some(version) = &outcome.node_version {
+                        println!("远端 Node.js 版本：{version}");
+                        println!("远端 abx init --as sink 已完成");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => report_error(false, &err),
+            }
+        }
+        RemoteCommand::Uninstall { ssh_host } => {
+            match abx::remote::run_remote_uninstall(&ssh_host, &abx::system::RealSystem) {
+                Ok(stdout) => {
+                    if !stdout.trim().is_empty() {
+                        print!("{stdout}");
+                    }
+                    println!("远端卸载完成：{ssh_host}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => report_error(false, &err),
+            }
+        }
+    }
+}
+
+fn cmd_skill(command: SkillCommand) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    match command {
+        SkillCommand::Install { name, force, dry_run } => {
+            let opts = abx::skill::SkillInstallOptions { name: name.clone(), force, dry_run };
+            match abx::skill::install(&loaded, &opts, None, &abx::system::RealSystem) {
+                Ok(outcome) => {
+                    if outcome.dry_run {
+                        let skill_name =
+                            name.unwrap_or_else(|| abx::skill::DEFAULT_SKILL_NAME.to_string());
+                        let stub = abx::skill::find_official_stub(&loaded)
+                            .unwrap_or_else(|| abx::skill::BUILTIN_STUB.to_string());
+                        let content = abx::skill::transform_skill(&stub, &skill_name);
+                        let lines = content.lines().count();
+                        println!(
+                            "[dry-run] 将写入 skill：{}（{} 行，{} 字节）",
+                            outcome.path.display(),
+                            lines,
+                            content.len()
+                        );
+                        println!(
+                            "[dry-run] 内容已改版为 abw 并包含「{}」章节",
+                            abx::skill::EXTENSION_HEADING
+                        );
+                        if let Some(backup) = &outcome.backup {
+                            println!("[dry-run] 覆盖前将备份到：{}", backup.display());
+                        }
+                    } else if outcome.changed {
+                        println!("已安装 skill：{}", outcome.path.display());
+                        if let Some(backup) = &outcome.backup {
+                            println!("旧文件已备份：{}", backup.display());
+                        }
+                    } else {
+                        println!("skill 已是最新：{}", outcome.path.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => report_error(false, &err),
+            }
+        }
+        SkillCommand::Uninstall { name } => {
+            match abx::skill::uninstall(&loaded, name.as_deref(), false, &abx::system::RealSystem) {
+                Ok(outcome) => {
+                    if !outcome.changed {
+                        println!("未发现已安装的 skill：{}", outcome.path.display());
+                    } else if let Some(restored) = &outcome.restored_from {
+                        println!(
+                            "已恢复 skill 备份：{} → {}",
+                            restored.display(),
+                            outcome.path.display()
+                        );
+                    } else {
+                        println!("已删除 skill：{}", outcome.path.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => report_error(false, &err),
+            }
+        }
+    }
+}
+
+fn cmd_doctor(json: bool) -> ExitCode {
+    let (loaded, load_error) = match abx::config::load_lenient() {
+        Ok(pair) => pair,
+        Err(err) => return report_error(json, &err),
+    };
+    let report = abx::doctor::run_doctor_with(
+        &loaded,
+        load_error.as_deref(),
+        &abx::system::RealSystem,
+        &abx::remote::probe_local_port,
+    );
+    let ok = !report.has_fail();
+    if json {
+        let envelope = serde_json::json!({ "ok": ok, "data": report });
+        println!("{envelope}");
+    } else {
+        for check in &report.checks {
+            let label = match check.status {
+                abx::doctor::CheckStatus::Ok => "ok",
+                abx::doctor::CheckStatus::Warn => "warn",
+                abx::doctor::CheckStatus::Fail => "fail",
+            };
+            println!("[{label}] {}: {}", check.name, check.detail);
+        }
+    }
+    if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+fn cmd_status(json: bool) -> ExitCode {
+    let (loaded, _load_error) = match abx::config::load_lenient() {
+        Ok(pair) => pair,
+        Err(err) => return report_error(json, &err),
+    };
+    let report = abx::status::collect(&loaded, &abx::system::RealSystem);
+    if json {
+        let envelope = serde_json::json!({ "ok": true, "data": report });
+        println!("{envelope}");
+    } else {
+        print_file_status("state", &report.state);
+        print_file_status("sidecar", &report.sidecar);
+        println!(
+            "registry: {} 个 session（{} 个活跃 managed）",
+            report.registry.entries, report.registry.active_managed
+        );
+        match &report.last_inject {
+            Some(w) => println!(
+                "lastInject: at={} sessions={} cookies={}",
+                w.last_inject_at, w.sessions, w.cookies
+            ),
+            None => println!("lastInject: -"),
+        }
+        if report.remote.running {
+            println!(
+                "remote: 运行中 pid={} host={} port={}",
+                report.remote.pid.unwrap_or(0),
+                report.remote.host.as_deref().unwrap_or("?"),
+                report.remote.port
+            );
+        } else {
+            println!("remote: 未运行（port {}）", report.remote.port);
+        }
+        println!(
+            "skill: {}（{}）",
+            if report.skill.installed { "已安装" } else { "未安装" },
+            report.skill.path.display()
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_file_status(label: &str, status: &abx::status::FileStatus) {
+    if !status.exists {
+        println!("{label}: 不存在（{}）", status.path.display());
+        return;
+    }
+    let count = status.count.map_or_else(|| "-".to_string(), |c| c.to_string());
+    let mtime = status.modified_at.map_or_else(|| "-".to_string(), |t| t.to_string());
+    println!("{label}: count={count} mtime={mtime}（{}）", status.path.display());
 }
