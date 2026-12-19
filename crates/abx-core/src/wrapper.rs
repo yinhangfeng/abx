@@ -346,6 +346,18 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
     }
 }
 
+/// 去掉 `build_plan` 在最前面插入的 `--state <path>`（已运行 session 的后续命令不应重复注入）。
+#[must_use]
+pub fn strip_state_injection(argv: &[String], state_path: &str) -> Vec<String> {
+    if argv.first().map(String::as_str) == Some(FLAG_STATE)
+        && argv.get(1).map(String::as_str) == Some(state_path)
+    {
+        argv[2..].to_vec()
+    } else {
+        argv.to_vec()
+    }
+}
+
 /// 环境变量的常见真值判断（`1` / `true` / `yes` / `on`，忽略大小写与空白）。
 #[must_use]
 pub fn is_truthy(value: &str) -> bool {
@@ -591,5 +603,17 @@ mod tests {
         for v in ["", "0", "false", "no"] {
             assert!(!is_truthy(v), "{v}");
         }
+    }
+
+    #[test]
+    fn strips_injected_state_prefix_only() {
+        let argv =
+            args(&["--state", "/tmp/state.json", "--session", "s", "open", "https://example.com"]);
+        assert_eq!(
+            strip_state_injection(&argv, "/tmp/state.json"),
+            args(&["--session", "s", "open", "https://example.com"])
+        );
+        let user = args(&["--state", "/other.json", "open", "x"]);
+        assert_eq!(strip_state_injection(&user, "/tmp/state.json"), user);
     }
 }

@@ -5,12 +5,13 @@
 
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
-use abx::agent_browser::AgentBrowser;
+use abx::agent_browser::{AgentBrowser, SessionQuerier};
 use abx::config::LoadedConfig;
 use abx::registry::RegistryStore;
 use abx_core::paths::Paths;
 use abx_core::wrapper::{
     LaunchMode, Plan, PlanInput, WrapperArgs, build_plan, is_truthy, parse_args,
+    strip_state_injection,
 };
 
 const HELP: &str = "\
@@ -74,8 +75,17 @@ fn main() -> ExitCode {
             return ExitCode::from(127);
         }
     };
-    let plan = make_plan(&loaded, &parsed);
-    let mut plan = plan;
+    let mut plan = make_plan(&loaded, &parsed);
+    // 同一 session 已在运行时不要重复传 --state：agent-browser 会重置当前页面。
+    if plan.inject_state {
+        if let Some(session) = plan.session.as_deref() {
+            if browser.list_sessions().is_ok_and(|sessions| sessions.iter().any(|s| s == session)) {
+                let state_path = loaded.state_path().to_string_lossy().into_owned();
+                plan.argv = strip_state_injection(&plan.argv, &state_path);
+                plan.inject_state = false;
+            }
+        }
+    }
     if plan.refresh_state {
         match abx::sync::sync(&abx::sync::SyncOptions::from_loaded(&loaded, false)) {
             Ok(_) => {}
