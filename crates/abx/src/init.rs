@@ -324,7 +324,7 @@ fn init_sink(
         let sink_yaml_path = home.join(".config/agentcookie/sink.yaml");
         let existing = sys.read_to_string(&sink_yaml_path)?;
         let (content, changed) =
-            templates::merge_sink_yaml(existing.as_deref(), templates::SINK_DEFAULT_LISTEN);
+            templates::merge_sink_yaml(existing.as_deref(), &loaded.config.relay.target);
         if changed {
             if let Some(old) = &existing {
                 let backup = backup_path(&sink_yaml_path, unix_now());

@@ -76,7 +76,7 @@ Playwright `storageState` 兼容 JSON：`{ "cookies": [...], "origins": [] }`。
 
 ### 3.4 配置
 
-TOML，未知字段忽略；优先级 CLI > 环境变量 > 配置文件 > 默认值。字段：`agent_browser_path`、`state_path`、`sidecar_db`、`watch.interval_ms`（5000）、`relay.listen`/`target`（`127.0.0.1:9999`）、`remote.host`/`port`（9222）、`domain_allowlist`/`domain_blocklist`、`cookie.max`（3000）。域规则：精确 host、`.example.com` 或 `%.example.com` 后缀匹配，blocklist 优先。
+TOML，未知字段忽略；优先级 CLI > 环境变量 > 配置文件 > 默认值。字段：`agent_browser_path`、`state_path`、`sidecar_db`、`watch.interval_ms`（5000）、`relay.listen`/`target`（`127.0.0.1:9999` → `127.0.0.1:9998`）、`remote.host`/`port`（9222）、`domain_allowlist`/`domain_blocklist`、`cookie.max`（3000）。域规则：精确 host、`.example.com` 或 `%.example.com` 后缀匹配，blocklist 优先。
 
 ### 3.5 CLI 输出与退出码
 

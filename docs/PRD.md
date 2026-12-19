@@ -70,7 +70,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 | state | `~/.cache/abx/state.json`，Playwright storageState 兼容 JSON |
 | managed session | 通过 `abw` 启动且未被 `--no-cookie-sync` 关闭同步的 agent-browser session |
 | external session | `--cdp` / `--auto-connect` / `--remote` 连接外部浏览器的 session，永不注入 |
-| relay | TCP 端口转发（远端对外 IP:9999 → 127.0.0.1:9999） |
+| relay | TCP 端口转发（远端对外 IP:9999 → agentcookie sink 127.0.0.1:9998） |
 | remote tunnel | Mac 上 `ssh -R` 把本机 Chrome 调试端口反向转发到远端 |
 
 ## 6. 功能需求
@@ -165,7 +165,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 ### F7 relay（`abx relay`）
 
-- `abx relay [--listen host:port] [--target host:port]`，默认 `127.0.0.1:9999` → `127.0.0.1:9999`；典型用法 `--listen 10.37.52.33:9999`（IP 以配置为准）。
+- `abx relay [--listen host:port] [--target host:port]`，默认 `127.0.0.1:9999` → `127.0.0.1:9998`；典型用法 `--listen 10.37.52.33:9999`（IP 以配置为准）。
 - TCP 双工转发；每入站连接一条到 target 的连接；单连接出错只销毁该连接并记录日志，不崩溃。
 - 支持 `--json` 启动日志（可选）。
 

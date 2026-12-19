@@ -18,8 +18,6 @@ pub const UNIT_AGENTCOOKIE_SINK: &str = "agentcookie-sink.service";
 pub const UNIT_ABX_RELAY: &str = "abx-relay.service";
 /// systemd 单元名：abx watch。
 pub const UNIT_ABX_WATCH: &str = "abx-watch.service";
-/// sink 默认监听地址（agentcookie sink 与 relay 默认目标）。
-pub const SINK_DEFAULT_LISTEN: &str = "127.0.0.1:9999";
 /// macOS Chrome 默认 Cookies 数据库路径（相对用户主目录）。
 pub const DEFAULT_CHROME_DB_REL: &str = "Library/Application Support/Google/Chrome/Default/Cookies";
 
@@ -42,7 +40,7 @@ interval_ms = 5000\n\
 \n\
 [relay]\n\
 listen = \"127.0.0.1:9999\"\n\
-target = \"127.0.0.1:9999\"\n\
+target = \"127.0.0.1:9998\"\n\
 \n\
 [remote]\n\
 # host = \"n37\"\n\

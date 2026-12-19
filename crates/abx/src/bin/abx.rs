@@ -83,7 +83,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// TCP 转发（远端对外地址:9999 → 127.0.0.1:9999）。
+    /// TCP 转发（远端对外地址:9999 → agentcookie sink 127.0.0.1:9998）。
     Relay {
         /// 监听地址 host:port（也支持裸端口与 [ipv6]:port）。
         #[arg(long, value_name = "HOST:PORT")]

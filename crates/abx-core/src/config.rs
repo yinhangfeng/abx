@@ -8,7 +8,7 @@ use thiserror::Error;
 /// 默认的 relay 监听地址。
 pub const DEFAULT_RELAY_LISTEN: &str = "127.0.0.1:9999";
 /// 默认的 relay 目标地址。
-pub const DEFAULT_RELAY_TARGET: &str = "127.0.0.1:9999";
+pub const DEFAULT_RELAY_TARGET: &str = "127.0.0.1:9998";
 /// 默认的 watch 轮询间隔（毫秒）。
 pub const DEFAULT_WATCH_INTERVAL_MS: u64 = 5000;
 /// 默认的 remote 隧道端口（Chrome 调试端口）。

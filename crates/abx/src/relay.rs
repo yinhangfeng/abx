@@ -1,4 +1,4 @@
-//! `abx relay`：TCP 双工端口转发（远端对外地址:9999 → 127.0.0.1:9999）。
+//! `abx relay`：TCP 双工端口转发（远端对外地址:9999 → agentcookie sink 127.0.0.1:9998）。
 
 use std::future::Future;
 use std::net::SocketAddr;

@@ -16,7 +16,7 @@ Agent Browser eXtension Kit — 把 Mac Chrome 的登录态（通过 [agentcooki
 ```
 Mac（source）                                       远端 Linux（sink，如 n37）
 ┌──────────────────────────────┐                  ┌──────────────────────────────────────┐
-│ Chrome（常用 profile）        │   HTTPS POST     │ agentcookie sink（127.0.0.1:9999）    │
+│ Chrome（常用 profile）        │   HTTPS POST     │ agentcookie sink（127.0.0.1:9998）    │
 │   └ agentcookie source        │ ───────────────▶ │   └ sidecar: ~/.agentcookie/          │
 │     （LaunchAgent 保活）       │   via relay/ssh  │       cookies-plain.db                │
 └──────────────────────────────┘                  │ abx sync   → ~/.cache/abx/state.json  │
@@ -78,7 +78,7 @@ abx init --as sink            # 写入 ~/.config/agentcookie/sink.yaml 与 ~/.co
 abx remote setup n37                 # 可先加 --dry-run 查看将要执行的命令
 ```
 
-`sink.yaml` 由 abx 生成（`listen.addr: 127.0.0.1:9999`、`live_cdp.enabled: false`、`skip_chrome_sqlite: true`）；`shared_secret` / 配对等字段请按 agentcookie 文档补充，重复执行 `abx init` 不会覆盖已有字段（有改动前会备份 `sink.yaml.bak.<ts>`）。
+`sink.yaml` 由 abx 生成（`listen.addr: 127.0.0.1:9998`、`live_cdp.enabled: false`、`skip_chrome_sqlite: true`）；`shared_secret` / 配对等字段请按 agentcookie 文档补充，重复执行 `abx init` 不会覆盖已有字段（有改动前会备份 `sink.yaml.bak.<ts>`）。
 
 如果 `--as sink-only`，只生成 `abx-relay.service` 与 `abx-watch.service`，不写 `sink.yaml`（适用于 sink 已在别处运行）。
 
@@ -170,7 +170,7 @@ abw [--no-cookie-sync] [--strict-cookie-sync] [--remote [port]] <agent-browser �
 interval_ms = 5000
 [relay]
 listen = "127.0.0.1:9999"
-target = "127.0.0.1:9999"
+target = "127.0.0.1:9998"
 [remote]
 # host = "n37"
 port = 9222
