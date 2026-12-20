@@ -74,12 +74,25 @@ pub enum NodeMessage {
         token: String,
         /// 中继流 id。
         stream_id: String,
+        /// 申请加入的节点 id（必须与 hub 记录的 `target_node` 一致）。
+        node_id: String,
     },
     /// 中继加入成功。
     RelayJoinOk {
         /// 中继流 id。
         stream_id: String,
     },
+    /// 目标节点无法完成中继请求（如目标端口不在白名单、本地端口不可达）；经控制连接回传 hub 以便快速失败。
+    RelayFailed {
+        /// 中继流 id。
+        stream_id: String,
+        /// 失败原因。
+        message: String,
+    },
+    /// 控制连接心跳请求。
+    Ping,
+    /// 控制连接心跳响应。
+    Pong,
     /// 错误响应。
     Error {
         /// 错误信息。
@@ -110,5 +123,27 @@ mod tests {
         assert!(json.contains("\"type\":\"relay_open\""), "{json}");
         let back: NodeMessage = serde_json::from_str(&json).unwrap();
         assert_eq!(back, msg);
+
+        let join = NodeMessage::RelayJoin {
+            token: "t".to_string(),
+            stream_id: "s1".to_string(),
+            node_id: "mac-1".to_string(),
+        };
+        let json = serde_json::to_string(&join).unwrap();
+        assert!(json.contains("\"type\":\"relay_join\""), "{json}");
+        assert!(json.contains("\"node_id\":\"mac-1\""), "{json}");
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), join);
+
+        let failed =
+            NodeMessage::RelayFailed { stream_id: "s1".to_string(), message: "denied".to_string() };
+        let json = serde_json::to_string(&failed).unwrap();
+        assert!(json.contains("\"type\":\"relay_failed\""), "{json}");
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), failed);
+
+        for (msg, tag) in [(NodeMessage::Ping, "ping"), (NodeMessage::Pong, "pong")] {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert!(json.contains(&format!("\"type\":\"{tag}\"")), "{json}");
+            assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), msg);
+        }
     }
 }

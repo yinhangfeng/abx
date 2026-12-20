@@ -40,7 +40,7 @@ enum Command {
         /// hub/node 角色的节点 id。
         #[arg(long = "id", value_name = "ID")]
         node_id: Option<String>,
-        /// hub/node 角色的监听地址（默认 0.0.0.0:7940）。
+        /// hub/node 角色的监听地址（默认 127.0.0.1:7940；跨机直连需显式 0.0.0.0:7940）。
         #[arg(long, value_name = "HOST:PORT")]
         listen: Option<String>,
         /// hub/node 角色的直连公告地址。
@@ -94,7 +94,7 @@ enum Command {
         /// 目标节点端口（缺省使用 `remote.port` / 9222）。
         #[arg(long, value_name = "PORT")]
         remote: Option<u16>,
-        /// 本地监听地址（缺省 `127.0.0.1:<remote_port>`）。
+        /// 本地监听地址（缺省 `127.0.0.1:0`，由系统分配端口并打印实际地址）。
         #[arg(long, value_name = "HOST:PORT")]
         local: Option<String>,
         /// hub 地址（缺省取配置 `[node].hub`）。
@@ -301,6 +301,29 @@ fn report_error(json: bool, err: &Error) -> ExitCode {
     ExitCode::from(1)
 }
 
+fn require_flag_or_config(
+    scope: &str,
+    cli: Option<String>,
+    cfg: Option<&str>,
+    what: &str,
+) -> Result<String, ExitCode> {
+    if let Some(value) = cli.filter(|v| !v.trim().is_empty()) {
+        return Ok(value);
+    }
+    if let Some(value) = cfg.map(str::trim).filter(|v| !v.is_empty()) {
+        return Ok(value.to_string());
+    }
+    eprintln!("{scope}: 需要 {what}");
+    Err(ExitCode::from(2))
+}
+
+fn runtime_or_exit(scope: &str) -> Result<tokio::runtime::Runtime, ExitCode> {
+    async_runtime().map_err(|message| {
+        eprintln!("{scope}: {message}");
+        ExitCode::from(1)
+    })
+}
+
 fn cmd_hub(
     id: Option<String>,
     listen: Option<String>,
@@ -311,20 +334,24 @@ fn cmd_hub(
         Ok(loaded) => loaded,
         Err(err) => return report_error(false, &err),
     };
-    let node_id = match id.or_else(|| loaded.config.node.id.clone()) {
-        Some(v) if !v.trim().is_empty() => v,
-        _ => {
-            eprintln!("abx hub: 需要 --id 或配置 [node].id");
-            return ExitCode::from(2);
-        }
+    let node_id = match require_flag_or_config(
+        "abx hub",
+        id,
+        loaded.config.node.id.as_deref(),
+        "--id 或配置 [node].id",
+    ) {
+        Ok(value) => value,
+        Err(code) => return code,
     };
     let listen_text = listen.unwrap_or_else(|| loaded.config.node.listen.clone());
-    let Some(token) = token.or_else(|| {
-        let t = loaded.config.node.token.clone();
-        (!t.trim().is_empty()).then_some(t)
-    }) else {
-        eprintln!("abx hub: 需要 --token 或配置 [node].token");
-        return ExitCode::from(2);
+    let token = match require_flag_or_config(
+        "abx hub",
+        token,
+        Some(loaded.config.node.token.as_str()),
+        "--token 或配置 [node].token",
+    ) {
+        Ok(value) => value,
+        Err(code) => return code,
     };
     let advertise =
         advertise.or_else(|| loaded.config.node.advertise.clone()).filter(|v| !v.trim().is_empty());
@@ -335,16 +362,14 @@ fn cmd_hub(
             return ExitCode::from(2);
         }
     };
-    let runtime = match async_runtime() {
+    let runtime = match runtime_or_exit("abx hub") {
         Ok(runtime) => runtime,
-        Err(message) => {
-            eprintln!("abx hub: {message}");
-            return ExitCode::from(1);
-        }
+        Err(code) => return code,
     };
+    let allowed_ports = loaded.config.allowed_target_ports();
     let result = runtime.block_on(async move {
         let addr = abx::tunnel::resolve_socket_addr(&listen_hp.to_string()).await?;
-        abx::tunnel::run_hub(addr, node_id, token, advertise).await
+        abx::tunnel::run_hub(addr, node_id, token, advertise, allowed_ports).await
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -363,27 +388,33 @@ fn cmd_node(
         Ok(loaded) => loaded,
         Err(err) => return report_error(false, &err),
     };
-    let node_id = match id.or_else(|| loaded.config.node.id.clone()) {
-        Some(v) if !v.trim().is_empty() => v,
-        _ => {
-            eprintln!("abx node: 需要 --id 或配置 [node].id");
-            return ExitCode::from(2);
-        }
+    let node_id = match require_flag_or_config(
+        "abx node",
+        id,
+        loaded.config.node.id.as_deref(),
+        "--id 或配置 [node].id",
+    ) {
+        Ok(value) => value,
+        Err(code) => return code,
     };
     let listen_text = listen.unwrap_or_else(|| loaded.config.node.listen.clone());
-    let Some(token) = token.or_else(|| {
-        let t = loaded.config.node.token.clone();
-        (!t.trim().is_empty()).then_some(t)
-    }) else {
-        eprintln!("abx node: 需要 --token 或配置 [node].token");
-        return ExitCode::from(2);
+    let token = match require_flag_or_config(
+        "abx node",
+        token,
+        Some(loaded.config.node.token.as_str()),
+        "--token 或配置 [node].token",
+    ) {
+        Ok(value) => value,
+        Err(code) => return code,
     };
-    let hub_text = match hub.or_else(|| loaded.config.node.hub.clone()) {
-        Some(v) if !v.trim().is_empty() => v,
-        _ => {
-            eprintln!("abx node: 需要 --hub 或配置 [node].hub");
-            return ExitCode::from(2);
-        }
+    let hub_text = match require_flag_or_config(
+        "abx node",
+        hub,
+        loaded.config.node.hub.as_deref(),
+        "--hub 或配置 [node].hub",
+    ) {
+        Ok(value) => value,
+        Err(code) => return code,
     };
     let advertise =
         advertise.or_else(|| loaded.config.node.advertise.clone()).filter(|v| !v.trim().is_empty());
@@ -394,17 +425,15 @@ fn cmd_node(
             return ExitCode::from(2);
         }
     };
-    let runtime = match async_runtime() {
+    let runtime = match runtime_or_exit("abx node") {
         Ok(runtime) => runtime,
-        Err(message) => {
-            eprintln!("abx node: {message}");
-            return ExitCode::from(1);
-        }
+        Err(code) => return code,
     };
+    let allowed_ports = loaded.config.allowed_target_ports();
     let result = runtime.block_on(async move {
         let addr = abx::tunnel::resolve_socket_addr(&listen_hp.to_string()).await?;
         let hub_addr = abx::tunnel::resolve_socket_addr(&hub_text).await?;
-        abx::tunnel::run_node(addr, node_id, token, advertise, Some(hub_addr)).await
+        abx::tunnel::run_node(addr, node_id, token, advertise, hub_addr, allowed_ports).await
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -420,6 +449,10 @@ fn cmd_connect(
     token: Option<String>,
     once: bool,
 ) -> ExitCode {
+    if node.trim().is_empty() {
+        eprintln!("abx connect: --node 不能为空");
+        return ExitCode::from(2);
+    }
     let loaded = match abx::config::load() {
         Ok(loaded) => loaded,
         Err(err) => return report_error(false, &err),
@@ -429,7 +462,7 @@ fn cmd_connect(
         eprintln!("abx connect: --remote 端口不能为 0");
         return ExitCode::from(2);
     }
-    let local_text = local.unwrap_or_else(|| format!("127.0.0.1:{remote_port}"));
+    let local_text = local.unwrap_or_else(|| "127.0.0.1:0".to_string());
     let local_hp = match parse_host_port(&local_text) {
         Ok(hp) => hp,
         Err(err) => {
@@ -437,26 +470,27 @@ fn cmd_connect(
             return ExitCode::from(2);
         }
     };
-    let hub_text = match hub.or_else(|| loaded.config.node.hub.clone()) {
-        Some(v) if !v.trim().is_empty() => v,
-        _ => {
-            eprintln!("abx connect: 需要 --hub 或配置 [node].hub");
-            return ExitCode::from(2);
-        }
+    let hub_text = match require_flag_or_config(
+        "abx connect",
+        hub,
+        loaded.config.node.hub.as_deref(),
+        "--hub 或配置 [node].hub",
+    ) {
+        Ok(value) => value,
+        Err(code) => return code,
     };
-    let Some(token) = token.or_else(|| {
-        let t = loaded.config.node.token.clone();
-        (!t.trim().is_empty()).then_some(t)
-    }) else {
-        eprintln!("abx connect: 需要 --token 或配置 [node].token");
-        return ExitCode::from(2);
+    let token = match require_flag_or_config(
+        "abx connect",
+        token,
+        Some(loaded.config.node.token.as_str()),
+        "--token 或配置 [node].token",
+    ) {
+        Ok(value) => value,
+        Err(code) => return code,
     };
-    let runtime = match async_runtime() {
+    let runtime = match runtime_or_exit("abx connect") {
         Ok(runtime) => runtime,
-        Err(message) => {
-            eprintln!("abx connect: {message}");
-            return ExitCode::from(1);
-        }
+        Err(code) => return code,
     };
     let result = runtime.block_on(async move {
         let hub_addr = abx::tunnel::resolve_socket_addr(&hub_text).await?;

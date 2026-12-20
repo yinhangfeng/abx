@@ -1,6 +1,6 @@
 # abx 产品需求文档（PRD）
 
-- 状态：已实现（v0.1，M0–M6 完成；实现契约与差异见 [docs/DESIGN.md](DESIGN.md)）
+- 状态：已实现（v0.1，M0–M6 完成；v0.2 节点网络与安全加固完成；实现契约与差异见 [docs/DESIGN.md](DESIGN.md)）
 - 日期：2026-12-18
 - 仓库：https://github.com/yinhangfeng/abx
 - 主命令：`abx`；agent-browser wrapper 命令：`abw`
@@ -113,6 +113,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 | 用户已显式传 `--state` 或设置 `AGENT_BROWSER_STATE` | 不覆盖 |
 | `--cdp <v>` / `--auto-connect` | 跳过 state 注入与刷新，记录为 external |
 | `--remote [port]` | 展开为 `--cdp <port> --pin-tab`（默认端口 9222 或 `ABX_REMOTE_PORT`）；不注入 state；记录为 external |
+| `--node <ID[:PORT]>` | 经 abx 节点网络连接远端节点 Chrome：本地起临时转发器，再展开为 `--cdp <本地端口> --pin-tab`（不注入 state；与 `--remote`/`--cdp`/`--auto-connect`/`--pin-tab` 互斥，冲突退出码 2） |
 | `--` | 强制后续参数透传给 agent-browser |
 
 - 退出码原样透传；找不到 agent-browser 返回 127；同步 state 失败只警告不阻断（除非 `--strict-cookie-sync`）。
@@ -201,10 +202,23 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 - 位置：`~/.config/abx/config.toml`（支持 `ABX_CONFIG` 覆盖）；首次 `abx init` 生成带注释的默认配置。
 - 字段（已实现）：`agent_browser_path`、`state_path`、`sidecar_db`、`watch.interval_ms`、`relay.listen`、`relay.target`、`remote.host`、`remote.port`、`domain_allowlist`、`domain_blocklist`、`cookie.max`。
+- `[node]` 字段（v0.2）：`id`、`listen`（默认 `127.0.0.1:7940`）、`advertise`、`hub`、`token`、`allowed_ports`（除 `remote.port` 外额外允许转发的目标端口列表，默认空）。
+
+### F12 节点网络（v0.2）
+
+- 命令：`abx hub [--id] [--listen] [--advertise] [--token]`、`abx node [--id] [--listen] [--advertise] [--hub] [--token]`、`abx connect --node <id> [--remote <port>] [--local <host:port>] [--hub] [--token] [--once]`、`abw --node <id[:port]>`。
+- 模型：固定地址节点作为 `hub`（自身也是节点），其余节点主动连接 hub 注册并保持控制长连接；连接方先向 hub `lookup`，有直连地址先尝试直连（900ms 超时），失败或不可达改走 hub 中继。
+- 默认监听 `127.0.0.1:7940`（仅回环）；跨机直连需显式 `--listen 0.0.0.0:7940`（监听非回环会告警）。`abx connect` 默认 `--local 127.0.0.1:0`（系统分配并打印实际地址）。
+- 安全与限额：控制协议与转发连接都校验共享 token（非空、常量时间比较）；token 只保存在 0600 配置（`[node].token` / `ABX_NODE_TOKEN`），不在日志/状态/错误信息中回显；`advertise` 必须是合法 `host:port`；并发连接上限 256（hub/node/本地转发器各自），每节点中继并发上限 256；同一 IP 60s 内鉴权失败 10 次封禁 30s；协议为明文 TCP 无 TLS，仅限可信局域网/WireGuard。
+- 目标端口白名单：默认只允许 `remote.port`（9222），额外端口需 `[node].allowed_ports`；目标节点与 hub 双侧校验，端口 0 永远拒绝。
+- 中继：`RelayJoin` 必须带 `node_id` 且与 hub 记录的 `target_node` 一致；`stream_id` 为随机 16 字节 hex；目标节点失败/不可达通过 `RelayFailed` 快速回传；`pending_relays` 在失败/超时/取消/节点离线时清理。
+- 可靠：控制连接双向 `Ping`/`Pong`（10s 间隔，35s 超时），node 断线按 2s→30s 指数退避 + 抖动重连；hub 可优雅关闭并通知节点；`--once` 转发中断返回非 0。
+- 初始化：`abx init --as hub|node` 合并 `[node]` 配置、保留 `allowed_ports`、为旧无标记配置补 `# managed by abx` 标记（`uninstall` 可清理 token）、`--as hub` 清空旧上游 hub；macOS 写 plist 前创建 `~/.abx` 日志目录；安装 `abx-hub`/`abx-node` 常驻服务；`uninstall` 一并清理。
+- 诊断：`abx doctor` 增加 `node` 检查（有 id+token 缺 hub 且未安装 hub 服务时 warn）；`abx status` 输出 `node{id,listen,hub,hasToken}`。
 
 ## 7. 非功能需求
 
-- **安全**：state/注册表 0600，目录 0700；sidecar 只读打开；日志不打印 cookie 值；下载校验 sha256（macOS 另验签名）；relay 默认只监听回环，对外监听需显式指定；remote 隧道仅绑定远端 127.0.0.1。
+- **安全**：state/注册表 0600，目录 0700；sidecar 只读打开；日志不打印 cookie 值；下载校验 sha256（macOS 另验签名）；relay 默认只监听回环，对外监听需显式指定；remote 隧道仅绑定远端 127.0.0.1；节点网络默认只监听回环、token 常量时间校验、目标端口白名单、连接与鉴权限额。
 - **可靠**：state 原子写；relay 单连接异常隔离；watcher 单 session 失败不影响其他；服务由 systemd/launchd 保活；remote 断线自动重连。
 - **兼容**：macOS arm64、Linux x64（glibc）为首要目标；Linux arm64 / macOS x64 次之；需要 docker/CI 交叉构建。
 - **性能**：state 生成 + 注入在典型 1500~3000 条 cookie 下应在秒级完成；watcher 空轮询开销极低。
@@ -224,10 +238,13 @@ abx remote setup|uninstall <ssh-host> [--dry-run]
 abx agentcookie <args...>
 abx skill install [--name <name>] [--force] [--dry-run]
 abx skill uninstall [--name <name>] [--dry-run]
+abx hub [--id <id>] [--listen <host:port>] [--advertise <host:port>] [--token <token>]
+abx node [--id <id>] [--listen <host:port>] [--advertise <host:port>] [--hub <host:port>] [--token <token>]
+abx connect --node <id> [--remote <port>] [--local <host:port>] [--hub <host:port>] [--token <token>] [--once]
 abx doctor [--json]
 abx status [--json]
 
-abw [--no-cookie-sync] [--remote [port]] <agent-browser 参数...>
+abw [--no-cookie-sync] [--remote [port]] [--node <id[:port]>] <agent-browser 参数...>
 ```
 
 ## 9. 里程碑
@@ -241,6 +258,7 @@ abw [--no-cookie-sync] [--remote [port]] <agent-browser 参数...>
 | M4 | `abx init`（macOS/Linux，LaunchAgent/systemd）、`abx agentcookie` 包装与下载校验 |
 | M5 | `abx remote up/status/down`、`abx remote setup`、skill 安装、`doctor/status` |
 | M6 | 文档、安装脚本、内部/公开推广材料、真实环境端到端验证 |
+| v0.2 | 节点网络（hub/node/connect、`abw --node`）与安全/可靠性加固（默认回环、端口白名单、中继身份校验、心跳/快速失败、限速限额） |
 
 ## 10. 开放问题
 

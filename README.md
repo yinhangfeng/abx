@@ -38,7 +38,7 @@ v0.2 增加一张始终保持连接的节点网络：每个安装同一套 `abx`
 abx init --as hub --id hub-1 --token <shared-token> [--listen 0.0.0.0:7940 --advertise 10.66.0.5:7940]
 
 # 2) 在 Mac（或其他机器）初始化为 node，加入 hub
-abx init --as node --id mac-1 --hub 10.66.0.5:7940 --token <shared-token>
+abx init --as node --id mac-1 --hub 10.66.0.5:7940 --token <shared-token> [--listen 0.0.0.0:7940 --advertise 10.66.0.1:7940]
 
 # 3) 任意节点上：把远端节点的 Chrome 端口转发到本地
 abx connect --node mac-1 --local 127.0.0.1:9222
@@ -49,10 +49,15 @@ abw --node mac-1 open https://example.com
 abw --node mac-1:9333 --session s1 open https://example.com
 ```
 
-- 配置在 `~/.config/abx/config.toml` 的 `[node]`：`id` / `listen` / `advertise` / `hub` / `token`；`abx init --as hub|node` 会自动写入并安装常驻服务（macOS LaunchAgent，Linux systemd user unit `abx-hub.service` / `abx-node.service`）。
+- 配置在 `~/.config/abx/config.toml` 的 `[node]`：`id` / `listen` / `advertise` / `hub` / `token` / `allowed_ports`；`abx init --as hub|node` 会自动写入并安装常驻服务（macOS LaunchAgent，Linux systemd user unit `abx-hub.service` / `abx-node.service`）。
 - hub、node 的常驻命令分别是 `abx hub`、`abx node`；`--node` 的 hub/token 取 `[node].hub` / `[node].token`（可用 `ABX_NODE_HUB` / `ABX_NODE_TOKEN` 覆盖），目标端口默认 `remote.port`（9222）。
-- 直连：连接方先向 hub 查询目标节点公告地址，尝试直接连接目标节点的监听端口（900ms 超时），失败则改为 hub 中继；hub 自身作为目标时同样适用。
-- 安全：节点控制协议与转发连接都校验共享 token（不可为空）；token 只保存在 0600 配置文件，不在日志/状态中泄露。
+- **默认监听 `127.0.0.1:7940`**（只回环）：跨机直连需显式 `--listen 0.0.0.0:7940`（或 `[node].listen`）；即使节点只监听回环，其他节点仍可通过 hub 中继访问它。监听非回环地址时启动日志会给出明文协议提醒。
+- 直连：连接方先向 hub 查询目标节点公告地址，尝试直接连接目标节点的监听端口（900ms 超时），失败则改为 hub 中继；hub 自身作为目标时同样适用。hub 会校验节点注册时自报的 `advertise` 必须是合法 `host:port`。
+- **目标端口白名单**：默认只允许转发 `remote.port`（默认 9222）；其他端口需在 `[node].allowed_ports` 显式列出（如 `allowed_ports = [9223]`），目标节点与 hub 都会校验，端口 0 永远拒绝。
+- **心跳与快速失败**：控制连接每 10s 互发 Ping/Pong，35s 无消息即判定离线（节点按 2s→30s 指数退避 + 抖动重连）；目标端口不在白名单或本机不可达会立即回传错误，不等待 15s 中继超时。
+- **`--node` 参数互斥**：不能与 `--remote` / `--cdp` / `--auto-connect` / `--pin-tab` 同时使用（退出码 2）。
+- 安全：节点控制协议与转发连接都校验共享 token（不可为空、常量时间比较）；token 只保存在 0600 配置文件，不在日志/状态中泄露；控制/数据协议为**明文 TCP，无 TLS**，仅应在可信局域网或 WireGuard 内使用。并发连接上限 256，同一 IP 60s 内鉴权失败 10 次封禁 30s。`--token` 会出现在本机进程 argv 中，注意本机多用户环境，可用配置文件 / `ABX_NODE_TOKEN`。
+- 卸载：`abx init --as hub|node` 会为旧版无 `# managed by abx` 标记的配置补上标记；`abx uninstall` 只删除带标记的配置/服务，避免 `[node].token` 残留。macOS 安装服务前会自动创建 `~/.abx` 日志目录。
 - 节点角色与 agentcookie source/sink 相互独立：同一台机器可先 `abx init --as hub|node`，再执行 `abx init --as source|sink` 叠加 cookie 同步能力。
 
 ## 安装
@@ -175,6 +180,7 @@ abx hub [--id <id>] [--listen <host:port>] [--advertise <host:port>] [--token <t
 abx node [--id <id>] [--listen <host:port>] [--advertise <host:port>]
          [--hub <host:port>] [--token <token>]
 abx connect --node <id> [--remote <port>] [--local <host:port>] [--hub <host:port>] [--token <token>] [--once]
+         # --local 缺省 127.0.0.1:0（系统分配并打印实际地址）
 abx uninstall [--dry-run]
 abx sync [--force] [--json]
 abx watch [--interval <ms>] [--dry-run] [--json]
@@ -213,9 +219,11 @@ port = 9222
 max = 3000
 [node]
 # id = "mac-1"
-listen = "0.0.0.0:7940"
+listen = "127.0.0.1:7940"   # 跨机直连需改为 0.0.0.0:7940
 # advertise = "192.168.1.10:7940"
 # hub = "10.66.0.5:7940"
+# 除 remote.port 外额外允许转发的本地端口（默认只允许 remote.port / 9222）
+# allowed_ports = [9223]
 token = ""
 # 可选：agent_browser_path / state_path / sidecar_db / domain_allowlist / domain_blocklist
 ```
@@ -231,7 +239,7 @@ token = ""
 - 登录态没同步：确认 Mac 上 LaunchAgent 已加载（`launchctl print gui/$(id -u)/com.yinhangfeng.agentcookie-source`）、n37 上 sink/relay/watch 三个 unit 为 `active`、`abx status` 中 `state`/`sidecar` 时间在更新；`abx sync --force` 与 `abx inject --all-managed --dry-run` 可手动验证链路。
 - 哪些站点无法同步：只同步 cookie，不含 localStorage / IndexedDB；DBSC 绑定会话的站点（如 Google）复制 cookie 无效；`abx skill` 安装的 `agent-browser` skill 中「abx 扩展」章节有完整说明。
 - 跳过注入的 session：`abx inject --all-managed --dry-run` / `abx watch --dry-run` 的 `skipped` 会显示 `disabled`（`--no-cookie-sync`）、`external`（`--cdp` / `--remote` / `--node`）、`unregistered`。
-- `abw --node` 连不上：先确认提示里的 hub 地址与 token（`abx status` 看 `node` 行）、目标节点已运行 `abx node` 且与本机网络可达；临时用 `abx connect --node <id> --once` 验证隧道，再检查目标 Chrome 是否开启远程调试端口。
+- `abw --node` 连不上：先确认提示里的 hub 地址与 token（`abx status` 看 `node` 行）、目标节点已运行 `abx node` 且与本机网络可达；临时用 `abx connect --node <id> --once` 验证隧道，再检查目标 Chrome 是否开启远程调试端口。若报「目标端口不在允许转发列表」，在目标节点 `[node].allowed_ports` 中加入该端口；若日志提示心跳超时/节点离线，检查 hub 与节点间的网络与 `abx-hub` / `abx-node` 服务状态。
 
 ## 本地开发
 
@@ -241,7 +249,7 @@ just test         # cargo nextest run --workspace --all-features
 just lint
 ```
 
-当前测试共 186 个（`abx-core` 61、`abx` 单元 92、CLI 集成 33）。npm 打包演练（无需登录，仅 dry-run）：
+当前测试共 209 个（`abx-core` 61、`abx` 单元 111、CLI 集成 37）。npm 打包演练（无需登录，仅 dry-run）：
 
 ```bash
 cd npm/abx-cli && npm pack --dry-run

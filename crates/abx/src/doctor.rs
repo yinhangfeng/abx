@@ -13,8 +13,8 @@ use crate::skill::{DEFAULT_SKILL_NAME, EXTENSION_HEADING, skill_file_path};
 use crate::sync::read_sidecar;
 use crate::system::System;
 use crate::templates::{
-    LAUNCH_AGENT_FILE, LAUNCH_AGENT_LABEL, PLIST_MARKER, UNIT_ABX_RELAY, UNIT_ABX_WATCH,
-    UNIT_AGENTCOOKIE_SINK,
+    LAUNCH_AGENT_FILE, LAUNCH_AGENT_HUB_FILE, LAUNCH_AGENT_LABEL, PLIST_MARKER, UNIT_ABX_HUB,
+    UNIT_ABX_RELAY, UNIT_ABX_WATCH, UNIT_AGENTCOOKIE_SINK,
 };
 
 /// 单项检查状态。
@@ -301,7 +301,7 @@ fn check_linux_services(
     }
 }
 
-fn check_node(loaded: &LoadedConfig, report: &mut DoctorReport) {
+fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
     let node = &loaded.config.node;
     let has_id = node.id.as_deref().is_some_and(|v| !v.trim().is_empty());
     let has_hub = node.hub.as_deref().is_some_and(|v| !v.trim().is_empty());
@@ -316,6 +316,25 @@ fn check_node(loaded: &LoadedConfig, report: &mut DoctorReport) {
     if node.token.trim().is_empty() {
         report.push("node", CheckStatus::Warn, "节点网络缺少 [node].token");
         return;
+    }
+    if has_id && !has_hub {
+        let hub_service_installed = if sys.is_macos() {
+            sys.exists(&loaded.paths.home.join("Library/LaunchAgents").join(LAUNCH_AGENT_HUB_FILE))
+        } else {
+            sys.exists(&loaded.paths.home.join(".config/systemd/user").join(UNIT_ABX_HUB))
+        };
+        if !hub_service_installed {
+            report.push(
+                "node",
+                CheckStatus::Warn,
+                format!(
+                    "id={} listen={} 缺少 [node].hub（若本机是 hub 角色可忽略；普通 node 请执行 abx init --as node --hub ...）",
+                    node.id.as_deref().unwrap_or("-"),
+                    node.listen
+                ),
+            );
+            return;
+        }
     }
     report.push(
         "node",
@@ -397,7 +416,7 @@ pub fn run_doctor_with(
     } else {
         check_linux_services(loaded, sys, probe, &mut report);
     }
-    check_node(loaded, &mut report);
+    check_node(loaded, sys, &mut report);
     check_remote(loaded, sys, &mut report);
     check_skill(loaded, sys, &mut report);
     report
@@ -556,5 +575,30 @@ mod tests {
         assert_eq!(service.status, CheckStatus::Ok, "{}", service.detail);
         let port = report.checks.iter().find(|c| c.name == "port").unwrap();
         assert_eq!(port.status, CheckStatus::Ok, "{}", port.detail);
+    }
+
+    #[test]
+    fn doctor_node_without_hub_warns_only_when_hub_service_absent() {
+        let home = tempfile::tempdir().unwrap();
+        let mut loaded = loaded(home.path());
+        loaded.config.node.id = Some("mac-1".into());
+        loaded.config.node.token = "secret".into();
+        let sys = FakeSys {
+            files: RefCell::new(BTreeMap::new()),
+            outputs: RefCell::new(BTreeMap::new()),
+            is_macos: false,
+        };
+        let report = run_doctor_with(&loaded, None, &sys, &|_| false);
+        let node = report.checks.iter().find(|c| c.name == "node").unwrap();
+        assert_eq!(node.status, CheckStatus::Warn, "{}", node.detail);
+        assert!(node.detail.contains("缺少 [node].hub"), "{}", node.detail);
+
+        sys.files.borrow_mut().insert(
+            home.path().join(".config/systemd/user").join(UNIT_ABX_HUB),
+            "# managed by abx\n".into(),
+        );
+        let report = run_doctor_with(&loaded, None, &sys, &|_| false);
+        let node = report.checks.iter().find(|c| c.name == "node").unwrap();
+        assert_eq!(node.status, CheckStatus::Ok, "{}", node.detail);
     }
 }

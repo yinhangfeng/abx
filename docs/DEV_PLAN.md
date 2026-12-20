@@ -1,6 +1,6 @@
 # abx 开发计划（交接给开发 Agent）
 
-- 状态：M0–M6 全部完成（v0.1）；v0.2 节点网络基础已完成（hub/node/connect + `abw --node`）
+- 状态：M0–M6 全部完成（v0.1）；v0.2 节点网络基础与安全/可靠性加固已完成（hub/node/connect + `abw --node`）
 - 日期：2026-12-19
 - 配套文档：产品需求 [`docs/PRD.md`](PRD.md)、开发约定 [`AGENTS.md`](../AGENTS.md)、架构决策 [`docs/adr/`](adr/)
 - 仓库：`github.com/yinhangfeng/abx`（本地 `gwm` 布局：`/data00/home/yinhangfeng/onenet-workdir/github/yinhangfeng/abx`）
@@ -439,3 +439,16 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] 文档（README / DESIGN）更新与本地校验链。
 - [x] Mac ↔ win11 真机验证（hub/node/connect/中继）。
 - 后续方向（未开始）：agentcookie source/sink 对称化（Linux source → Mac sink、同节点多角色）；push 成功事件直接触发 watch 注入（轮询仅低频兜底）；本地 agent-source → 本机 abw 同步；多 endpoint/profile/domain 隔离与 ACL；可选 SSH bootstrap 自动安装另一节点。
+
+
+### v0.2 节点网络审查加固（2026-12-20）
+
+- [x] 默认暴露面：`DEFAULT_NODE_LISTEN=127.0.0.1:7940`、非回环启动告警、并发连接上限 256、每节点中继并发上限 256、鉴权失败按 IP 限速（60s/10 次→封禁 30s）。
+- [x] 端口白名单：`[node].allowed_ports` + `remote.port`；目标节点与 hub 双侧校验；`RelayOpen`/`Connect`/`RelayRequest` 拒绝端口 0。
+- [x] advertise 校验（host:port、端口非 0、字符集限制）；`RelayJoin` 绑定 `node_id` 且校验 `target_node`；`stream_id` 随机化；`pending_relays` 全路径清理 + 节点离线立即失败挂起中继。
+- [x] 心跳（Ping/Pong 10s/35s）、`RelayFailed` 快速失败、本地 connect 2s 超时、重连指数退避+抖动、hub 优雅关闭通知。
+- [x] 常量时间 token 比较；解析错误不回显原始行；`copy_bidirectional` 错误传播（`--once` 失败非 0）；`abw` 转发线程启动超时不残留循环。
+- [x] 模块拆分：`tunnel/{mod,hub,node,client,tests}.rs`；CLI 节点命令公共辅助去重。
+- [x] 配套：macOS `~/.abx` 日志目录；旧配置补 managed 标记；`init --as hub` 清空旧 hub；`abw --node` 参数冲突互斥（退出码 2）；`NodeSpec` 收紧；`connect` 默认 `127.0.0.1:0`；doctor 缺 hub 提示；`abw` 测试 env 清理。
+- [x] 回归测试：全路径鉴权拒绝、鉴权限速、advertise 校验、畸形/超长输入、白名单拒绝、快速失败、中继身份校验、Ping/Pong、并发/半关闭、转发线程、hub 重启重连、`abw --node` CLI 端到端、NodeSpec 反例、init macOS 日志目录/旧配置标记/hub 角色、doctor 缺 hub 提示。测试总数 209（abx-core 61、abx 单元 111、CLI 集成 37）。
+- [x] 文档同步：新增 ADR 0008，更新 PRD（F3/F11/F12/CLI 总览/非功能）、README、DESIGN §3.11–3.12、DEV_PLAN。

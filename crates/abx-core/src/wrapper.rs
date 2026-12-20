@@ -55,23 +55,26 @@ impl NodeSpec {
         if trimmed.is_empty() {
             return Err(WrapperError::InvalidNode(raw.to_string()));
         }
-        if let Some((id, port_text)) = trimmed.rsplit_once(':') {
-            if !port_text.is_empty() && port_text.bytes().all(|b| b.is_ascii_digit()) {
-                let port = port_text
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|p| *p != 0)
-                    .ok_or_else(|| WrapperError::InvalidNode(raw.to_string()))?;
-                if id.trim().is_empty() {
+        let (id, port) = match trimmed.split_once(':') {
+            Some((id, port_text)) => {
+                if id.contains(':') || port_text.is_empty() || port_text.contains(':') {
                     return Err(WrapperError::InvalidNode(raw.to_string()));
                 }
-                return Ok(Self { node_id: id.trim().to_string(), port: Some(port) });
+                let port = port_text
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| port_text.parse::<u16>().ok())
+                    .flatten()
+                    .filter(|p| *p != 0)
+                    .ok_or_else(|| WrapperError::InvalidNode(raw.to_string()))?;
+                (id, Some(port))
             }
-        }
-        if trimmed.chars().any(char::is_whitespace) {
+            None => (trimmed, None),
+        };
+        if !is_valid_node_id(id) {
             return Err(WrapperError::InvalidNode(raw.to_string()));
         }
-        Ok(Self { node_id: trimmed.to_string(), port: None })
+        Ok(Self { node_id: id.to_string(), port })
     }
 
     /// 返回目标端口：显式端口优先，否则使用默认端口。
@@ -79,6 +82,13 @@ impl NodeSpec {
     pub fn port_or(&self, default_port: u16) -> u16 {
         self.port.unwrap_or(default_port)
     }
+}
+
+/// 节点 id 只允许 ASCII 字母/数字与 `-`、`_`、`.`，且不能以 `-` 开头（避免把选项当成 id）。
+fn is_valid_node_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// `--remote` 的取值。
@@ -691,6 +701,16 @@ mod tests {
         assert!(parse_args(&args(&["--node"])).is_err());
         assert!(NodeSpec::parse("mac-1:0").is_err());
         assert!(NodeSpec::parse(":9222").is_err());
+        // 畸形取值：非数字端口、多冒号、尾随冒号、选项样式 id/等号写法
+        for bad in ["mac-1:abc", "mac-1:9333:9334", "mac-1:", "a b", "-h", "node/x", "节点"] {
+            assert!(NodeSpec::parse(bad).is_err(), "应拒绝 `{bad}`");
+        }
+        assert!(parse_args(&args(&["--node=-h", "open"])).is_err());
+        assert!(parse_args(&args(&["--node=mac-1:abc", "open"])).is_err());
+        assert_eq!(
+            NodeSpec::parse("hub-1.local:9222").unwrap(),
+            NodeSpec { node_id: "hub-1.local".into(), port: Some(9222) }
+        );
     }
 
     #[test]

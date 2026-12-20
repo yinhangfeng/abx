@@ -71,6 +71,8 @@ listen = \"{listen}\"\n\
 # advertise = \"192.168.1.10:7940\"\n\
 # 上游 hub 地址（abx node / abw --node / abx connect 使用）\n\
 # hub = \"10.66.0.5:7940\"\n\
+# 除 remote.port 外额外允许经节点网络转发的本地目标端口（默认只允许 remote.port）\n\
+# allowed_ports = [9223]\n\
 token = \"\"\n",
         listen = abx_core::config::DEFAULT_NODE_LISTEN,
     )
@@ -89,6 +91,10 @@ pub fn merge_node_config(existing: &str, node: &NodeConfig) -> String {
     }
     if let Some(hub) = node.hub.as_deref().filter(|v| !v.trim().is_empty()) {
         let _ = writeln!(section, "hub = {}", toml_string(hub));
+    }
+    if !node.allowed_ports.is_empty() {
+        let ports: Vec<String> = node.allowed_ports.iter().map(ToString::to_string).collect();
+        let _ = writeln!(section, "allowed_ports = [{}]", ports.join(", "));
     }
     let _ = writeln!(section, "token = {}", toml_string(&node.token));
 
@@ -121,6 +127,10 @@ pub fn merge_node_config(existing: &str, node: &NodeConfig) -> String {
             output.push('\n');
         }
         output.push_str(&section);
+    }
+    // 旧配置若没有管理标记，init 修改后补上标记，确保 uninstall 能清理其中的 [node].token。
+    if !existing.trim().is_empty() && !output.contains(MANAGED_MARKER) {
+        output = format!("{MANAGED_MARKER}\n{output}");
     }
     output
 }
@@ -632,10 +642,13 @@ mod tests {
             advertise: None,
             hub: Some("10.66.0.5:7940".into()),
             token: "secret".into(),
+            allowed_ports: vec![9222, 9223],
         };
         let inserted = merge_node_config("# top\n[watch]\ninterval_ms = 7000\n", &node);
         assert!(inserted.contains("# top"), "{inserted}");
         assert!(inserted.contains("interval_ms = 7000"), "{inserted}");
+        assert!(inserted.starts_with(MANAGED_MARKER), "旧配置应补上管理标记: {inserted}");
+        assert!(inserted.contains("allowed_ports = [9222, 9223]"), "{inserted}");
         let parsed = Config::parse(&inserted).unwrap();
         assert_eq!(parsed.node.id.as_deref(), Some("mac-1"));
         assert_eq!(parsed.node.hub.as_deref(), Some("10.66.0.5:7940"));
@@ -644,7 +657,9 @@ mod tests {
         let updated = merge_node_config(&inserted, &NodeConfig { token: "new".into(), ..node });
         let parsed = Config::parse(&updated).unwrap();
         assert_eq!(parsed.node.token, "new");
+        assert_eq!(parsed.node.allowed_ports, vec![9222, 9223]);
         assert_eq!(updated.matches("[node]").count(), 1, "{updated}");
+        assert_eq!(updated.matches(MANAGED_MARKER).count(), 1, "{updated}");
     }
 
     #[test]

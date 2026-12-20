@@ -1,0 +1,321 @@
+//! 节点网络：`abx hub` / `abx node` 的注册、直连、hub 中继与 `abx connect` 本地转发。
+//!
+//! 控制消息使用单行 JSON（[`abx_core::NodeMessage`]）；握手完成后同一 TCP 连接直接进入裸字节转发。
+//! 模块按职责拆分：`hub`（注册/发现/中继）、`node`（直连监听与控制连接维护）、`client`（发起连接与本地转发）。
+
+mod client;
+mod hub;
+mod node;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use abx_core::NodeMessage;
+use anyhow::{Context, Result, anyhow};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub use client::{open_tunnel, serve_local_forwarder, spawn_forwarder_thread};
+pub use hub::run_hub;
+pub use node::run_node;
+
+/// 控制连接握手超时。
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 直连总超时（TCP connect + 握手读写）。
+const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(900);
+/// 中继等待目标节点加入的总超时。
+const RELAY_JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// 本地 / 回连 TCP connect 超时。
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// 控制行长度上限。
+const MAX_CONTROL_LINE: usize = 64 * 1024;
+/// 单进程允许的最大并发连接数（hub / node listener / 本地转发器分别计数）。
+const MAX_CONNECTIONS: usize = 256;
+/// 控制连接心跳间隔。
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+/// 控制连接心跳超时（超过该时间未收到任何消息即断开/重连）。
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(35);
+/// hub 重连初始间隔。
+const RECONNECT_MIN: Duration = Duration::from_secs(2);
+/// hub 重连最大间隔。
+const RECONNECT_MAX: Duration = Duration::from_secs(30);
+/// 鉴权失败限速：窗口内最多失败次数。
+const AUTH_MAX_FAILURES: u32 = 10;
+/// 鉴权失败计数窗口。
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
+/// 鉴权失败达到阈值后的封禁时长。
+const AUTH_BLOCK: Duration = Duration::from_secs(30);
+
+/// 解析 `host:port`（支持域名解析）为 `SocketAddr`。
+///
+/// # Errors
+///
+/// 地址格式非法、解析失败或没有可用地址时返回错误。
+pub async fn resolve_socket_addr(text: &str) -> Result<SocketAddr> {
+    let mut addrs =
+        tokio::net::lookup_host(text).await.with_context(|| format!("解析地址失败: {text}"))?;
+    addrs.next().ok_or_else(|| anyhow!("地址 {text} 没有解析出任何 IP"))
+}
+
+/// 读取一行 JSON（逐字节读到换行符，避免 `BufReader` 预读破坏后续裸数据流）。
+async fn read_line<R>(reader: &mut R) -> Result<Option<String>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buf = Vec::with_capacity(128);
+    let mut one = [0_u8; 1];
+    loop {
+        let n = reader.read(&mut one).await.context("读取节点协议失败")?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if one[0] == b'\n' {
+            break;
+        }
+        if one[0] != b'\r' {
+            buf.push(one[0]);
+        }
+        if buf.len() > MAX_CONTROL_LINE {
+            return Err(anyhow!("节点协议消息过长"));
+        }
+    }
+    String::from_utf8(buf).map(Some).context("节点协议不是 UTF-8")
+}
+
+async fn read_message<R>(reader: &mut R) -> Result<Option<NodeMessage>>
+where
+    R: AsyncRead + Unpin,
+{
+    match read_line(reader).await? {
+        Some(line) => {
+            if line.trim().is_empty() {
+                return Ok(None);
+            }
+            // 不回显原始行，避免把消息里可能携带的 token 写进错误信息/日志。
+            serde_json::from_str(&line)
+                .map(Some)
+                .map_err(|err| anyhow!("解析节点协议消息失败: {err}"))
+        }
+        None => Ok(None),
+    }
+}
+
+async fn write_message<W>(writer: &mut W, msg: &NodeMessage) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut line = serde_json::to_string(msg)?;
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// 常量时间比较共享 token（先做 SHA-256 再逐字节异或累计，避免长度与时序侧信道）。
+fn token_matches(expected: &str, got: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let expected_hash = Sha256::digest(expected.as_bytes());
+    let got_hash = Sha256::digest(got.as_bytes());
+    let mut diff = 0_u8;
+    for (a, b) in expected_hash.iter().zip(got_hash.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// 生成不可预测的中继流 id（时间戳 + 序号 + 进程/栈地址熵经 SHA-256，取前 16 字节 hex）。
+fn random_stream_id(seq: u64) -> String {
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let stack_marker = 0_u8;
+    let stack_addr = std::ptr::addr_of!(stack_marker) as usize;
+    let mut hasher = Sha256::new();
+    hasher.update(ts.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(stack_addr.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(32);
+    for byte in &digest[..16] {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// 校验节点自报的 `advertise` 地址（必须是合法的 `host:port`，端口非 0、无 scheme 等异常字符）。
+fn validate_advertise(addr: &str) -> Result<()> {
+    let trimmed = addr.trim();
+    if !trimmed.contains(':') {
+        return Err(anyhow!("advertise 需要 host:port 格式: `{addr}`"));
+    }
+    let hp = abx_core::parse_host_port(trimmed)
+        .map_err(|err| anyhow!("advertise `{addr}` 非法: {err}"))?;
+    if hp.port == 0 {
+        return Err(anyhow!("advertise 端口不能为 0: `{addr}`"));
+    }
+    if !hp.host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':')) {
+        return Err(anyhow!("advertise 主机部分非法: `{addr}`"));
+    }
+    Ok(())
+}
+
+/// 目标端口是否在允许转发白名单内（永远拒绝端口 0）。
+fn port_allowed(allowed: &[u16], port: u16) -> bool {
+    port != 0 && allowed.contains(&port)
+}
+
+/// 带超时地连接目标机本地端口 `127.0.0.1:target_port`。
+async fn connect_local(target_port: u16) -> Result<TcpStream> {
+    match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(("127.0.0.1", target_port)))
+        .await
+    {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(err)) => Err(anyhow!("连接本地端口 {target_port} 失败: {err}")),
+        Err(_) => Err(anyhow!("连接本地端口 {target_port} 超时")),
+    }
+}
+
+/// 双向转发并记录中断错误（半关闭语义由 `copy_bidirectional` 保证）。
+async fn bridge_or_log(left: &mut TcpStream, right: &mut TcpStream, scope: &str) {
+    if let Err(err) = tokio::io::copy_bidirectional(left, right).await {
+        log(scope, &format!("转发中断: {err}"));
+    }
+}
+
+async fn send_error<W>(writer: &mut W, message: impl Into<String>)
+where
+    W: AsyncWrite + Unpin,
+{
+    let _ = write_message(writer, &NodeMessage::error(message)).await;
+}
+
+fn log(scope: &str, message: &str) {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    eprintln!("[{scope} {secs}] {message}");
+}
+
+fn try_acquire_permit(limit: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+    Arc::clone(limit).try_acquire_owned().ok()
+}
+
+#[derive(Default)]
+struct AuthState {
+    count: u32,
+    window_start: Option<Instant>,
+    blocked_until: Option<Instant>,
+}
+
+/// 按来源 IP 的鉴权失败限速器：窗口内失败次数达到阈值后短暂封禁。
+struct AuthLimiter {
+    entries: std::sync::Mutex<HashMap<IpAddr, AuthState>>,
+    max_failures: u32,
+    window: Duration,
+    block: Duration,
+}
+
+impl AuthLimiter {
+    fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(HashMap::new()),
+            max_failures: AUTH_MAX_FAILURES,
+            window: AUTH_WINDOW,
+            block: AUTH_BLOCK,
+        }
+    }
+
+    fn is_blocked(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = entries.get_mut(&ip) else {
+            return false;
+        };
+        if let Some(until) = state.blocked_until {
+            if now < until {
+                return true;
+            }
+            state.blocked_until = None;
+            state.count = 0;
+            state.window_start = None;
+        }
+        if state.window_start.is_some_and(|start| now.duration_since(start) > self.window) {
+            state.count = 0;
+            state.window_start = None;
+        }
+        false
+    }
+
+    fn record_failure(&self, ip: IpAddr) {
+        let now = Instant::now();
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = entries.entry(ip).or_default();
+        if state.window_start.is_none_or(|start| now.duration_since(start) > self.window) {
+            state.count = 0;
+            state.window_start = Some(now);
+        }
+        state.count = state.count.saturating_add(1);
+        if state.count >= self.max_failures {
+            state.blocked_until = Some(now + self.block);
+        }
+        if entries.len() > 1024 {
+            entries.retain(|_, entry| {
+                entry.blocked_until.is_some_and(|until| until > now)
+                    || entry
+                        .window_start
+                        .is_some_and(|start| now.duration_since(start) <= self.window)
+            });
+        }
+    }
+
+    fn record_success(&self, ip: IpAddr) {
+        self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&ip);
+    }
+}
+
+async fn authenticate(
+    auth: &AuthLimiter,
+    expected: &str,
+    peer_ip: IpAddr,
+    token: &str,
+    socket: &mut TcpStream,
+) -> bool {
+    if token_matches(expected, token) {
+        auth.record_success(peer_ip);
+        true
+    } else {
+        auth.record_failure(peer_ip);
+        send_error(socket, "token 无效").await;
+        false
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}

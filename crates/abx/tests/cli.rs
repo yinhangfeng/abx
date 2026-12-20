@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -389,11 +389,17 @@ fn abw(home: &Path) -> Command {
         "ABX_REMOTE_HOST",
         "ABX_REMOTE_PORT",
         "ABX_WATCH_INTERVAL_MS",
+        "ABX_NODE_ID",
+        "ABX_NODE_LISTEN",
+        "ABX_NODE_ADVERTISE",
+        "ABX_NODE_HUB",
+        "ABX_NODE_TOKEN",
         "AGENT_BROWSER_SESSION",
         "AGENT_BROWSER_STATE",
         "ABX_NO_COOKIE_SYNC",
         "FAKE_ARGV",
         "FAKE_EXIT",
+        "FAKE_SLEEP",
     ] {
         cmd.env_remove(key);
     }
@@ -407,7 +413,7 @@ fn write_fake_browser(path: &Path) {
 
     fs::write(
         path,
-        "#!/bin/sh\nif [ -n \"$FAKE_ARGV\" ]; then printf '%s\\n' \"$@\" > \"$FAKE_ARGV\"; fi\nexit \"${FAKE_EXIT:-0}\"\n",
+        "#!/bin/sh\nif [ -n \"$FAKE_ARGV\" ]; then printf '%s\\n' \"$@\" > \"$FAKE_ARGV\"; fi\nif [ -n \"$FAKE_SLEEP\" ]; then sleep \"$FAKE_SLEEP\"; fi\nexit \"${FAKE_EXIT:-0}\"\n",
     )
     .unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -897,4 +903,172 @@ fn init_node_role_dry_run_validates_and_plans_service() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("[dry-run]"), "{stdout}");
     assert!(!home.path().join(".config/abx/config.toml").exists());
+}
+
+#[test]
+fn abw_node_rejects_conflicting_endpoint_flags() {
+    let home = tempfile::tempdir().unwrap();
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["--remote", "9333"], "--remote"),
+        (vec!["--cdp", "9222"], "--cdp"),
+        (vec!["--auto-connect"], "--auto-connect"),
+        (vec!["--pin-tab"], "--pin-tab"),
+    ];
+    for (extra, needle) in cases {
+        let mut argv = vec!["--node", "mac-1"];
+        argv.extend(extra);
+        argv.extend(["open", "https://x"]);
+        let out = abw(home.path()).args(&argv).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "argv={argv:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(&format!("不能与 {needle} 同时使用")), "{stderr}");
+    }
+}
+
+#[test]
+fn abw_node_rejects_malformed_node_spec_before_launch() {
+    let home = tempfile::tempdir().unwrap();
+    for bad in ["mac-1:abc", "a:b:1", "mac-1:", "-h"] {
+        let out = abw(home.path()).args(["--node", bad, "open", "https://x"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "bad={bad}");
+    }
+}
+
+#[test]
+fn connect_rejects_empty_node_id() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path())
+        .args(["connect", "--node", "", "--hub", "127.0.0.1:1", "--token", "t"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--node 不能为空"));
+}
+
+#[cfg(unix)]
+fn wait_for<F: FnMut() -> bool>(mut check: F, timeout: Duration, what: &str) {
+    let deadline = Instant::now() + timeout;
+    while !check() {
+        assert!(Instant::now() < deadline, "等待超时: {what}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[cfg(unix)]
+fn wait_port_open(addr: std::net::SocketAddr, timeout: Duration, what: &str) {
+    wait_for(
+        || TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok(),
+        timeout,
+        what,
+    );
+}
+
+#[cfg(unix)]
+#[expect(clippy::unwrap_used, reason = "端到端测试：准备/读取失败即 panic")]
+fn start_echo_server() -> (u16, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            std::thread::spawn(move || {
+                let mut buf = [0_u8; 1024];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 || stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
+    let home = tempfile::tempdir().unwrap();
+    let (echo_port, echo_thread) = start_echo_server();
+    let hub_port = free_port();
+    let node_port = free_port();
+    let hub_addr = format!("127.0.0.1:{hub_port}");
+    let node_addr = format!("127.0.0.1:{node_port}");
+
+    let cfg_dir = home.path().join(".config/abx");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg = format!(
+        "[remote]\nport = {echo_port}\n\n[node]\nlisten = \"127.0.0.1:0\"\nhub = \"{hub_addr}\"\nallowed_ports = [{echo_port}]\ntoken = \"secret\"\n"
+    );
+    fs::write(cfg_dir.join("config.toml"), cfg).unwrap();
+
+    let hub = ChildGuard(
+        abx(home.path())
+            .args(["hub", "--id", "hub-1", "--listen", &hub_addr, "--token", "secret"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_port_open(hub_addr.parse().unwrap(), Duration::from_secs(3), "hub 监听");
+
+    let node = ChildGuard(
+        abx(home.path())
+            .args([
+                "node",
+                "--id",
+                "mac-1",
+                "--listen",
+                &node_addr,
+                "--advertise",
+                &node_addr,
+                "--hub",
+                &hub_addr,
+                "--token",
+                "secret",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_port_open(node_addr.parse().unwrap(), Duration::from_secs(3), "node 监听");
+    // node 在监听后立即向 hub 注册；留出注册往返时间。
+    std::thread::sleep(Duration::from_millis(500));
+
+    let fake = home.path().join("fake-browser.sh");
+    write_fake_browser(&fake);
+    let argv_file = home.path().join("argv.txt");
+    let abw_child = Command::new(env!("CARGO_BIN_EXE_abw"))
+        .args(["--node", "mac-1", "open", "https://example.com"])
+        .env("HOME", home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", &argv_file)
+        .env("FAKE_SLEEP", "5")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let abw = ChildGuard(abw_child);
+
+    wait_for(|| argv_file.exists(), Duration::from_secs(5), "fake browser 写出 argv");
+    let argv_text = fs::read_to_string(&argv_file).unwrap();
+    let argv: Vec<String> = argv_text.lines().map(ToString::to_string).collect();
+    let cdp_idx = argv.iter().position(|a| a == "--cdp").expect("应展开 --cdp");
+    let local_port: u16 = argv[cdp_idx + 1].parse().unwrap();
+    assert_ne!(local_port, echo_port, "应使用本地临时端口而非远端端口");
+    assert!(argv.iter().any(|a| a == "--pin-tab"), "应展开 --pin-tab: {argv:?}");
+    assert!(argv.iter().any(|a| a == "open"), "{argv:?}");
+    assert_eq!(argv.last().map(String::as_str), Some("https://example.com"), "{argv:?}");
+
+    let mut stream = TcpStream::connect(("127.0.0.1", local_port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream.write_all(b"hello-abw-node").unwrap();
+    let mut buf = [0_u8; 14];
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hello-abw-node");
+
+    drop(abw);
+    drop(node);
+    drop(hub);
+    drop(echo_thread);
 }

@@ -239,7 +239,8 @@ fn init_node_network(
             .map_err(|err| anyhow!("无效的 --advertise 地址 `{addr}`：{err}"))?;
     }
     let hub = if is_hub {
-        opts.hub.clone().or_else(|| current.hub.clone())
+        // hub 角色不保留旧的上游 hub 配置，避免误配成"hub 连 hub"。
+        None
     } else {
         let hub = opts
             .hub
@@ -257,6 +258,7 @@ fn init_node_network(
         advertise,
         hub,
         token: token.trim().to_string(),
+        allowed_ports: current.allowed_ports.clone(),
     };
 
     // 1) 更新 config.toml 的 [node] 节（保留其他配置与注释）
@@ -310,7 +312,15 @@ fn install_node_service(
             (LAUNCH_AGENT_NODE_LABEL, LAUNCH_AGENT_NODE_FILE, "abx-node.log")
         };
         let plist_path = home.join("Library/LaunchAgents").join(file);
-        let log_path = home.join(".abx").join(log_file);
+        let log_dir = home.join(".abx");
+        let log_path = log_dir.join(log_file);
+        // launchd 不会自动创建日志父目录，需在写 plist 前确保 ~/.abx 存在。
+        if dry_run {
+            summary.action(format!("将确保日志目录存在: {}", log_dir.display()));
+        } else if !sys.exists(&log_dir) {
+            sys.create_dir_all(&log_dir)?;
+            summary.action(format!("创建日志目录: {}", log_dir.display()));
+        }
         let plist = templates::node_launch_agent_plist(
             is_hub,
             &abx_exe,
@@ -872,6 +882,7 @@ mod tests {
     struct FakeSys {
         files: RefCell<BTreeMap<PathBuf, String>>,
         dirs: RefCell<BTreeMap<PathBuf, Vec<String>>>,
+        created_dirs: RefCell<Vec<PathBuf>>,
         commands: RefCell<Vec<String>>,
         is_macos: bool,
         fail_systemctl: Cell<bool>,
@@ -926,7 +937,9 @@ mod tests {
         fn list_dir(&self, dir: &Path) -> Result<Vec<String>> {
             Ok(self.dirs.borrow().get(dir).cloned().unwrap_or_default())
         }
-        fn create_dir_all(&self, _path: &Path) -> Result<()> {
+        fn create_dir_all(&self, path: &Path) -> Result<()> {
+            self.created_dirs.borrow_mut().push(path.to_path_buf());
+            self.dirs.borrow_mut().entry(path.to_path_buf()).or_default();
             Ok(())
         }
         fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
@@ -1253,5 +1266,54 @@ mod tests {
         assert!(unit.contains(" node\n"), "{unit}");
         // node 角色不下载 agentcookie
         assert!(sys.commands.borrow().iter().all(|c| !c.contains("agentcookie")));
+    }
+
+    #[test]
+    fn init_node_macos_creates_log_dir_and_clears_stale_hub_on_hub_role() {
+        let home = tempfile::TempDir::new().unwrap();
+        let loaded = LoadedConfig {
+            config: Config::default(),
+            paths: Paths::resolve(home.path(), |_| None),
+            rules: DomainRules::default(),
+            max_cookies: 3000,
+        };
+        // 旧配置：无管理标记，且已有上游 hub。
+        let old_cfg =
+            "[watch]\ninterval_ms = 4000\n\n[node]\nhub = \"10.0.0.1:7940\"\ntoken = \"old\"\n";
+        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
+        sys.seed(&loaded.paths.config_path, old_cfg);
+        let opts = InitOptions {
+            role: Some("node".into()),
+            node_id: Some("mac-1".into()),
+            hub: Some("10.66.0.5:7940".into()),
+            token: Some("secret".into()),
+            ..InitOptions::default()
+        };
+        run_init_with(&loaded, &opts, &sys, &CurlDownloader, &|_| None).unwrap();
+        let config_text = sys.get(&loaded.paths.config_path).unwrap();
+        assert!(config_text.starts_with(MANAGED_MARKER), "{config_text}");
+        let config = Config::parse(&config_text).unwrap();
+        assert_eq!(config.watch.interval_ms, 4000);
+        assert_eq!(config.node.hub.as_deref(), Some("10.66.0.5:7940"));
+        // macOS 安装 node LaunchAgent 前应创建 ~/.abx 日志目录。
+        assert!(
+            sys.created_dirs.borrow().iter().any(|dir| dir == &home.path().join(".abx")),
+            "应创建 ~/.abx: {:?}",
+            sys.created_dirs.borrow()
+        );
+
+        // 切换为 hub 角色：清空旧的上游 hub。
+        let sys2 = FakeSys { is_macos: false, uid: Some(501), ..FakeSys::default() };
+        sys2.seed(&loaded.paths.config_path, &config_text);
+        let hub_opts = InitOptions {
+            role: Some("hub".into()),
+            node_id: Some("hub-1".into()),
+            token: Some("secret".into()),
+            ..InitOptions::default()
+        };
+        run_init_with(&loaded, &hub_opts, &sys2, &CurlDownloader, &|_| None).unwrap();
+        let hub_cfg = Config::parse(&sys2.get(&loaded.paths.config_path).unwrap()).unwrap();
+        assert_eq!(hub_cfg.node.id.as_deref(), Some("hub-1"));
+        assert!(hub_cfg.node.hub.is_none(), "hub 角色不应保留上游 hub");
     }
 }

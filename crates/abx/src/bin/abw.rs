@@ -10,8 +10,8 @@ use abx::config::LoadedConfig;
 use abx::registry::RegistryStore;
 use abx_core::paths::Paths;
 use abx_core::wrapper::{
-    LaunchMode, Plan, PlanInput, RemoteSpec, WrapperArgs, build_plan, is_info_command, is_truthy,
-    parse_args, strip_state_injection,
+    FLAG_AUTO_CONNECT, FLAG_CDP, LaunchMode, Plan, PlanInput, RemoteSpec, WrapperArgs, build_plan,
+    has_flag, is_info_command, is_truthy, parse_args, strip_state_injection,
 };
 
 const HELP: &str = "\
@@ -30,7 +30,8 @@ abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）
   --node <ID[:PORT]>        经 abx 节点网络连接远端节点 Chrome：先建立本地转发，
                             再展开为 --cdp <本地端口> --pin-tab
                             （hub / token 取配置 [node].hub / [node].token，
-                            端口缺省取 remote.port / 9222）
+                            端口缺省取 remote.port / 9222；不能与 --remote /
+                            --cdp / --auto-connect / --pin-tab 同时使用）
   -h, --help                显示本帮助
   -V, --version             显示 abw 版本
 
@@ -71,6 +72,10 @@ fn main() -> ExitCode {
     let loaded = load_config_lenient();
     if let Some(node) = parsed.node.clone() {
         if !is_info_command(&parsed.pass) {
+            if let Some(err) = node_arg_conflict(&parsed) {
+                eprintln!("abw: {err}");
+                return ExitCode::from(2);
+            }
             match prepare_node_forward(&loaded, &node, &mut parsed) {
                 Ok(()) => {}
                 Err(err) => {
@@ -149,6 +154,25 @@ fn load_config_lenient() -> LoadedConfig {
     }
 }
 
+/// `--node` 与显式端点参数互斥（`--node` 自己会展开 `--cdp <本地端口> --pin-tab`）。
+fn node_arg_conflict(parsed: &WrapperArgs) -> Option<String> {
+    if parsed.remote.is_some() {
+        return Some("--node 不能与 --remote 同时使用".to_string());
+    }
+    if has_flag(&parsed.pass, FLAG_CDP) {
+        return Some(
+            "--node 不能与 --cdp 同时使用（--node 会展开为 --cdp <本地端口>）".to_string(),
+        );
+    }
+    if has_flag(&parsed.pass, FLAG_AUTO_CONNECT) {
+        return Some("--node 不能与 --auto-connect 同时使用".to_string());
+    }
+    if has_flag(&parsed.pass, "--pin-tab") {
+        return Some("--node 不能与 --pin-tab 同时使用（--node 会展开为 --pin-tab）".to_string());
+    }
+    None
+}
+
 /// 为 `--node` 建立到远端 node 的本地 TCP 转发，并把参数改写成指向本地端口的 `--remote`。
 fn prepare_node_forward(
     loaded: &LoadedConfig,
@@ -172,6 +196,9 @@ fn prepare_node_forward(
         );
     }
     let target_port = node.port_or(loaded.config.remote.port);
+    if target_port == 0 {
+        return Err("目标端口不能为 0（检查 --node <id:port> 与 remote.port）".to_string());
+    }
     let local_port = abx::tunnel::spawn_forwarder_thread(
         hub.to_string(),
         token.to_string(),

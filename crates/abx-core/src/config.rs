@@ -15,8 +15,8 @@ pub const DEFAULT_WATCH_INTERVAL_MS: u64 = 5000;
 pub const DEFAULT_REMOTE_PORT: u16 = 9222;
 /// 默认保留的最多 cookie 条数。
 pub const DEFAULT_COOKIE_MAX: usize = 3000;
-/// 默认的 node 监听地址。
-pub const DEFAULT_NODE_LISTEN: &str = "0.0.0.0:7940";
+/// 默认的 node 监听地址（仅回环；跨机直连需显式配置 `--listen 0.0.0.0:7940` 或等价配置）。
+pub const DEFAULT_NODE_LISTEN: &str = "127.0.0.1:7940";
 
 /// 配置相关错误。
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -136,6 +136,8 @@ pub struct NodeConfig {
     pub hub: Option<String>,
     /// 节点网络共享令牌。
     pub token: String,
+    /// 除 `remote.port` 外额外允许经节点网络转发的目标端口（默认仅允许 `remote.port`）。
+    pub allowed_ports: Vec<u16>,
 }
 
 impl Default for NodeConfig {
@@ -146,6 +148,7 @@ impl Default for NodeConfig {
             advertise: None,
             hub: None,
             token: String::new(),
+            allowed_ports: Vec::new(),
         }
     }
 }
@@ -231,6 +234,18 @@ impl Config {
             self.node.token = v;
         }
         Ok(())
+    }
+
+    /// 允许经节点网络转发的目标端口：`remote.port`（0 时回退默认 9222）加上 `[node].allowed_ports`。
+    #[must_use]
+    pub fn allowed_target_ports(&self) -> Vec<u16> {
+        let remote_port =
+            if self.remote.port == 0 { DEFAULT_REMOTE_PORT } else { self.remote.port };
+        let mut ports = vec![remote_port];
+        ports.extend(self.node.allowed_ports.iter().copied().filter(|port| *port != 0));
+        ports.sort_unstable();
+        ports.dedup();
+        ports
     }
 
     /// 由配置中的 allowlist / blocklist 构造并校验域过滤规则。
@@ -533,12 +548,14 @@ max = 100
 
     #[test]
     fn parses_node_config_and_env_overrides() {
-        let cfg = Config::parse("[node]\nid = \"mac-1\"\nlisten = \"0.0.0.0:7940\"\n\n[node]\n");
-        // duplicate table is invalid TOML; verify single table below instead
-        assert!(cfg.is_err());
+        let default_node = Config::default();
+        assert_eq!(default_node.node.listen, "127.0.0.1:7940");
+        assert!(!default_node.node.listen.starts_with("0.0.0.0"), "默认仅监听回环");
+        assert_eq!(default_node.node.allowed_ports, Vec::<u16>::new());
+        assert_eq!(default_node.allowed_target_ports(), vec![9222]);
 
         let cfg = Config::parse(
-            "[node]\nid = \"mac-1\"\nlisten = \"0.0.0.0:7940\"\nadvertise = \"10.0.0.2:7940\"\nhub = \"10.0.0.1:7940\"\ntoken = \"t\"\n",
+            "[remote]\nport = 9333\n[node]\nid = \"mac-1\"\nlisten = \"0.0.0.0:7940\"\nadvertise = \"10.0.0.2:7940\"\nhub = \"10.0.0.1:7940\"\ntoken = \"t\"\nallowed_ports = [9223, 9333, 0]\n",
         )
         .unwrap();
         assert_eq!(cfg.node.id.as_deref(), Some("mac-1"));
@@ -546,6 +563,8 @@ max = 100
         assert_eq!(cfg.node.advertise.as_deref(), Some("10.0.0.2:7940"));
         assert_eq!(cfg.node.hub.as_deref(), Some("10.0.0.1:7940"));
         assert_eq!(cfg.node.token, "t");
+        assert_eq!(cfg.node.allowed_ports, vec![9223, 9333, 0]);
+        assert_eq!(cfg.allowed_target_ports(), vec![9223, 9333]);
 
         let mut cfg = Config::default();
         let env: BTreeMap<String, String> = [
