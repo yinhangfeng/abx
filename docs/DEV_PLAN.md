@@ -26,7 +26,8 @@ docs/PRD.md                 产品需求（F1–F11，M0–M6，开放问题）
 docs/adr/                   0000 模板、0001 workspace 与分发决策
 npm/abx-cli/                发布用 npm 主包（JS shim：bin/abx.js、bin/abw.js；lib/run.js）
 scripts/publish-npm.sh      发布平台子包 abx-cli-<platform> 与主包 abx-cli
-.github/workflows/          ci.yml（lint/test/hygiene/coverage）、release.yml（tag v* 构建 + npm 发布）
+scripts/publish-cargo.sh    发布 abx-core 与 abx 到 crates.io
+.github/workflows/          ci.yml（lint/test/hygiene/coverage）、release.yml（tag v* 构建 + npm/crates.io 发布）
 .github/                    dependabot.yml、ISSUE_TEMPLATE、PULL_REQUEST_TEMPLATE
 ```
 
@@ -37,7 +38,7 @@ M0 遗留/注意：
 - `crates/abx/Cargo.toml` 目前只依赖 `clap`；`anyhow`、`tokio`、`abx-core`、`serde_json` 等按 M1 需求再逐个加入（workspace 里已声明版本，成员用 `.workspace = true`）。Cargo 1.100 会对未使用的依赖告警。
 - `abx` 子命令目前全部是 clap 骨架并返回退出码 1；M1 起逐个替换为真实实现。
 - 本地 n37 起初没有 `just` / `cargo-nextest` / `cargo-deny` / `typos` / `taplo`：`just install-tools` 可装，或直接跑 cargo 等价命令。开发机网络访问 `static.rust-lang.org` 可能超时，可用 `RUSTUP_DIST_SERVER=https://rsproxy.cn`；crates.io 慢时可用 `cargo --config 'source.crates-io.replace-with="rsproxy-sparse"' --config 'source.rsproxy-sparse.registry="sparse+https://rsproxy.cn/index/"' ...`（不要把这些个人镜像配置提交进仓库）。
-- npm 发布需要仓库 Secret `NPM_TOKEN`（npm 账号 token）；本地未登录 npm。CI/release 工作流尚未在 GitHub 实际跑过。
+- npm 发布需要仓库 Secret `NPM_TOKEN`（npm 账号 token）；crates.io 发布需要仓库 Secret `CARGO_REGISTRY_TOKEN`（crates.io API token）。本地未登录 npm/crates.io。CI/release 工作流尚未在 GitHub 实际跑过。
 
 ---
 

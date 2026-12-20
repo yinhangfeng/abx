@@ -11,8 +11,7 @@ use tokio::sync::Semaphore;
 
 use super::{
     DIRECT_CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, MAX_CONNECTIONS, RELAY_JOIN_TIMEOUT,
-    TCP_CONNECT_TIMEOUT, log, read_message, resolve_socket_addr, try_acquire_permit,
-    write_message,
+    TCP_CONNECT_TIMEOUT, log, read_message, resolve_socket_addr, try_acquire_permit, write_message,
 };
 
 pub(super) async fn lookup_direct(

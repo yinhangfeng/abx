@@ -54,8 +54,7 @@ docs/adr/             架构决策记录
 
 - 提交信息遵循 Conventional Commits（`feat:`、`fix:`、`docs:`、`chore:`、`refactor:`、`test:`、`ci:`）。
 - 分支保护：`main` 通过 PR 合入。
-- 版本号在根 `Cargo.toml` 的 `[workspace.package].version`；打 tag `vX.Y.Z` 触发 GitHub Actions 构建 GitHub Release 并发布 npm 包 `abx-cli`（bins：`abx`、`abw`）。npm 发布使用 GitHub Actions OIDC Trusted Publisher（workflow：`release.yml`），无需仓库 Secret `NPM_TOKEN`。
-- 对外承诺的接口（storageState JSON、`--json` envelope、CLI 参数）变更需要同步更新 `docs/PRD.md` 与 `docs/adr/`。
+- 版本号在根 `Cargo.toml` 的 `[workspace.package].version`；打 tag `vX.Y.Z` 触发 `.github/workflows/release.yml` 构建四平台 GitHub Release、通过 npm Trusted Publishing（OIDC，workflow `release.yml`，无需 `NPM_TOKEN`）发布 npm 包 `abx-cli` 与四个平台包，并发布 crates.io 的 `abx-core`/`abx`（配置 `CARGO_REGISTRY_TOKEN` 时执行）。- 对外承诺的接口（storageState JSON、`--json` envelope、CLI 参数）变更需要同步更新 `docs/PRD.md` 与 `docs/adr/`。
 
 ## 禁止事项
 

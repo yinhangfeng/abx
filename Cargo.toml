@@ -3,10 +3,11 @@ resolver = "3"
 members = ["crates/abx-core", "crates/abx"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/yinhangfeng/abx"
 description = "abx — sync Chrome logins to remote agent browsers (agentcookie + agent-browser kit)"
 keywords = ["agent", "browser", "cookie", "cli", "automation"]

@@ -56,6 +56,18 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  publish-crates:
+    name: crates.io
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish to crates.io
+        run: bash scripts/publish-cargo.sh
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
   publish:
     name: github release + npm
     needs: build
