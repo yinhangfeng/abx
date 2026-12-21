@@ -523,6 +523,16 @@ fn activate_launch_agent(
     ));
 }
 
+/// 停止并卸载可能残留的旧 macOS `LaunchAgent`（未加载时忽略失败）。
+fn deactivate_launch_agent(label: &str, sys: &dyn System, summary: &mut InitSummary) {
+    let target = format!("{}/{}", launch_agent_domain(sys), label);
+    if let Ok(out) = sys.run("launchctl", &["bootout", &target])
+        && out.success
+    {
+        summary.action(format!("已停止旧 {label}"));
+    }
+}
+
 fn install_node_service(
     is_hub: bool,
     sys: &dyn System,
@@ -699,6 +709,7 @@ fn install_cookie_source(
         }
     }
     if shared_secret.is_empty() {
+        deactivate_launch_agent(LAUNCH_AGENT_LABEL, sys, summary);
         summary.action(format!(
             "LaunchAgent 已写入但暂不启动（等待 hub 批准加入后由 abx node 自动启用）: {}",
             plist_path.display()
@@ -824,6 +835,7 @@ fn install_cookie_sink_services(
                 }
             }
             if pending_approval && label == LAUNCH_AGENT_SINK_LABEL {
+                deactivate_launch_agent(label, sys, summary);
                 summary.action(format!(
                     "LaunchAgent 已写入但暂不启动（等待 hub 批准加入后由 abx node 自动启用）: {}",
                     plist_path.display()
@@ -884,6 +896,10 @@ fn install_cookie_sink_systemd_units(
         .copied()
         .filter(|name| !(pending_approval && *name == UNIT_AGENTCOOKIE_SINK))
         .collect();
+    if pending_approval && !dry_run {
+        let _ = sys.run("systemctl", &["--user", "stop", UNIT_AGENTCOOKIE_SINK]);
+        let _ = sys.run("systemctl", &["--user", "disable", UNIT_AGENTCOOKIE_SINK]);
+    }
     let manual = format!(
         "systemctl --user daemon-reload && systemctl --user enable --now {}",
         start_units.join(" ")
@@ -1399,6 +1415,8 @@ mod tests {
             !commands.iter().any(|c| c.contains("enable --now agentcookie-sink.service")),
             "未审批前不应启动 agentcookie-sink: {commands:?}"
         );
+        assert!(commands.iter().any(|c| c == "systemctl --user stop agentcookie-sink.service"));
+        assert!(commands.iter().any(|c| c == "systemctl --user disable agentcookie-sink.service"));
         assert!(commands.iter().any(|c| c.contains("enable --now abx-watch.service")));
         assert!(commands.iter().any(|c| c.contains("enable --now abx-node.service")));
         assert!(
@@ -1476,7 +1494,16 @@ mod tests {
             "{commands:?}"
         );
         assert!(
-            !commands.iter().any(|c| c.contains(LAUNCH_AGENT_LABEL)),
+            commands
+                .iter()
+                .any(|c| c == "launchctl bootout gui/501/com.yinhangfeng.agentcookie-source"),
+            "未审批前应卸载可能残留的旧 agentcookie-source: {commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|c| c.starts_with("launchctl bootstrap gui/501 ")
+                    && c.contains(LAUNCH_AGENT_FILE)),
             "未审批前不应启动 agentcookie-source: {commands:?}"
         );
         assert!(
@@ -1485,6 +1512,36 @@ mod tests {
             summary.actions
         );
         assert!(summary.warnings.iter().any(|w| w.contains("chrome://inspect/#remote-debugging")));
+    }
+
+    #[test]
+    fn init_node_macos_sink_pending_stops_old_sink_without_starting_it() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        let mut opts = node_opts();
+        opts.node_id = Some("mac-sink".into());
+        opts.cookie_sync = Some("sink".into());
+        let summary = run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
+        let sink_plist = home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_SINK_FILE);
+        assert!(sys.get(&sink_plist).is_some());
+        let commands = sys.commands.borrow().clone();
+        assert!(
+            commands.iter().any(|c| c == "launchctl bootout gui/501/com.yinhangfeng.abx-sink"),
+            "{commands:?}"
+        );
+        assert!(
+            !commands.iter().any(|c| c.starts_with("launchctl bootstrap gui/501 ")
+                && c.contains(LAUNCH_AGENT_SINK_FILE)),
+            "未审批前不应启动 cookie sink: {commands:?}"
+        );
+        assert!(
+            summary.actions.iter().any(|a| a.contains("暂不启动") && a.contains("hub 批准加入后")),
+            "{:?}",
+            summary.actions
+        );
     }
 
     #[test]
