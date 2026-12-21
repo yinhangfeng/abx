@@ -34,11 +34,13 @@ Mac（source）                                       远端 Linux（sink，如 
 v0.2 增加一张始终保持连接的节点网络：每个安装同一套 `abx` 的机器都是节点，其中一个固定地址节点作为 `hub`（hub 自身也是普通节点）；所有节点主动连接 hub 注册。连接目标节点时优先直连其公告地址，直连失败（NAT / 防火墙 / 不同网段）自动经 hub 中继，运行期不依赖 SSH。局域网或 WireGuard 虚拟网络下体验最佳。
 
 ```bash
-# 1) 在固定地址节点（如 10.66.0.5）初始化 hub
-abx init --as hub --id hub-1 --token <shared-token> [--listen 0.0.0.0:7940 --advertise 10.66.0.5:7940]
+# 1) 在固定地址节点（如 10.66.0.5）初始化 hub：自动取主机名作 id、自动生成随机 token、默认监听 0.0.0.0:7940
+abx init --as hub
+# 可选覆盖：--id hub-1 --token <shared-token> --listen 0.0.0.0:7940 --advertise 10.66.0.5:7940
 
-# 2) 在 Mac（或其他机器）初始化为 node，加入 hub
-abx init --as node --id mac-1 --hub 10.66.0.5:7940 --token <shared-token> [--listen 0.0.0.0:7940 --advertise 10.66.0.1:7940]
+# 2) 在 Mac（或其他机器）初始化为 node，加入 hub（id 同样可省略，默认取主机名）
+abx init --as node --hub 10.66.0.5:7940 --token <shared-token>
+# 可选覆盖：--id mac-1 --listen 0.0.0.0:7940 --advertise 10.66.0.1:7940
 
 # 3) 任意节点上：把远端节点的 Chrome 端口转发到本地
 abx connect --node mac-1 --local 127.0.0.1:9222
@@ -51,7 +53,7 @@ abw --node mac-1:9333 --session s1 open https://example.com
 
 - 配置在 `~/.config/abx/config.toml` 的 `[node]`：`id` / `listen` / `advertise` / `hub` / `token` / `allowed_ports`；`abx init --as hub|node` 会自动写入并安装常驻服务（macOS LaunchAgent，Linux systemd user unit `abx-hub.service` / `abx-node.service`）。
 - hub、node 的常驻命令分别是 `abx hub`、`abx node`；`--node` 的 hub/token 取 `[node].hub` / `[node].token`（可用 `ABX_NODE_HUB` / `ABX_NODE_TOKEN` 覆盖），目标端口默认 `remote.port`（9222）。
-- **默认监听 `127.0.0.1:7940`**（只回环）：跨机直连需显式 `--listen 0.0.0.0:7940`（或 `[node].listen`）；即使节点只监听回环，其他节点仍可通过 hub 中继访问它。监听非回环地址时启动日志会给出明文协议提醒。
+- 默认值：`--id` 缺省取配置 `[node].id`，再缺省取净化后的主机名；hub 首次未提供 token 且 `[node].token` 为空时自动生成 32 字节随机 token 并打印一次（再次执行保留已有 token）；**hub 默认监听 `0.0.0.0:7940`**，**node 默认监听 `127.0.0.1:7940`**（只回环；跨机直连需显式 `--listen 0.0.0.0:7940` 或 `[node].listen`，即使只监听回环仍可通过 hub 中继访问 node）。`--advertise` 可省略，节点注册时缺省由 hub 使用来源 IP + 监听端口推断；监听非回环地址时启动日志会给出明文协议提醒。
 - 直连：连接方先向 hub 查询目标节点公告地址，尝试直接连接目标节点的监听端口（900ms 超时），失败则改为 hub 中继；hub 自身作为目标时同样适用。hub 会校验节点注册时自报的 `advertise` 必须是合法 `host:port`。
 - **目标端口白名单**：默认只允许转发 `remote.port`（默认 9222）；其他端口需在 `[node].allowed_ports` 显式列出（如 `allowed_ports = [9223]`），目标节点与 hub 都会校验，端口 0 永远拒绝。
 - **心跳与快速失败**：控制连接每 10s 互发 Ping/Pong，35s 无消息即判定离线（节点按 2s→30s 指数退避 + 抖动重连）；目标端口不在白名单或本机不可达会立即回传错误，不等待 15s 中继超时。

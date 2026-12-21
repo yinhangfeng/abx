@@ -86,6 +86,11 @@ pub trait System {
     /// 当前进程 uid（Unix）。
     fn uid(&self) -> Option<u32>;
 
+    /// 当前主机名（用于 `abx init` 未指定节点 id 时兜底）。
+    fn hostname(&self) -> Option<String> {
+        None
+    }
+
     /// 文件修改时间（Unix 秒）；不存在或无法获取时返回 `None`。
     fn modified(&self, path: &Path) -> Option<i64> {
         let modified = std::fs::metadata(path).ok()?.modified().ok()?;
@@ -196,6 +201,21 @@ impl System for RealSystem {
         {
             None
         }
+    }
+
+    fn hostname(&self) -> Option<String> {
+        if let Ok(output) = Command::new("hostname").output()
+            && output.status.success()
+        {
+            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        std::env::var("HOSTNAME")
+            .ok()
+            .or_else(|| std::env::var("COMPUTERNAME").ok())
+            .filter(|name| !name.trim().is_empty())
     }
 }
 

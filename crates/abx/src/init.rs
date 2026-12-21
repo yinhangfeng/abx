@@ -231,6 +231,114 @@ fn run_init_impl(
     Ok(summary)
 }
 
+fn default_node_id(sys: &dyn System, is_hub: bool) -> String {
+    let raw = sys.hostname().unwrap_or_default();
+    let mut sanitized = String::new();
+    let mut last_replaced = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            sanitized.push(ch);
+            last_replaced = false;
+        } else if !last_replaced {
+            sanitized.push('-');
+            last_replaced = true;
+        }
+    }
+    let trimmed = sanitized.trim_matches(['-', '.']);
+    let fallback = if is_hub { "hub" } else { "node" };
+    let candidate = if trimmed.is_empty() { fallback } else { trimmed };
+    let limited = if candidate.len() > 63 {
+        candidate.get(..63).unwrap_or(candidate).trim_end_matches(['-', '.'])
+    } else {
+        candidate
+    };
+    if limited.is_empty() { fallback.to_string() } else { limited.to_string() }
+}
+
+fn generate_node_token() -> Result<String> {
+    use std::fmt::Write as _;
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| anyhow!("生成随机 token 失败: {err}"))?;
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut token, "{byte:02x}");
+    }
+    Ok(token)
+}
+
+fn resolve_node_id(
+    opts: &InitOptions,
+    current: &abx_core::config::NodeConfig,
+    is_hub: bool,
+    sys: &dyn System,
+    summary: &mut InitSummary,
+) -> String {
+    if let Some(id) =
+        opts.node_id.clone().or_else(|| current.id.clone()).filter(|v| !v.trim().is_empty())
+    {
+        return id;
+    }
+    let id = default_node_id(sys, is_hub);
+    summary.action(format!("未指定 --id，使用主机名作为节点 id: {id}"));
+    id
+}
+
+fn resolve_node_token(
+    opts: &InitOptions,
+    current: &abx_core::config::NodeConfig,
+    is_hub: bool,
+    dry_run: bool,
+    summary: &mut InitSummary,
+) -> Result<String> {
+    if let Some(token) =
+        opts.token.clone().or_else(|| Some(current.token.clone()).filter(|v| !v.trim().is_empty()))
+    {
+        return Ok(token);
+    }
+    if !is_hub {
+        return Err(anyhow!("init --as node 需要 --token（或配置 [node].token）"));
+    }
+    if dry_run {
+        summary.action("未指定 --token，将自动生成 32 字节随机共享 token");
+        return Ok(String::new());
+    }
+    let token = generate_node_token()?;
+    summary.action(format!("已自动生成共享 token: {token}"));
+    Ok(token)
+}
+
+fn resolve_node_listen(
+    opts: &InitOptions,
+    current: &abx_core::config::NodeConfig,
+    is_hub: bool,
+) -> String {
+    if let Some(listen) = opts.listen.clone().filter(|v| !v.trim().is_empty()) {
+        listen
+    } else if !current.listen.trim().is_empty()
+        && current.listen != abx_core::config::DEFAULT_NODE_LISTEN
+    {
+        current.listen.clone()
+    } else if is_hub {
+        abx_core::config::DEFAULT_HUB_LISTEN.to_string()
+    } else {
+        abx_core::config::DEFAULT_NODE_LISTEN.to_string()
+    }
+}
+
+fn node_join_hint(node_cfg: &abx_core::config::NodeConfig) -> String {
+    let listen_hp = abx_core::parse_host_port(&node_cfg.listen);
+    if let Some(addr) = node_cfg.advertise.as_deref().filter(|v| !v.trim().is_empty()) {
+        return addr.to_string();
+    }
+    match listen_hp {
+        Ok(hp) if matches!(hp.host.as_str(), "0.0.0.0" | "::") => {
+            format!("<本机IP>:{}", hp.port)
+        }
+        Ok(hp) => hp.to_string(),
+        Err(_) => node_cfg.listen.clone(),
+    }
+}
+
 fn init_node_network(
     loaded: &LoadedConfig,
     opts: &InitOptions,
@@ -241,25 +349,9 @@ fn init_node_network(
     summary: &mut InitSummary,
 ) -> Result<()> {
     let current = &loaded.config.node;
-    let id = opts
-        .node_id
-        .clone()
-        .or_else(|| current.id.clone())
-        .filter(|v| !v.trim().is_empty())
-        .ok_or_else(|| {
-        anyhow!("init --as {} 需要 --id（或配置 [node].id）", if is_hub { "hub" } else { "node" })
-    })?;
-    let token = opts
-        .token
-        .clone()
-        .or_else(|| Some(current.token.clone()).filter(|v| !v.trim().is_empty()))
-        .ok_or_else(|| {
-            anyhow!(
-                "init --as {} 需要 --token（或配置 [node].token）",
-                if is_hub { "hub" } else { "node" }
-            )
-        })?;
-    let listen = opts.listen.clone().unwrap_or_else(|| current.listen.clone());
+    let id = resolve_node_id(opts, current, is_hub, sys, summary);
+    let token = resolve_node_token(opts, current, is_hub, dry_run, summary)?;
+    let listen = resolve_node_listen(opts, current, is_hub);
     abx_core::parse_host_port(&listen)
         .map_err(|err| anyhow!("无效的 --listen 地址 `{listen}`：{err}"))?;
     let advertise = opts.advertise.clone().or_else(|| current.advertise.clone());
@@ -289,6 +381,12 @@ fn init_node_network(
         token: token.trim().to_string(),
         allowed_ports: current.allowed_ports.clone(),
     };
+    summary.action(format!(
+        "节点 {} 配置: id={}, listen={}",
+        if is_hub { "hub" } else { "node" },
+        id.trim(),
+        node_cfg.listen
+    ));
 
     // 1) 更新 config.toml 的 [node] 节（保留其他配置与注释）
     let config_path = &loaded.paths.config_path;
@@ -316,6 +414,12 @@ fn init_node_network(
 
     // 3) abw 与 skill
     install_abw_and_skill(loaded, home, sys, dry_run, summary)?;
+    if is_hub {
+        summary.action(format!(
+            "其他节点加入: abx init --as node --hub {} --token <shared-token>",
+            node_join_hint(&node_cfg)
+        ));
+    }
     summary.warn(format!(
         "节点已配置为运行 `abx {}`；如需同时在该机器同步 cookie，可再执行 abx init --as source/sink",
         if is_hub { "hub" } else { "node" }
@@ -941,6 +1045,7 @@ mod tests {
         fail_systemctl: Cell<bool>,
         launchctl_bootstrap_failures: Cell<u32>,
         uid: Option<u32>,
+        hostname: Option<String>,
     }
 
     impl FakeSys {
@@ -1035,6 +1140,9 @@ mod tests {
         }
         fn uid(&self) -> Option<u32> {
             self.uid
+        }
+        fn hostname(&self) -> Option<String> {
+            self.hostname.clone()
         }
     }
 
@@ -1411,5 +1519,82 @@ mod tests {
         let hub_cfg = Config::parse(&sys2.get(&loaded.paths.config_path).unwrap()).unwrap();
         assert_eq!(hub_cfg.node.id.as_deref(), Some("hub-1"));
         assert!(hub_cfg.node.hub.is_none(), "hub 角色不应保留上游 hub");
+    }
+
+    #[test]
+    fn init_hub_defaults_to_hostname_random_token_and_all_interfaces() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys {
+            is_macos: true,
+            uid: Some(501),
+            hostname: Some("Yinhf's MacBook-Pro.local".into()),
+            ..FakeSys::default()
+        };
+        let opts = InitOptions { role: Some("hub".into()), ..InitOptions::default() };
+        let summary = run_init_with(&loaded, &opts, &sys, &CurlDownloader, &|_| None).unwrap();
+        let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
+        assert_eq!(config.node.id.as_deref(), Some("Yinhf-s-MacBook-Pro.local"));
+        assert_eq!(config.node.listen, "0.0.0.0:7940");
+        assert_eq!(config.node.token.len(), 64);
+        assert!(config.node.token.bytes().all(|b| b.is_ascii_hexdigit()), "{}", config.node.token);
+        assert!(
+            summary
+                .actions
+                .iter()
+                .any(|a| a.contains(&format!("已自动生成共享 token: {}", config.node.token))),
+            "{:?}",
+            summary.actions
+        );
+        assert!(
+            summary.actions.iter().any(|a| a.contains("abx init --as node --hub <本机IP>:7940")),
+            "{:?}",
+            summary.actions
+        );
+    }
+
+    #[test]
+    fn init_hub_dry_run_plans_defaults_without_writing_or_generating_token() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys { hostname: Some("hub-host".into()), ..FakeSys::default() };
+        let opts =
+            InitOptions { role: Some("hub".into()), dry_run: true, ..InitOptions::default() };
+        let summary = run_init_with(&loaded, &opts, &sys, &CurlDownloader, &|_| None).unwrap();
+        assert!(summary.dry_run);
+        assert!(sys.get(&loaded.paths.config_path).is_none());
+        assert!(
+            summary.actions.iter().any(|a| a.contains("将自动生成 32 字节随机共享 token")),
+            "{:?}",
+            summary.actions
+        );
+        assert!(
+            !summary.actions.iter().any(|a| a.contains("已自动生成共享 token")),
+            "{:?}",
+            summary.actions
+        );
+    }
+
+    #[test]
+    fn init_node_uses_hostname_id_and_loopback_listen_but_still_requires_token() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys { hostname: Some("my-mac".into()), ..FakeSys::default() };
+        let missing_token = InitOptions {
+            role: Some("node".into()),
+            hub: Some("10.66.0.5:7940".into()),
+            ..InitOptions::default()
+        };
+        assert!(run_init_with(&loaded, &missing_token, &sys, &CurlDownloader, &|_| None).is_err());
+        let opts = InitOptions {
+            role: Some("node".into()),
+            hub: Some("10.66.0.5:7940".into()),
+            token: Some("secret".into()),
+            ..InitOptions::default()
+        };
+        run_init_with(&loaded, &opts, &sys, &CurlDownloader, &|_| None).unwrap();
+        let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
+        assert_eq!(config.node.id.as_deref(), Some("my-mac"));
+        assert_eq!(config.node.listen, "127.0.0.1:7940");
     }
 }

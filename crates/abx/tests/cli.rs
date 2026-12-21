@@ -648,6 +648,18 @@ fn init_dry_run_plans_without_writing_files() {
 }
 
 #[test]
+fn init_hub_dry_run_uses_defaults_without_required_flags() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).args(["init", "--as", "hub", "--dry-run"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("0.0.0.0:7940"), "{stdout}");
+    assert!(stdout.contains("将自动生成 32 字节随机共享 token"), "{stdout}");
+    assert!(stdout.contains("abx init --as node --hub <本机IP>:7940"), "{stdout}");
+    assert!(!home.path().join(".config/abx/config.toml").exists());
+}
+
+#[test]
 fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     let home = tempfile::tempdir().unwrap();
     let fake_agentcookie = home.path().join("agentcookie-bin");

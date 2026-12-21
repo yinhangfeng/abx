@@ -213,7 +213,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 - 目标端口白名单：默认只允许 `remote.port`（9222），额外端口需 `[node].allowed_ports`；目标节点与 hub 双侧校验，端口 0 永远拒绝。
 - 中继：`RelayJoin` 必须带 `node_id` 且与 hub 记录的 `target_node` 一致；`stream_id` 为随机 16 字节 hex；目标节点失败/不可达通过 `RelayFailed` 快速回传；`pending_relays` 在失败/超时/取消/节点离线时清理。
 - 可靠：控制连接双向 `Ping`/`Pong`（10s 间隔，35s 超时），node 断线按 2s→30s 指数退避 + 抖动重连；hub 可优雅关闭并通知节点；`--once` 转发中断返回非 0。
-- 初始化：`abx init --as hub|node` 合并 `[node]` 配置、保留 `allowed_ports`、为旧无标记配置补 `# managed by abx` 标记（`uninstall` 可清理 token）、`--as hub` 清空旧上游 hub；macOS 写 plist 前创建 `~/.abx` 日志目录；安装 `abx-hub`/`abx-node` 常驻服务；`uninstall` 一并清理。
+- 初始化：`abx init --as hub|node` 合并 `[node]` 配置、保留 `allowed_ports`、为旧无标记配置补 `# managed by abx` 标记（`uninstall` 可清理 token）、`--as hub` 清空旧上游 hub；id 缺省取主机名，hub token 缺省随机生成并打印、默认监听 `0.0.0.0:7940`（node 默认 `127.0.0.1:7940`）；macOS 写 plist 前创建 `~/.abx` 日志目录；安装 `abx-hub`/`abx-node` 常驻服务；`uninstall` 一并清理。
 - 诊断：`abx doctor` 增加 `node` 检查（有 id+token 缺 hub 且未安装 hub 服务时 warn）；`abx status` 输出 `node{id,listen,hub,hasToken}`。
 
 ## 7. 非功能需求

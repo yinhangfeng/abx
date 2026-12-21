@@ -37,19 +37,19 @@ enum Command {
         /// macOS source 角色的 sink URL（生成 source.yaml 用）。
         #[arg(long, value_name = "URL")]
         sink_url: Option<String>,
-        /// hub/node 角色的节点 id。
+        /// hub/node 角色的节点 id（缺省取配置 `[node].id` 或主机名）。
         #[arg(long = "id", value_name = "ID")]
         node_id: Option<String>,
-        /// hub/node 角色的监听地址（默认 127.0.0.1:7940；跨机直连需显式 0.0.0.0:7940）。
+        /// hub/node 角色的监听地址（hub 默认 0.0.0.0:7940，node 默认 127.0.0.1:7940）。
         #[arg(long, value_name = "HOST:PORT")]
         listen: Option<String>,
-        /// hub/node 角色的直连公告地址。
+        /// hub/node 角色的直连公告地址（缺省由 hub 使用来源 IP + 监听端口推断）。
         #[arg(long, value_name = "HOST:PORT")]
         advertise: Option<String>,
         /// node 角色要加入的 hub 地址。
         #[arg(long, value_name = "HOST:PORT")]
         hub: Option<String>,
-        /// 节点网络共享 token。
+        /// 节点网络共享 token（hub 首次未提供且配置为空时自动随机生成并打印）。
         #[arg(long, value_name = "TOKEN")]
         token: Option<String>,
     },

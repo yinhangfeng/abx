@@ -132,7 +132,7 @@ abx 生成的文件带 `# managed by abx`（plist 用 `<!-- managed by abx -->`�
 - **数据通道语义**：不设空闲超时（CDP/WebSocket 会话可能长时间静默）；半关闭由 `copy_bidirectional` 保证，转发错误会记录日志（客户端 `--once` 会向上传播）。
 - **`abx connect`**：默认监听 `127.0.0.1:0`（系统分配端口并打印实际地址；`--local` 可指定），每个本地连接建立一条到目标节点 `target_port` 的隧道并双向复制；`--once` 处理一个连接后退出。hub/token 缺省取 `[node].hub` / `[node].token`；空 `--node` 或 `--remote 0` 退出码 2。
 - **`abw --node <id[:port]>`**：在后台线程启动仅监听 `127.0.0.1:0` 的临时转发器（3s 启动超时；启动超时丢弃接收端时线程不会进入常驻循环），把参数改写为 `--remote <本地端口>`（external 模式，不注入 cookie state），随后按 `--remote` 规则展开 `--cdp <本地端口> --pin-tab`。使用前要求配置 `[node].hub` 与非空 `[node].token`；`--node` 与 `--remote` / `--cdp` / `--auto-connect` / `--pin-tab` 互斥（退出码 2）。`NodeSpec` 仅接受 `[A-Za-z0-9._-]+` 的非 `-` 开头 id 与非 0 端口，`mac-1:abc`、`a:b:1`、`mac-1:`、`-h`、`--node=-h` 均拒绝（退出码 2）。
-- **`abx init --as hub|node`**：把 `--id/--listen/--advertise/--hub/--token` 合并进 `config.toml` 的 `[node]` 节（保留 `allowed_ports` 与其他段/注释；旧版无 `# managed by abx` 标记的配置会补上标记，确保 `uninstall` 清理 `[node].token`；`--as hub` 清空旧的上游 `hub`）。写入平台常驻服务：
+- **`abx init --as hub|node`**：把 `--id/--listen/--advertise/--hub/--token` 合并进 `config.toml` 的 `[node]` 节（保留 `allowed_ports` 与其他段/注释；旧版无 `# managed by abx` 标记的配置会补上标记，确保 `uninstall` 清理 `[node].token`；`--as hub` 清空旧的上游 `hub`）。缺省值：id 取配置或净化后的主机名；hub 首次且 token 为空时用 CSPRNG 生成 32 字节随机 token 并打印一次，已有 token 保留；hub 默认监听 `0.0.0.0:7940`，node 默认 `127.0.0.1:7940`；`--advertise` 缺省由 hub 使用来源 IP + 监听端口推断。写入平台常驻服务：
   - macOS：`~/Library/LaunchAgents/com.yinhangfeng.abx-{hub,node}.plist`，写 plist 前创建 `~/.abx` 日志目录（launchd 不自动建父目录）；执行 `abx hub` / `abx node`。
   - Linux：`~/.config/systemd/user/abx-{hub,node}.service`，`systemctl --user enable --now`。
   - 这两个角色不下载 agentcookie，可与 `source`/`sink` 角色叠加执行。
