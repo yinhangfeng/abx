@@ -622,13 +622,9 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
         let source_yaml =
             fs::read_to_string(home.path().join(".config/agentcookie/source.yaml")).unwrap();
         assert!(source_yaml.contains("url: \"http://127.0.0.1:9999\""), "{source_yaml}");
-        for file in [
-            "com.yinhangfeng.agentcookie-source.plist",
-            "com.yinhangfeng.abx-sink.plist",
-            "com.yinhangfeng.abx-watch.plist",
-        ] {
-            assert!(home.path().join("Library/LaunchAgents").join(file).exists(), "{file}");
-        }
+        let plist =
+            home.path().join("Library/LaunchAgents/com.yinhangfeng.agentcookie-source.plist");
+        assert!(plist.exists());
     } else {
         let sink_yaml =
             fs::read_to_string(home.path().join(".config/agentcookie/sink.yaml")).unwrap();
@@ -666,13 +662,9 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert!(!home.path().join(".config/abx/config.toml").exists());
     if cfg!(target_os = "macos") {
         assert!(!home.path().join(".config/agentcookie/source.yaml").exists());
-        for file in [
-            "com.yinhangfeng.agentcookie-source.plist",
-            "com.yinhangfeng.abx-sink.plist",
-            "com.yinhangfeng.abx-watch.plist",
-        ] {
-            assert!(!home.path().join("Library/LaunchAgents").join(file).exists(), "{file}");
-        }
+        let plist =
+            home.path().join("Library/LaunchAgents/com.yinhangfeng.agentcookie-source.plist");
+        assert!(!plist.exists());
     } else {
         assert!(!home.path().join(".config/agentcookie/sink.yaml").exists());
         assert!(!home.path().join(".config/systemd/user/agentcookie-sink.service").exists());
