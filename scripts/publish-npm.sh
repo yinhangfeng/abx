@@ -55,7 +55,7 @@ set_package_version() {
 # 1) 平台子包：manifest 来自 npm/abx-cli-<platform>，二进制来自本次构建。
 for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
   src="$DIST_DIR/$platform"
-  if [[ ! -x "$src/abx" || ! -x "$src/abw" ]]; then
+  if [[ ! -f "$src/abx" || ! -f "$src/abw" ]]; then
     echo "缺少平台产物: $src/{abx,abw}" >&2
     exit 1
   fi
