@@ -144,15 +144,18 @@ pub fn extension_section() -> &'static str {
 - 手动注入一次：`abx inject --session <name>`、`abx inject --cdp <url>`、`abx inject --all-managed`；
   加 `--dry-run`（`abx watch --dry-run`）只列出将注入的 session 与跳过原因，不发 CDP。
 
-### 用 Mac 上已登录的 Chrome（远程 Chrome）
+### 远程 Chrome 与节点网络
 
-- Mac 端：先在 Chrome 打开 `chrome://inspect/#remote-debugging` 开启「Allow remote debugging」，再运行
-  `abx remote up`（带看护循环的反向 SSH 隧道）。
-- 远端：`abw --remote open https://example.com` 展开为 `--cdp 9222 --pin-tab`，直接操作 Mac Chrome。
+- 各机器执行一次 `abx init --as hub` 或 `abx init --as node --hub <hub-addr>`；普通节点自动生成 `node_key`
+  向 hub 申请加入，在 hub 上执行 `abx hub approve <节点id>` 后自动上线，无需手工分发 token。
+- 连接另一台机器的 Chrome：`abw --node <节点id[:port]> open https://example.com`，展开为本地转发 +
+  `--cdp <本地端口> --pin-tab`；目标 Chrome 需先打开 `chrome://inspect/#remote-debugging` 并开启
+  「Allow remote debugging」（端口缺省取配置 `remote.port` / 9222）。
+- 本机 Chrome：`abw --remote open https://example.com` 展开为 `--cdp 9222 --pin-tab`。
 
 ### 排错
 
-- `abx doctor`：检查 agent-browser / agentcookie 二进制、sidecar / state 新鲜度、systemd/LaunchAgent、注册表、remote 隧道与 skill。
+- `abx doctor`：检查 agent-browser / agentcookie 二进制、sidecar / state 新鲜度、systemd/LaunchAgent、注册表、节点网络与 skill。
 - `abx status`：查看 state / sidecar 摘要、managed session 数与最后注入时间。
 - `abx agentcookie version`：确认托管的 agentcookie 可用（找不到时运行 `abx init`）。
 
@@ -160,7 +163,7 @@ pub fn extension_section() -> &'static str {
 
 - 只同步 cookie：不包含 localStorage / IndexedDB / 缓存；`--state` 只在浏览器首次启动时加载。
 - DBSC（设备绑定会话凭据）站点（如 Google）无法通过复制 cookie 获得登录态。
-- relay / agentcookie sink / source 的部署由管理员通过 `abx init`（或 `abx remote setup`）完成。
+- cookie source / sink 与节点网络由管理员通过 `abx init` 统一部署：Linux / hub 默认 cookie sink，macOS node 默认 cookie source。
 "#
 }
 
@@ -361,7 +364,8 @@ mod tests {
             "abx watch",
             "abx inject --session",
             "--dry-run",
-            "abx remote up",
+            "abx hub approve",
+            "abw --node",
             "abw --remote",
             "chrome://inspect/#remote-debugging",
             "abx doctor",

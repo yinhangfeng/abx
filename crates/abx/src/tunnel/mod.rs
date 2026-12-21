@@ -27,6 +27,17 @@ pub use client::{open_tunnel, serve_local_forwarder, spawn_forwarder_thread};
 pub use hub::run_hub;
 pub use node::run_node;
 
+/// cookie source 节点上的本地转发配置：把本地端口经节点网络转发到目标 sink 节点。
+#[derive(Debug, Clone)]
+pub struct CookieForward {
+    /// 本地监听地址（默认 `127.0.0.1:9999`）。
+    pub listen: SocketAddr,
+    /// 目标节点 id（`hub` 表示 hub 自身）。
+    pub target_node: String,
+    /// 目标端口（cookie sink 默认 9998）。
+    pub target_port: u16,
+}
+
 /// 控制连接握手超时。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 直连总超时（TCP connect + 握手读写）。

@@ -1,4 +1,4 @@
-//! CLI 行为测试：`--help` / `--version` 契约、`abx sync` 与 `abx relay` 的端到端行为。
+//! CLI 行为测试：`--help` / `--version` 契约、`abx sync` 与节点网络的端到端行为。
 
 use std::fs;
 use std::io::{Read, Write};
@@ -23,17 +23,12 @@ fn abx(home: &Path) -> Command {
         "ABX_AGENTCOOKIE",
         "ABX_AGENTCOOKIE_MIRROR",
         "ABX_AGENTCOOKIE_ASSET",
-        "ABX_RELAY_LISTEN",
-        "ABX_RELAY_TARGET",
-        "ABX_REMOTE_HOST",
         "ABX_REMOTE_PORT",
         "ABX_WATCH_INTERVAL_MS",
         "ABX_NODE_ID",
         "ABX_NODE_LISTEN",
         "ABX_NODE_ADVERTISE",
         "ABX_NODE_HUB",
-        "ABX_NODE_TOKEN",
-        "ABX_NODE_KEY",
     ] {
         cmd.env_remove(key);
     }
@@ -75,8 +70,6 @@ fn abx_help_lists_subcommands() {
         "sync",
         "watch",
         "inject",
-        "relay",
-        "remote",
         "agentcookie",
         "skill",
         "doctor",
@@ -210,35 +203,12 @@ fn sync_json_reports_invalid_config_as_error_envelope() {
     assert!(error.contains("config.toml"), "{error}");
 }
 
-#[test]
-fn relay_rejects_invalid_address_with_usage_exit_code() {
-    let home = tempfile::tempdir().unwrap();
-    let out = abx(home.path()).args(["relay", "--listen", "not-an-address"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("无效"), "{stderr}");
-}
-
 #[expect(clippy::unwrap_used, reason = "测试辅助函数：分配端口失败即 panic")]
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     port
-}
-
-fn wait_for_connect(addr: &str) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match TcpStream::connect(addr) {
-            Ok(stream) => return stream,
-            Err(err) if Instant::now() < deadline => {
-                let _ = err;
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(err) => panic!("无法连接 {addr}: {err}"),
-        }
-    }
 }
 
 struct ChildGuard(Child);
@@ -248,37 +218,6 @@ impl Drop for ChildGuard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-#[test]
-fn relay_forwards_tcp_through_cli() {
-    let home = tempfile::tempdir().unwrap();
-    // 本地 echo server
-    let echo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let echo_addr = echo_listener.local_addr().unwrap();
-    let echo_thread = std::thread::spawn(move || {
-        if let Ok((mut socket, _)) = echo_listener.accept() {
-            let mut buf = [0u8; 64];
-            if let Ok(n) = socket.read(&mut buf) {
-                let _ = socket.write_all(&buf[..n]);
-            }
-        }
-    });
-
-    let listen_port = free_port();
-    let listen_addr = format!("127.0.0.1:{listen_port}");
-    let child = abx(home.path())
-        .args(["relay", "--listen", &listen_addr, "--target", &echo_addr.to_string()])
-        .spawn()
-        .unwrap();
-    let _guard = ChildGuard(child);
-
-    let mut client = wait_for_connect(&listen_addr);
-    client.write_all(b"ping").unwrap();
-    let mut buf = [0u8; 4];
-    client.read_exact(&mut buf).unwrap();
-    assert_eq!(&buf, b"ping");
-    echo_thread.join().unwrap();
 }
 
 #[test]
@@ -385,16 +324,12 @@ fn abw(home: &Path) -> Command {
         "ABX_AGENTCOOKIE",
         "ABX_AGENTCOOKIE_MIRROR",
         "ABX_AGENTCOOKIE_ASSET",
-        "ABX_RELAY_LISTEN",
-        "ABX_RELAY_TARGET",
-        "ABX_REMOTE_HOST",
         "ABX_REMOTE_PORT",
         "ABX_WATCH_INTERVAL_MS",
         "ABX_NODE_ID",
         "ABX_NODE_LISTEN",
         "ABX_NODE_ADVERTISE",
         "ABX_NODE_HUB",
-        "ABX_NODE_TOKEN",
         "AGENT_BROWSER_SESSION",
         "AGENT_BROWSER_STATE",
         "ABX_NO_COOKIE_SYNC",
@@ -638,7 +573,10 @@ fn abw_skips_shim_pointing_to_itself_when_resolving_from_path() {
 #[test]
 fn init_dry_run_plans_without_writing_files() {
     let home = tempfile::tempdir().unwrap();
-    let out = abx(home.path()).args(["init", "--as", "sink", "--dry-run"]).output().unwrap();
+    let out = abx(home.path())
+        .args(["init", "--as", "node", "--hub", "10.66.0.5:7940", "--dry-run"])
+        .output()
+        .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("[dry-run]"), "{stdout}");
@@ -655,8 +593,8 @@ fn init_hub_dry_run_uses_defaults_without_required_flags() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("0.0.0.0:7940"), "{stdout}");
-    assert!(stdout.contains("将自动生成 32 字节随机共享 token"), "{stdout}");
-    assert!(stdout.contains("abx init --as node --hub <本机IP>:7940"), "{stdout}");
+    assert!(stdout.contains("hub 将自动生成 32 字节随机网络 token"), "{stdout}");
+    assert!(stdout.contains("abx init --as node --hub"), "{stdout}");
     assert!(!home.path().join(".config/abx/config.toml").exists());
 }
 
@@ -667,7 +605,7 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     fs::write(&fake_agentcookie, "#!/bin/sh\nexit 0\n").unwrap();
     let out = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["init", "--as", "sink"])
+        .args(["init", "--as", "node", "--hub", "10.66.0.5:7940"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -676,7 +614,7 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     let sink_yaml = fs::read_to_string(home.path().join(".config/agentcookie/sink.yaml")).unwrap();
     assert!(sink_yaml.contains("live_cdp:"));
     assert!(sink_yaml.contains("skip_chrome_sqlite: true"));
-    for unit in ["agentcookie-sink.service", "abx-relay.service", "abx-watch.service"] {
+    for unit in ["agentcookie-sink.service", "abx-watch.service", "abx-node.service"] {
         let path = home.path().join(".config/systemd/user").join(unit);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# managed by abx"), "{unit}");
@@ -685,7 +623,7 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     // 再次 init：幂等，不生成 sink.yaml 备份
     let second = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["init", "--as", "sink"])
+        .args(["init", "--as", "node", "--hub", "10.66.0.5:7940"])
         .output()
         .unwrap();
     assert!(second.status.success());
@@ -706,8 +644,8 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert!(!home.path().join(".config/abx/config.toml").exists());
     assert!(!home.path().join(".config/agentcookie/sink.yaml").exists());
     assert!(!home.path().join(".config/systemd/user/agentcookie-sink.service").exists());
-    assert!(!home.path().join(".config/systemd/user/abx-relay.service").exists());
     assert!(!home.path().join(".config/systemd/user/abx-watch.service").exists());
+    assert!(!home.path().join(".config/systemd/user/abx-node.service").exists());
 }
 
 #[test]
@@ -787,48 +725,6 @@ fn skill_install_custom_name() {
 }
 
 #[test]
-fn remote_status_setup_dry_run_and_down_without_tunnel() {
-    let home = tempfile::tempdir().unwrap();
-    let status = abx(home.path())
-        .args(["remote", "status", "--host", "n37", "--port", "9222", "--json"])
-        .output()
-        .unwrap();
-    assert!(status.status.success(), "stderr: {}", String::from_utf8_lossy(&status.stderr));
-    let value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(value["ok"], true);
-    assert_eq!(value["data"]["running"], false);
-    assert_eq!(value["data"]["host"], "n37");
-    assert_eq!(value["data"]["port"], 9222);
-    assert!(value["data"]["pid"].is_null());
-    assert!(value["data"]["pidPath"].as_str().unwrap().ends_with("remote-9222.pid"));
-
-    let down = abx(home.path()).args(["remote", "down", "--host", "n37"]).output().unwrap();
-    assert!(down.status.success());
-    assert!(String::from_utf8_lossy(&down.stdout).contains("未在运行"));
-
-    let setup = abx(home.path()).args(["remote", "setup", "n37", "--dry-run"]).output().unwrap();
-    assert!(setup.status.success(), "stderr: {}", String::from_utf8_lossy(&setup.stderr));
-    let stdout = String::from_utf8_lossy(&setup.stdout);
-    assert!(stdout.contains("[dry-run]"), "{stdout}");
-    assert!(stdout.contains("npm install -g abx-cli"), "{stdout}");
-    assert!(stdout.contains("abx init --as sink"), "{stdout}");
-}
-
-#[test]
-fn remote_up_with_closed_port_fails_without_spawning() {
-    let home = tempfile::tempdir().unwrap();
-    let port = free_port();
-    let out = abx(home.path())
-        .args(["remote", "up", "--host", "n37", "--port", &port.to_string()])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("chrome://inspect/#remote-debugging"), "{stderr}");
-    assert!(!home.path().join(format!(".cache/abx/remote-{port}.pid")).exists());
-}
-
-#[test]
 fn doctor_json_lists_expected_checks() {
     let home = tempfile::tempdir().unwrap();
     let out = abx(home.path()).args(["doctor", "--json"]).output().unwrap();
@@ -836,7 +732,7 @@ fn doctor_json_lists_expected_checks() {
     assert!(value["ok"].is_boolean());
     let checks = value["data"]["checks"].as_array().unwrap();
     let names: Vec<&str> = checks.iter().map(|c| c["name"].as_str().unwrap()).collect();
-    for expected in ["config", "sidecar", "state", "registry", "remote", "skill"] {
+    for expected in ["config", "sidecar", "state", "registry", "skill"] {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }
     assert!(checks.iter().all(|c| matches!(c["status"].as_str(), Some("ok" | "warn" | "fail"))));
@@ -853,7 +749,8 @@ fn status_json_and_human_summary() {
     assert_eq!(value["data"]["state"]["exists"], false);
     assert_eq!(value["data"]["sidecar"]["exists"], false);
     assert_eq!(value["data"]["registry"]["entries"], 0);
-    assert_eq!(value["data"]["remote"]["running"], false);
+    assert!(value["data"]["node"]["cookieSync"].is_string());
+    assert!(value["data"].get("remote").is_none());
     assert_eq!(value["data"]["skill"]["installed"], false);
     assert!(value["data"]["lastInject"].is_null());
 
@@ -861,7 +758,8 @@ fn status_json_and_human_summary() {
     assert!(human.status.success());
     let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(stdout.contains("state: 不存在"), "{stdout}");
-    assert!(stdout.contains("remote: 未运行"), "{stdout}");
+    assert!(stdout.contains("node: id=-"), "{stdout}");
+    assert!(stdout.contains("cookie_sync=off"), "{stdout}");
 }
 
 #[test]
@@ -898,18 +796,7 @@ fn abw_help_and_node_requires_hub_config() {
 fn init_node_role_dry_run_validates_and_plans_service() {
     let home = tempfile::tempdir().unwrap();
     let out = abx(home.path())
-        .args([
-            "init",
-            "--as",
-            "node",
-            "--dry-run",
-            "--id",
-            "mac-1",
-            "--hub",
-            "10.66.0.5:7940",
-            "--token",
-            "secret",
-        ])
+        .args(["init", "--as", "node", "--dry-run", "--id", "mac-1", "--hub", "10.66.0.5:7940"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -950,10 +837,8 @@ fn abw_node_rejects_malformed_node_spec_before_launch() {
 #[test]
 fn connect_rejects_empty_node_id() {
     let home = tempfile::tempdir().unwrap();
-    let out = abx(home.path())
-        .args(["connect", "--node", "", "--hub", "127.0.0.1:1", "--token", "t"])
-        .output()
-        .unwrap();
+    let out =
+        abx(home.path()).args(["connect", "--node", "", "--hub", "127.0.0.1:1"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--node 不能为空"));
 }
@@ -1010,13 +895,33 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     let cfg_dir = home.path().join(".config/abx");
     fs::create_dir_all(&cfg_dir).unwrap();
     let cfg = format!(
-        "[remote]\nport = {echo_port}\n\n[node]\nlisten = \"127.0.0.1:0\"\nhub = \"{hub_addr}\"\nallowed_ports = [{echo_port}]\ntoken = \"secret\"\n"
+        "[remote]\nport = {echo_port}\n\n[node]\nlisten = \"127.0.0.1:0\"\nhub = \"{hub_addr}\"\nallowed_ports = [{echo_port}]\nnetwork_token = \"secret\"\nnode_key = \"{}\"\n",
+        "a".repeat(64)
     );
     fs::write(cfg_dir.join("config.toml"), cfg).unwrap();
+    let nodes_path = home.path().join(".local/share/abx/hub-nodes.json");
+    fs::create_dir_all(nodes_path.parent().unwrap()).unwrap();
+    fs::write(
+        &nodes_path,
+        serde_json::json!({
+            "version": 1,
+            "nodes": [{
+                "node_id": "mac-1",
+                "key_hash": "0".repeat(64),
+                "status": "approved",
+                "listen_port": 7940,
+                "last_addr": null,
+                "created_at": 1,
+                "updated_at": 1
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
 
     let hub = ChildGuard(
         abx(home.path())
-            .args(["hub", "--id", "hub-1", "--listen", &hub_addr, "--token", "secret"])
+            .args(["hub", "--id", "hub-1", "--listen", &hub_addr])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -1036,8 +941,6 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
                 &node_addr,
                 "--hub",
                 &hub_addr,
-                "--token",
-                "secret",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

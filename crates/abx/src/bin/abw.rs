@@ -29,7 +29,7 @@ abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）
                             （默认端口取配置 remote.port / ABX_REMOTE_PORT / 9222）
   --node <ID[:PORT]>        经 abx 节点网络连接远端节点 Chrome：先建立本地转发，
                             再展开为 --cdp <本地端口> --pin-tab
-                            （hub / token 取配置 [node].hub / [node].token，
+                            （hub / token 取配置 [node].hub / [node].network_token，
                             端口缺省取 remote.port / 9222；不能与 --remote /
                             --cdp / --auto-connect / --pin-tab 同时使用）
   -h, --help                显示本帮助
@@ -189,10 +189,11 @@ fn prepare_node_forward(
         .ok_or_else(|| {
             "使用 --node 需要先配置 hub（[node].hub 或环境变量 ABX_NODE_HUB）".to_string()
         })?;
-    let token = loaded.config.node.token.trim();
+    let token = loaded.config.node.network_token.trim();
     if token.is_empty() {
         return Err(
-            "使用 --node 需要配置节点网络 token（[node].token 或 ABX_NODE_TOKEN）".to_string()
+            "使用 --node 需要节点已加入网络（[node].network_token 尚未获取；请先完成 hub 审批）"
+                .to_string(),
         );
     }
     let target_port = node.port_or(loaded.config.remote.port);

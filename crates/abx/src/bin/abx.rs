@@ -1,7 +1,7 @@
-//! `abx` 主命令：初始化、同步、watch、relay、remote 隧道、agentcookie 包装、skill 安装与诊断。
+//! `abx` 主命令：初始化、同步、watch、节点网络、agentcookie 包装、skill 安装与诊断。
 //!
-//! 已实现全部子命令：`init`、`uninstall`、`sync`、`relay`、`inject`、`watch`、`agentcookie`、
-//! `remote`、`skill`、`doctor`、`status`。
+//! 已实现全部子命令：`init`、`uninstall`、`sync`、`hub`、`node`、`connect`、`inject`、`watch`、
+//! `agentcookie`、`skill`、`doctor`、`status`。
 
 use std::process::ExitCode;
 
@@ -47,32 +47,33 @@ enum HubAction {
 /// abx 子命令。
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// 本机/远端初始化（安装并托管 agentcookie、生成服务单元、安装 skill）。
+    /// 初始化本机为节点网络 hub / node，并自动配置 cookie 同步。
     Init {
-        /// 显式指定角色：`source` / `sink` / `sink-only` / `runner`。
+        /// 显式指定角色：`hub` / `node`（缺省为 `node`；hub 通常只需执行一次）。
         #[arg(long, value_name = "ROLE")]
         r#as: Option<String>,
         /// 只展示将要执行的动作，不落盘。
         #[arg(long)]
         dry_run: bool,
-        /// macOS source 角色的 sink URL（生成 source.yaml 用）。
-        #[arg(long, value_name = "URL")]
-        sink_url: Option<String>,
-        /// hub/node 角色的节点 id（缺省取配置 `[node].id` 或主机名）。
+        /// 节点 id（缺省取配置 `[node].id` 或主机名）。
         #[arg(long = "id", value_name = "ID")]
         node_id: Option<String>,
-        /// hub/node 角色的监听地址（hub 默认 0.0.0.0:7940，node 默认 127.0.0.1:7940）。
+        /// 监听地址（hub 默认 0.0.0.0:7940，node 默认 127.0.0.1:7940）。
         #[arg(long, value_name = "HOST:PORT")]
         listen: Option<String>,
-        /// hub/node 角色的直连公告地址（缺省由 hub 使用来源 IP + 监听端口推断）。
+        /// 直连公告地址（缺省由 hub 使用来源 IP + 监听端口推断）。
         #[arg(long, value_name = "HOST:PORT")]
         advertise: Option<String>,
-        /// node 角色要加入的 hub 地址。
+        /// node 要加入的 hub 地址。
         #[arg(long, value_name = "HOST:PORT")]
         hub: Option<String>,
-        /// 节点网络共享 token（hub 首次未提供时自动随机生成；node 通常无需填写，审批后自动下发）。
-        #[arg(long, value_name = "TOKEN")]
-        token: Option<String>,
+        /// 覆盖自动选择的 cookie 同步角色：`source` / `sink` / `off`
+        /// （默认 hub 和 Linux node 为 sink，macOS node 为 source）。
+        #[arg(long, value_name = "ROLE")]
+        cookie_sync: Option<String>,
+        /// cookie source 的转发目标节点 id（缺省 `hub`，即 hub 自身）。
+        #[arg(long, value_name = "NODE_ID")]
+        cookie_target: Option<String>,
     },
     /// 运行 hub 节点（管理命令：`abx hub pending|approve|revoke|nodes`）。
     Hub {
@@ -88,9 +89,6 @@ enum Command {
         /// 注册/返回给其他节点的直连地址。
         #[arg(long, value_name = "HOST:PORT")]
         advertise: Option<String>,
-        /// 共享 token（缺省取配置 `[node].token`）。
-        #[arg(long, value_name = "TOKEN")]
-        token: Option<String>,
     },
     /// 运行普通 node：监听直连请求并主动连接 hub 注册。
     Node {
@@ -106,9 +104,6 @@ enum Command {
         /// hub 地址（缺省取配置 `[node].hub`）。
         #[arg(long, value_name = "HOST:PORT")]
         hub: Option<String>,
-        /// 共享 token（缺省取配置 `[node].token`，通常由 hub 审批后自动写入）。
-        #[arg(long, value_name = "TOKEN")]
-        token: Option<String>,
     },
     /// 将本地端口经节点网络转发到目标 node 的指定端口。
     Connect {
@@ -124,9 +119,6 @@ enum Command {
         /// hub 地址（缺省取配置 `[node].hub`）。
         #[arg(long, value_name = "HOST:PORT")]
         hub: Option<String>,
-        /// 共享 token（缺省取配置 `[node].token`）。
-        #[arg(long, value_name = "TOKEN")]
-        token: Option<String>,
         /// 处理一个连接后退出（测试/一次性用途）。
         #[arg(long)]
         once: bool,
@@ -179,20 +171,6 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// TCP 转发（远端对外地址:9999 → agentcookie sink 127.0.0.1:9998）。
-    Relay {
-        /// 监听地址 host:port（也支持裸端口与 [ipv6]:port）。
-        #[arg(long, value_name = "HOST:PORT")]
-        listen: Option<String>,
-        /// 目标地址 host:port。
-        #[arg(long, value_name = "HOST:PORT")]
-        target: Option<String>,
-    },
-    /// 远程 Chrome 反向隧道与远端初始化。
-    Remote {
-        #[command(subcommand)]
-        command: RemoteCommand,
-    },
     /// 透传到托管的 agentcookie 二进制。
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Agentcookie {
@@ -217,42 +195,6 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-}
-
-/// `abx remote` 子命令。
-#[derive(Debug, Subcommand)]
-enum RemoteCommand {
-    /// 在 Mac 端启动带看护循环的 ssh -R 反向隧道。
-    Up {
-        #[arg(long, value_name = "SSH_HOST")]
-        host: Option<String>,
-        #[arg(long, value_name = "PORT")]
-        port: Option<u16>,
-    },
-    /// 查看隧道状态。
-    Status {
-        #[arg(long, value_name = "SSH_HOST")]
-        host: Option<String>,
-        #[arg(long, value_name = "PORT")]
-        port: Option<u16>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// 停止隧道并清理 pid 文件。
-    Down {
-        #[arg(long, value_name = "SSH_HOST")]
-        host: Option<String>,
-        #[arg(long, value_name = "PORT")]
-        port: Option<u16>,
-    },
-    /// 通过 SSH 在远端初始化 sink 侧（npm 安装 abx）。
-    Setup {
-        ssh_host: String,
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// 撤销远端 abx 初始化。
-    Uninstall { ssh_host: String },
 }
 
 /// `abx skill` 子命令。
@@ -288,27 +230,37 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     match command {
-        Command::Hub { action, id, listen, advertise, token } => {
-            cmd_hub(action, id, listen, advertise, token)
-        }
-        Command::Node { id, listen, advertise, hub, token } => {
-            cmd_node(id, listen, advertise, hub, token)
-        }
-        Command::Connect { node, remote, local, hub, token, once } => {
-            cmd_connect(node, remote, local, hub, token, once)
+        Command::Hub { action, id, listen, advertise } => cmd_hub(action, id, listen, advertise),
+        Command::Node { id, listen, advertise, hub } => cmd_node(id, listen, advertise, hub),
+        Command::Connect { node, remote, local, hub, once } => {
+            cmd_connect(node, remote, local, hub, once)
         }
         Command::Sync { force, json } => cmd_sync(force, json),
-        Command::Relay { listen, target } => cmd_relay(listen, target),
-        Command::Init { r#as, dry_run, sink_url, node_id, listen, advertise, hub, token } => {
-            cmd_init(InitCli { r#as, dry_run, sink_url, node_id, listen, advertise, hub, token })
-        }
+        Command::Init {
+            r#as,
+            dry_run,
+            node_id,
+            listen,
+            advertise,
+            hub,
+            cookie_sync,
+            cookie_target,
+        } => cmd_init(InitCli {
+            r#as,
+            dry_run,
+            node_id,
+            listen,
+            advertise,
+            hub,
+            cookie_sync,
+            cookie_target,
+        }),
         Command::Uninstall { dry_run } => cmd_uninstall(dry_run),
         Command::Agentcookie { args } => cmd_agentcookie(&args),
         Command::Watch { interval, dry_run, json } => cmd_watch(interval, dry_run, json),
         Command::Inject { session, cdp, all_managed, no_sync, dry_run, json } => {
             cmd_inject(InjectCli { session, cdp, all_managed, no_sync, dry_run, json })
         }
-        Command::Remote { command } => cmd_remote(command),
         Command::Skill { command } => cmd_skill(command),
         Command::Doctor { json } => cmd_doctor(json),
         Command::Status { json } => cmd_status(json),
@@ -355,7 +307,6 @@ fn cmd_hub(
     id: Option<String>,
     listen: Option<String>,
     advertise: Option<String>,
-    token: Option<String>,
 ) -> ExitCode {
     let loaded = match abx::config::load() {
         Ok(loaded) => loaded,
@@ -374,15 +325,11 @@ fn cmd_hub(
         Err(code) => return code,
     };
     let listen_text = listen.unwrap_or_else(|| loaded.config.node.listen.clone());
-    let token = match require_flag_or_config(
-        "abx hub",
-        token,
-        Some(loaded.config.node.token.as_str()),
-        "--token 或配置 [node].token",
-    ) {
-        Ok(value) => value,
-        Err(code) => return code,
-    };
+    let token = loaded.config.node.network_token.trim().to_string();
+    if token.is_empty() {
+        eprintln!("abx hub: 尚未初始化节点网络 token，请先执行 `abx init --as hub`");
+        return ExitCode::from(2);
+    }
     let advertise =
         advertise.or_else(|| loaded.config.node.advertise.clone()).filter(|v| !v.trim().is_empty());
     let listen_hp = match parse_host_port(&listen_text) {
@@ -503,7 +450,6 @@ fn cmd_node(
     listen: Option<String>,
     advertise: Option<String>,
     hub: Option<String>,
-    token: Option<String>,
 ) -> ExitCode {
     let loaded = match abx::config::load() {
         Ok(loaded) => loaded,
@@ -519,13 +465,11 @@ fn cmd_node(
         Err(code) => return code,
     };
     let listen_text = listen.unwrap_or_else(|| loaded.config.node.listen.clone());
-    let token = token
-        .or_else(|| Some(loaded.config.node.token.clone()).filter(|v| !v.trim().is_empty()))
-        .unwrap_or_default();
-    let node_key = loaded.config.node.node_key.clone().filter(|v| !v.trim().is_empty());
-    if token.trim().is_empty() && node_key.is_none() {
+    let token = loaded.config.node.network_token.clone();
+    let node_key = loaded.config.node.node_key.clone().unwrap_or_default();
+    if node_key.trim().is_empty() {
         eprintln!(
-            "abx node: 缺少节点凭据，请重新执行 `abx init --as node --hub <HOST:PORT>` 生成 node_key"
+            "abx node: 缺少节点身份密钥，请执行 `abx init --as node --hub <HOST:PORT>` 自动生成 node_key"
         );
         return ExitCode::from(2);
     }
@@ -547,6 +491,20 @@ fn cmd_node(
             return ExitCode::from(2);
         }
     };
+    let cookie_forward =
+        if loaded.config.node.cookie_sync == abx_core::config::CookieSyncMode::Source {
+            let target_node = {
+                let target = loaded.config.node.cookie_target.trim();
+                if target.is_empty() { "hub".to_string() } else { target.to_string() }
+            };
+            Some((
+                abx_core::config::COOKIE_FORWARD_LISTEN.to_string(),
+                target_node,
+                abx_core::config::COOKIE_SINK_PORT,
+            ))
+        } else {
+            None
+        };
     let runtime = match runtime_or_exit("abx node") {
         Ok(runtime) => runtime,
         Err(code) => return code,
@@ -556,6 +514,14 @@ fn cmd_node(
     let result = runtime.block_on(async move {
         let addr = abx::tunnel::resolve_socket_addr(&listen_hp.to_string()).await?;
         let hub_addr = abx::tunnel::resolve_socket_addr(&hub_text).await?;
+        let cookie_forward = match cookie_forward {
+            Some((listen, target_node, target_port)) => Some(abx::tunnel::CookieForward {
+                listen: abx::tunnel::resolve_socket_addr(&listen).await?,
+                target_node,
+                target_port,
+            }),
+            None => None,
+        };
         abx::tunnel::run_node(
             addr,
             node_id,
@@ -565,6 +531,7 @@ fn cmd_node(
             hub_addr,
             allowed_ports,
             config_path,
+            cookie_forward,
         )
         .await
     });
@@ -579,7 +546,6 @@ fn cmd_connect(
     remote: Option<u16>,
     local: Option<String>,
     hub: Option<String>,
-    token: Option<String>,
     once: bool,
 ) -> ExitCode {
     if node.trim().is_empty() {
@@ -614,9 +580,9 @@ fn cmd_connect(
     };
     let token = match require_flag_or_config(
         "abx connect",
-        token,
-        Some(loaded.config.node.token.as_str()),
-        "--token 或配置 [node].token",
+        None,
+        Some(loaded.config.node.network_token.as_str()),
+        "配置 [node].network_token（先执行 abx init 并等待 hub 审批）",
     ) {
         Ok(value) => value,
         Err(code) => return code,
@@ -672,46 +638,6 @@ fn cmd_sync(force: bool, json: bool) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
-}
-
-fn cmd_relay(listen: Option<String>, target: Option<String>) -> ExitCode {
-    let loaded = match abx::config::load() {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            eprintln!("abx relay: {err:#}");
-            return ExitCode::from(1);
-        }
-    };
-    let listen_text = listen.unwrap_or_else(|| loaded.config.relay.listen.clone());
-    let target_text = target.unwrap_or_else(|| loaded.config.relay.target.clone());
-    let listen_addr = match parse_host_port(&listen_text) {
-        Ok(addr) => addr,
-        Err(err) => {
-            eprintln!("abx relay: 无效的 --listen 地址 `{listen_text}`：{err}");
-            return ExitCode::from(2);
-        }
-    };
-    let target_addr = match parse_host_port(&target_text) {
-        Ok(addr) => addr,
-        Err(err) => {
-            eprintln!("abx relay: 无效的 --target 地址 `{target_text}`：{err}");
-            return ExitCode::from(2);
-        }
-    };
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-        Ok(runtime) => runtime,
-        Err(err) => {
-            eprintln!("abx relay: 初始化异步运行时失败: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    match runtime.block_on(abx::relay::run(&listen_addr, &target_addr)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("abx relay: {err:#}");
-            ExitCode::from(1)
-        }
-    }
 }
 
 fn async_runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -855,12 +781,12 @@ fn print_init_summary(summary: &abx::init::InitSummary) {
 struct InitCli {
     r#as: Option<String>,
     dry_run: bool,
-    sink_url: Option<String>,
     node_id: Option<String>,
     listen: Option<String>,
     advertise: Option<String>,
     hub: Option<String>,
-    token: Option<String>,
+    cookie_sync: Option<String>,
+    cookie_target: Option<String>,
 }
 
 fn cmd_init(cli: InitCli) -> ExitCode {
@@ -871,12 +797,12 @@ fn cmd_init(cli: InitCli) -> ExitCode {
     let opts = abx::init::InitOptions {
         role: cli.r#as,
         dry_run: cli.dry_run,
-        sink_url: cli.sink_url,
         node_id: cli.node_id,
         listen: cli.listen,
         advertise: cli.advertise,
         hub: cli.hub,
-        token: cli.token,
+        cookie_sync: cli.cookie_sync,
+        cookie_target: cli.cookie_target,
     };
     match abx::init::run_init(&loaded, &opts, &abx::system::RealSystem) {
         Ok(_summary) => ExitCode::SUCCESS,
@@ -906,104 +832,6 @@ fn cmd_agentcookie(args: &[String]) -> ExitCode {
     let get_env = |key: &str| std::env::var(key).ok();
     let code = abx::agentcookie::proxy_args_exit_code(&loaded.paths, args, &get_env);
     ExitCode::from(code)
-}
-
-fn cmd_remote(command: RemoteCommand) -> ExitCode {
-    let loaded = match abx::config::load() {
-        Ok(loaded) => loaded,
-        Err(err) => return report_error(false, &err),
-    };
-    match command {
-        RemoteCommand::Up { host, port } => {
-            match abx::remote::up(
-                &loaded,
-                host,
-                port,
-                &abx::remote::probe_local_port,
-                &abx::remote::RealSpawner,
-                &abx::system::RealSystem,
-            ) {
-                Ok(outcome) => {
-                    let status = &outcome.status;
-                    let pid = status.pid.map_or_else(|| "?".to_string(), |p| p.to_string());
-                    let host = status.host.as_deref().unwrap_or("?");
-                    if outcome.already_running {
-                        println!("隧道已在运行：pid={pid} host={host} port={}", status.port);
-                    } else {
-                        println!(
-                            "已启动隧道：pid={pid} host={host} port={}\n日志: {}",
-                            status.port,
-                            status.log_path.display()
-                        );
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => report_error(false, &err),
-            }
-        }
-        RemoteCommand::Status { host, port, json } => {
-            match abx::remote::status(&loaded, host, port, &abx::system::RealSystem) {
-                Ok(status) => {
-                    if json {
-                        let envelope = serde_json::json!({ "ok": true, "data": status });
-                        println!("{envelope}");
-                    } else {
-                        println!("running: {}", status.running);
-                        println!(
-                            "pid: {}",
-                            status.pid.map_or_else(|| "-".to_string(), |p| p.to_string())
-                        );
-                        println!("host: {}", status.host.as_deref().unwrap_or("-"));
-                        println!("port: {}", status.port);
-                        println!("pidPath: {}", status.pid_path.display());
-                        println!("logPath: {}", status.log_path.display());
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => report_error(json, &err),
-            }
-        }
-        RemoteCommand::Down { host, port } => match abx::remote::down(&loaded, host, port) {
-            Ok(outcome) => {
-                if outcome.stopped {
-                    let pid = outcome.pid.map_or_else(|| "?".to_string(), |p| p.to_string());
-                    println!("已停止隧道：pid={pid}");
-                } else {
-                    println!("隧道未在运行");
-                }
-                ExitCode::SUCCESS
-            }
-            Err(err) => report_error(false, &err),
-        },
-        RemoteCommand::Setup { ssh_host, dry_run } => {
-            match abx::remote::run_setup(&ssh_host, dry_run, &abx::system::RealSystem) {
-                Ok(outcome) => {
-                    let prefix = if outcome.dry_run { "[dry-run] " } else { "" };
-                    for cmd in &outcome.commands {
-                        println!("{prefix}{cmd}");
-                    }
-                    if let Some(version) = &outcome.node_version {
-                        println!("远端 Node.js 版本：{version}");
-                        println!("远端 abx init --as sink 已完成");
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => report_error(false, &err),
-            }
-        }
-        RemoteCommand::Uninstall { ssh_host } => {
-            match abx::remote::run_remote_uninstall(&ssh_host, &abx::system::RealSystem) {
-                Ok(stdout) => {
-                    if !stdout.trim().is_empty() {
-                        print!("{stdout}");
-                    }
-                    println!("远端卸载完成：{ssh_host}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => report_error(false, &err),
-            }
-        }
-    }
 }
 
 fn cmd_skill(command: SkillCommand) -> ExitCode {
@@ -1078,12 +906,8 @@ fn cmd_doctor(json: bool) -> ExitCode {
         Ok(pair) => pair,
         Err(err) => return report_error(json, &err),
     };
-    let report = abx::doctor::run_doctor_with(
-        &loaded,
-        load_error.as_deref(),
-        &abx::system::RealSystem,
-        &abx::remote::probe_local_port,
-    );
+    let report =
+        abx::doctor::run_doctor_with(&loaded, load_error.as_deref(), &abx::system::RealSystem);
     let ok = !report.has_fail();
     if json {
         let envelope = serde_json::json!({ "ok": ok, "data": report });
@@ -1124,28 +948,20 @@ fn cmd_status(json: bool) -> ExitCode {
             ),
             None => println!("lastInject: -"),
         }
-        if report.remote.running {
-            println!(
-                "remote: 运行中 pid={} host={} port={}",
-                report.remote.pid.unwrap_or(0),
-                report.remote.host.as_deref().unwrap_or("?"),
-                report.remote.port
-            );
-        } else {
-            println!("remote: 未运行（port {}）", report.remote.port);
-        }
         println!(
             "skill: {}（{}）",
             if report.skill.installed { "已安装" } else { "未安装" },
             report.skill.path.display()
         );
         println!(
-            "node: id={} listen={} hub={} token={} node_key={}",
+            "node: id={} listen={} hub={} token={} node_key={} cookie_sync={} cookie_target={}",
             report.node.id.as_deref().unwrap_or("-"),
             report.node.listen,
             report.node.hub.as_deref().unwrap_or("-"),
-            if report.node.has_token { "已配置" } else { "未配置" },
-            if report.node.has_node_key { "已配置" } else { "未配置" }
+            if report.node.has_network_token { "已配置" } else { "未配置" },
+            if report.node.has_node_key { "已配置" } else { "未配置" },
+            report.node.cookie_sync.as_str(),
+            report.node.cookie_target
         );
     }
     ExitCode::SUCCESS

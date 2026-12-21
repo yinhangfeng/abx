@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use abx_core::NodeMessage;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -11,9 +13,44 @@ use tokio::task::JoinHandle;
 
 use super::client::lookup_direct;
 use super::enroll;
-use super::hub::{serve_hub, serve_hub_with_registry};
+use super::hub::serve_hub_with_registry;
 use super::node::{serve_node, serve_node_with_identity};
 use super::*;
+
+static REGISTRY_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn approved_registry(ids: &[&str], path: Option<PathBuf>) -> PathBuf {
+    let path = path.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!(
+            "abx-tunnel-registry-{}-{}.json",
+            std::process::id(),
+            REGISTRY_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ))
+    });
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let registry = enroll::Registry {
+        version: 1,
+        nodes: ids
+            .iter()
+            .map(|id| enroll::NodeRecord {
+                node_id: (*id).to_string(),
+                key_hash: "0".repeat(64),
+                status: enroll::EnrollmentStatus::Approved,
+                listen_port: 7940,
+                advertise: None,
+                last_addr: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .collect(),
+    };
+    std::fs::write(&path, serde_json::to_string(&registry).unwrap()).unwrap();
+    path
+}
+
+fn approved_leaf_registry() -> PathBuf {
+    approved_registry(&["leaf", "fake"], None)
+}
 
 async fn echo_server() -> (SocketAddr, JoinHandle<()>) {
     let listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
@@ -52,13 +89,16 @@ fn spawn_hub_on(
     let hub_id = id.to_string();
     let token = token.to_string();
     let self_direct = listener.local_addr().ok().map(|addr| addr.to_string());
+    let nodes_path = approved_leaf_registry();
     tokio::spawn(async move {
-        let _ = serve_hub(
+        let _ = serve_hub_with_registry(
             listener,
             hub_id,
             token,
             self_direct,
             allowed_ports,
+            nodes_path,
+            None,
             std::future::pending::<()>(),
         )
         .await;
@@ -75,10 +115,20 @@ fn spawn_hub_on_with_shutdown(
     let hub_id = id.to_string();
     let token = token.to_string();
     let self_direct = listener.local_addr().ok().map(|addr| addr.to_string());
+    let nodes_path = approved_leaf_registry();
     tokio::spawn(async move {
-        let _ = serve_hub(listener, hub_id, token, self_direct, allowed_ports, async move {
-            notify.notified().await;
-        })
+        let _ = serve_hub_with_registry(
+            listener,
+            hub_id,
+            token,
+            self_direct,
+            allowed_ports,
+            nodes_path,
+            None,
+            async move {
+                notify.notified().await;
+            },
+        )
         .await;
     })
 }
@@ -779,6 +829,93 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
 }
 
 #[tokio::test]
+async fn register_rejects_unapproved_node_even_with_valid_shared_token() {
+    let (hub_addr, hub_task) = start_hub("hub", "secret", vec![9222]).await;
+    let resp = raw_exchange(
+        hub_addr,
+        &NodeMessage::Register {
+            token: "secret".to_string(),
+            node_id: "new-node".to_string(),
+            listen_port: 7940,
+            advertise: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(&resp, NodeMessage::Error { message } if message.contains("未在 hub 登记")),
+        "未登记节点应被拒绝: {resp:?}"
+    );
+    hub_task.abort();
+}
+
+#[tokio::test]
+async fn cookie_forwarder_routes_through_node_network_to_hub_alias() {
+    let (echo_addr, echo_task) = echo_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let nodes_path = dir.path().join("hub-nodes.json");
+    let registry = approved_registry(&["cookie-src"], Some(nodes_path.clone()));
+    let hub_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let hub_task = tokio::spawn(async move {
+        let _ = serve_hub_with_registry(
+            hub_listener,
+            "hub".to_string(),
+            "secret".to_string(),
+            Some(hub_addr.to_string()),
+            vec![echo_addr.port()],
+            registry,
+            None,
+            std::future::pending::<()>(),
+        )
+        .await;
+    });
+
+    // 取一个空闲本地端口作为 cookie source 的本地转发入口。
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let forward_listen = probe.local_addr().unwrap();
+    drop(probe);
+
+    let node_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let node_addr = node_listener.local_addr().unwrap();
+    let key = "c".repeat(64);
+    let node_task = tokio::spawn(async move {
+        let _ = serve_node_with_identity(
+            node_listener,
+            "cookie-src".to_string(),
+            "secret".to_string(),
+            Some(key),
+            Some(node_addr.to_string()),
+            hub_addr,
+            vec![],
+            None,
+            Some(CookieForward {
+                listen: forward_listen,
+                target_node: "hub".to_string(),
+                target_port: echo_addr.port(),
+            }),
+            std::future::pending::<()>(),
+        )
+        .await;
+    });
+    wait_online_within(hub_addr, "secret", "cookie-src", Duration::from_secs(3)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if TcpStream::connect(forward_listen).await.is_ok() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "等待 cookie 本地转发入口监听超时");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stream = TcpStream::connect(forward_listen).await.unwrap();
+    echo_roundtrip(stream, b"cookie-payload").await;
+
+    node_task.abort();
+    hub_task.abort();
+    echo_task.abort();
+}
+
+#[tokio::test]
 async fn node_without_token_enrolls_persists_token_and_comes_online_after_approval() {
     let dir = tempfile::tempdir().unwrap();
     let nodes_path = dir.path().join("hub-nodes.json");
@@ -818,6 +955,7 @@ async fn node_without_token_enrolls_persists_token_and_comes_online_after_approv
             hub_addr,
             vec![],
             Some(config_path_for_node),
+            None,
             std::future::pending::<()>(),
         )
         .await;
@@ -840,7 +978,7 @@ async fn node_without_token_enrolls_persists_token_and_comes_online_after_approv
     // 节点拿到 token 后应写回配置并保留 node_key。
     let config =
         abx_core::config::Config::parse(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-    assert_eq!(config.node.token, "secret");
+    assert_eq!(config.node.network_token, "secret");
     assert_eq!(config.node.node_key.as_deref().map(str::len), Some(64));
     node_task.abort();
     hub_task.abort();
@@ -853,7 +991,7 @@ async fn token_rotation_disconnects_node_and_it_re_enrolls_with_node_key() {
     let hub_config = dir.path().join("hub.toml");
     let node_config = dir.path().join("node.toml");
     let key = "e".repeat(64);
-    std::fs::write(&hub_config, "[node]\ntoken = \"old-token\"\n").unwrap();
+    std::fs::write(&hub_config, "[node]\nnetwork_token = \"old-token\"\n").unwrap();
     std::fs::write(
         &node_config,
         format!("[node]\nlisten = \"127.0.0.1:7940\"\nnode_key = \"{key}\"\n"),
@@ -893,6 +1031,7 @@ async fn token_rotation_disconnects_node_and_it_re_enrolls_with_node_key() {
                 hub_addr,
                 vec![],
                 Some(node_config),
+                None,
                 std::future::pending::<()>(),
             )
             .await;
@@ -912,14 +1051,14 @@ async fn token_rotation_disconnects_node_and_it_re_enrolls_with_node_key() {
     wait_online_within(hub_addr, "old-token", "leaf-rot", Duration::from_secs(6)).await;
 
     // 模拟 `abx hub revoke` 轮换 hub token。
-    std::fs::write(&hub_config, "[node]\ntoken = \"new-token\"\n").unwrap();
+    std::fs::write(&hub_config, "[node]\nnetwork_token = \"new-token\"\n").unwrap();
     // hub 在 5 秒内断开旧连接，节点清空旧 token 并用 node_key 自动重新获取新 token。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
         let config =
             abx_core::config::Config::parse(&std::fs::read_to_string(&node_config).unwrap())
                 .unwrap();
-        if config.node.token == "new-token" {
+        if config.node.network_token == "new-token" {
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "等待节点重新入网写入新 token 超时");

@@ -11,11 +11,12 @@ use anyhow::{Context, Result, anyhow};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
 
+use super::client::serve_local_forwarder_with_token_state;
 use super::{
-    AuthLimiter, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MAX_CONNECTIONS,
-    RECONNECT_MAX, RECONNECT_MIN, TCP_CONNECT_TIMEOUT, authenticate, bridge_or_log, connect_local,
-    log, port_allowed, read_message, send_error, shutdown_signal, try_acquire_permit,
-    validate_advertise, write_message,
+    AuthLimiter, CookieForward, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT,
+    MAX_CONNECTIONS, RECONNECT_MAX, RECONNECT_MIN, TCP_CONNECT_TIMEOUT, authenticate,
+    bridge_or_log, connect_local, log, port_allowed, read_message, send_error, shutdown_signal,
+    try_acquire_permit, validate_advertise, write_message,
 };
 
 struct NodeState {
@@ -37,16 +38,16 @@ pub async fn run_node(
     listen: SocketAddr,
     node_id: String,
     token: String,
-    node_key: Option<String>,
+    node_key: String,
     advertise: Option<String>,
     hub: SocketAddr,
     allowed_ports: Vec<u16>,
     config_path: Option<PathBuf>,
+    cookie_forward: Option<CookieForward>,
 ) -> Result<()> {
-    let has_key = node_key.as_deref().is_some_and(|v| !v.trim().is_empty());
-    if token.trim().is_empty() && !has_key {
+    if node_key.trim().is_empty() {
         return Err(anyhow!(
-            "缺少节点网络凭据：请重新执行 `abx init --as node --hub <HOST:PORT>` 生成 node_key，或手工配置 [node].token"
+            "缺少节点身份密钥：请执行 `abx init --as node --hub <HOST:PORT>` 自动生成 node_key"
         ));
     }
     if node_id.trim().is_empty() {
@@ -68,11 +69,12 @@ pub async fn run_node(
         listener,
         node_id,
         token,
-        node_key,
+        Some(node_key),
         advertise,
         hub,
         allowed_ports,
         config_path,
+        cookie_forward,
         shutdown,
     )
     .await
@@ -101,6 +103,7 @@ where
         hub,
         allowed_ports,
         None,
+        None,
         shutdown,
     )
     .await
@@ -116,6 +119,7 @@ pub(super) async fn serve_node_with_identity<F>(
     hub: SocketAddr,
     allowed_ports: Vec<u16>,
     config_path: Option<PathBuf>,
+    cookie_forward: Option<CookieForward>,
     shutdown: F,
 ) -> Result<()>
 where
@@ -132,6 +136,28 @@ where
     let accept_task = tokio::spawn(async move {
         serve_node_listener(listener, state).await;
     });
+    let cookie_task = if let Some(forward) = cookie_forward {
+        let listener = TcpListener::bind(forward.listen)
+            .await
+            .with_context(|| format!("监听 cookie 转发地址 {} 失败", forward.listen))?;
+        let token_state = Arc::clone(&token_state);
+        Some(tokio::spawn(async move {
+            if let Err(err) = serve_local_forwarder_with_token_state(
+                listener,
+                hub,
+                token_state,
+                forward.target_node,
+                forward.target_port,
+                false,
+            )
+            .await
+            {
+                log("node", &format!("cookie 本地转发器退出: {err:#}"));
+            }
+        }))
+    } else {
+        None
+    };
     let relay_limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let hub_task = {
         let advertise = advertise.filter(|s| !s.trim().is_empty());
@@ -154,6 +180,9 @@ where
     shutdown.await;
     accept_task.abort();
     hub_task.abort();
+    if let Some(task) = cookie_task {
+        task.abort();
+    }
     Ok(())
 }
 

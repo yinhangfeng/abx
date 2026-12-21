@@ -285,7 +285,7 @@ pub fn submit_enrollment(
     })
 }
 
-/// 检查已登记节点的注册权限；未登记的节点返回 `Ok(true)` 以兼容手工 token 模式。
+/// 检查节点的注册权限：只有 hub 管理员已批准（approved）的节点才允许注册。
 ///
 /// # Errors
 ///
@@ -293,7 +293,9 @@ pub fn submit_enrollment(
 pub fn registration_allowed(path: &Path, node_id: &str) -> Result<Result<(), String>> {
     let registry = load(path)?;
     let Some(record) = registry.nodes.iter().find(|r| r.node_id == node_id) else {
-        return Ok(Ok(()));
+        return Ok(Err(format!(
+            "节点 `{node_id}` 未在 hub 登记，请先发起加入申请并执行 `abx hub approve {node_id}`"
+        )));
     };
     match record.status {
         EnrollmentStatus::Approved => Ok(Ok(())),

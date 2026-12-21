@@ -1,5 +1,8 @@
 # abx 开发计划（交接给开发 Agent）
 
+> **历史规划文档**：文中早期的 `source`/`sink` 独立角色、`abx relay`、`abx remote`、手工 token 等设计已被 ADR 0012 移除；当前已实现契约以 [README](../README.md)、[DESIGN](DESIGN.md) 与 [ADR 0012](adr/0012-unified-node-network-cookie-remote.md) 为准。
+
+
 - 状态：M0–M6 全部完成（v0.1）；v0.2 节点网络基础与安全/可靠性加固已完成（hub/node/connect + `abw --node`）
 - 日期：2026-12-19
 - 配套文档：产品需求 [`docs/PRD.md`](PRD.md)、开发约定 [`AGENTS.md`](../AGENTS.md)、架构决策 [`docs/adr/`](adr/)

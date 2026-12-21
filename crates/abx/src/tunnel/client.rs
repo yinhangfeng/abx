@@ -1,7 +1,7 @@
 //! 客户端与本地转发器：`open_tunnel`（直连优先 + hub 中继兜底）、`abx connect`、`abw --node` 临时转发器。
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use abx_core::NodeMessage;
@@ -126,6 +126,51 @@ pub async fn open_tunnel(
     Ok(stream)
 }
 
+/// 接受本地连接并逐个转发到远端 node 端口（使用共享 token 状态，token 轮换后自动生效）。
+///
+/// # Errors
+///
+/// 本地 `accept` 失败或 `once=true` 时转发失败返回错误。
+pub(super) async fn serve_local_forwarder_with_token_state(
+    listener: TcpListener,
+    hub_addr: SocketAddr,
+    token_state: Arc<RwLock<String>>,
+    target_node: String,
+    target_port: u16,
+    once: bool,
+) -> Result<()> {
+    let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let (inbound, peer) = listener.accept().await.context("accept 本地连接失败")?;
+        let token = token_state.read().map(|v| v.clone()).unwrap_or_default();
+        if token.trim().is_empty() {
+            let err = anyhow!("节点尚未加入节点网络（无网络 token）");
+            if once {
+                return Err(err);
+            }
+            log("connect", &format!("拒绝本地连接 {peer}：{err:#}"));
+            continue;
+        }
+        if once {
+            forward_connection(inbound, peer, hub_addr, &token, &target_node, target_port).await?;
+            return Ok(());
+        }
+        let Some(permit) = try_acquire_permit(&limit) else {
+            log("connect", &format!("拒绝本地连接 {peer}：并发连接数已达上限"));
+            continue;
+        };
+        let target_node = target_node.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(err) =
+                forward_connection(inbound, peer, hub_addr, &token, &target_node, target_port).await
+            {
+                log("connect", &format!("连接 {peer} 转发失败: {err:#}"));
+            }
+        });
+    }
+}
+
 /// 接受本地连接并逐个转发到远端 node 端口。
 ///
 /// `once=true` 时单次转发（含传输中断）失败会返回错误；常驻模式不会因单个连接失败退出。
@@ -141,28 +186,15 @@ pub async fn serve_local_forwarder(
     target_port: u16,
     once: bool,
 ) -> Result<()> {
-    let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    loop {
-        let (inbound, peer) = listener.accept().await.context("accept 本地连接失败")?;
-        if once {
-            forward_connection(inbound, peer, hub_addr, &token, &target_node, target_port).await?;
-            return Ok(());
-        }
-        let Some(permit) = try_acquire_permit(&limit) else {
-            log("connect", &format!("拒绝本地连接 {peer}：并发连接数已达上限"));
-            continue;
-        };
-        let token = token.clone();
-        let target_node = target_node.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            if let Err(err) =
-                forward_connection(inbound, peer, hub_addr, &token, &target_node, target_port).await
-            {
-                log("connect", &format!("连接 {peer} 转发失败: {err:#}"));
-            }
-        });
-    }
+    serve_local_forwarder_with_token_state(
+        listener,
+        hub_addr,
+        Arc::new(RwLock::new(token)),
+        target_node,
+        target_port,
+        once,
+    )
+    .await
 }
 
 async fn forward_connection(

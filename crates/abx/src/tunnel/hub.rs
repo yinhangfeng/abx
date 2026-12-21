@@ -44,7 +44,7 @@ struct HubState {
     shutdown_tx: watch::Sender<bool>,
     next_conn: AtomicU64,
     next_stream: AtomicU64,
-    nodes_path: Option<PathBuf>,
+    nodes_path: PathBuf,
     token_path: Option<PathBuf>,
 }
 
@@ -54,7 +54,7 @@ impl HubState {
         token: String,
         self_direct: Option<String>,
         allowed_ports: Vec<u16>,
-        nodes_path: Option<PathBuf>,
+        nodes_path: PathBuf,
         token_path: Option<PathBuf>,
     ) -> Self {
         Self {
@@ -86,7 +86,7 @@ impl HubState {
             && let Ok(text) = std::fs::read_to_string(path)
             && let Ok(config) = abx_core::config::Config::parse(&text)
         {
-            let token = config.node.token.trim();
+            let token = config.node.network_token.trim();
             if !token.is_empty() {
                 return token.to_string();
             }
@@ -113,9 +113,7 @@ pub async fn run_hub(
     token_path: Option<PathBuf>,
 ) -> Result<()> {
     if token.trim().is_empty() {
-        return Err(anyhow!(
-            "节点网络 token 不能为空（配置 [node].token 或环境变量 ABX_NODE_TOKEN）"
-        ));
+        return Err(anyhow!("节点网络尚未初始化 token，请先执行 `abx init --as hub`"));
     }
     if let Some(addr) = self_advertise.as_deref().filter(|s| !s.trim().is_empty()) {
         validate_advertise(addr)?;
@@ -134,27 +132,11 @@ pub async fn run_hub(
         token,
         self_advertise,
         allowed_ports,
-        Some(nodes_path),
+        nodes_path,
         token_path,
         shutdown_signal(),
     )
     .await
-}
-
-/// 运行 hub 主循环（测试可注入 `shutdown` 与白名单）。
-#[cfg(test)]
-pub(super) async fn serve_hub<F>(
-    listener: TcpListener,
-    hub_id: String,
-    token: String,
-    self_direct: Option<String>,
-    allowed_ports: Vec<u16>,
-    shutdown: F,
-) -> Result<()>
-where
-    F: Future<Output = ()>,
-{
-    serve_hub_inner(listener, hub_id, token, self_direct, allowed_ports, None, None, shutdown).await
 }
 
 /// 带节点审批注册表的 hub 主循环（集成测试使用）。
@@ -179,7 +161,7 @@ where
         token,
         self_direct,
         allowed_ports,
-        Some(nodes_path),
+        nodes_path,
         token_path,
         shutdown,
     )
@@ -193,7 +175,7 @@ async fn serve_hub_inner<F>(
     token: String,
     self_direct: Option<String>,
     allowed_ports: Vec<u16>,
-    nodes_path: Option<PathBuf>,
+    nodes_path: PathBuf,
     token_path: Option<PathBuf>,
     shutdown: F,
 ) -> Result<()>
@@ -266,9 +248,8 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
                 send_error(&mut socket, "listen_port 无效").await;
                 return;
             }
-            if let Some(path) = state.nodes_path.as_deref()
-                && let Err(reason) = enroll::registration_allowed(path, &node_id)
-                    .unwrap_or_else(|err| Err(err.to_string()))
+            if let Err(reason) = enroll::registration_allowed(&state.nodes_path, &node_id)
+                .unwrap_or_else(|err| Err(err.to_string()))
             {
                 send_error(&mut socket, reason).await;
                 return;
@@ -319,13 +300,7 @@ async fn handle_enroll(
     listen_port: u16,
     advertise: Option<String>,
 ) {
-    let Some(path) = state.nodes_path.as_deref() else {
-        let msg = NodeMessage::EnrollRejected {
-            message: "hub 未启用节点审批注册表".to_string()
-        };
-        let _ = write_message(&mut socket, &msg).await;
-        return;
-    };
+    let path = state.nodes_path.as_path();
     if let Err(err) = enroll::validate_node_id(&node_id) {
         let _ =
             write_message(&mut socket, &NodeMessage::EnrollRejected { message: err.to_string() })
@@ -471,9 +446,8 @@ async fn handle_register(
                 let _ = tx.send(NodeMessage::Ping);
             }
             _ = registry_ticker.tick() => {
-                if let Some(path) = state.nodes_path.as_deref()
-                    && let Err(reason) = enroll::registration_allowed(path, &node_id)
-                        .unwrap_or_else(|err| Err(err.to_string()))
+                if let Err(reason) = enroll::registration_allowed(&state.nodes_path, &node_id)
+                    .unwrap_or_else(|err| Err(err.to_string()))
                 {
                     log(&scope, &format!("节点 {node_id} 审批状态失效，断开连接: {reason}"));
                     break;
@@ -525,6 +499,7 @@ async fn fail_pending_for_node(state: &HubState, node_id: &str, message: &str) {
 }
 
 async fn handle_lookup(state: &HubState, mut socket: TcpStream, node_id: &str) {
+    let node_id = if node_id == "hub" { state.hub_id.as_str() } else { node_id };
     let (online, direct_addr) = if node_id == state.hub_id {
         (true, state.self_direct.clone())
     } else {
@@ -548,6 +523,7 @@ async fn handle_relay_open(
         send_error(&mut socket, "target_port 无效").await;
         return;
     }
+    let target_node = if target_node == "hub" { state.hub_id.clone() } else { target_node };
     if target_node == state.hub_id {
         if !port_allowed(&state.allowed_ports, target_port) {
             send_error(

@@ -13,22 +13,14 @@ use crate::sync::unix_now;
 use crate::system::System;
 use crate::templates::{
     self, DEFAULT_CHROME_DB_REL, LAUNCH_AGENT_FILE, LAUNCH_AGENT_HUB_FILE, LAUNCH_AGENT_HUB_LABEL,
-    LAUNCH_AGENT_LABEL, LAUNCH_AGENT_NODE_FILE, LAUNCH_AGENT_NODE_LABEL, MANAGED_MARKER,
-    PLIST_MARKER, SourceYamlDecision, UNIT_ABX_HUB, UNIT_ABX_NODE, UNIT_ABX_RELAY, UNIT_ABX_WATCH,
-    UNIT_AGENTCOOKIE_SINK,
+    LAUNCH_AGENT_LABEL, LAUNCH_AGENT_NODE_FILE, LAUNCH_AGENT_NODE_LABEL, LAUNCH_AGENT_SINK_FILE,
+    LAUNCH_AGENT_SINK_LABEL, LAUNCH_AGENT_WATCH_FILE, LAUNCH_AGENT_WATCH_LABEL, MANAGED_MARKER,
+    PLIST_MARKER, UNIT_ABX_HUB, UNIT_ABX_NODE, UNIT_ABX_WATCH, UNIT_AGENTCOOKIE_SINK,
 };
 
 /// `abx init --as` 支持的角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// macOS：`agentcookie source` + `LaunchAgent` + `skill` + `abw`。
-    Source,
-    /// Linux：`agentcookie sink` + `relay` + `watch` 的 `systemd` user 单元。
-    Sink,
-    /// Linux：只装 relay + watch（sink 已在别处运行）。
-    SinkOnly,
-    /// 只装配置、abw 与 skill，不配置 sink/source 服务。
-    Runner,
     /// 节点网络 hub：安装配置与 `abx hub` 常驻服务（同一套 abx，自身也是节点）。
     Hub,
     /// 节点网络普通节点：安装配置与 `abx node` 常驻服务并加入 hub。
@@ -43,15 +35,9 @@ impl Role {
     /// 取值不是已知角色时返回错误。
     pub fn parse(raw: &str) -> Result<Self> {
         match raw {
-            "source" => Ok(Self::Source),
-            "sink" => Ok(Self::Sink),
-            "sink-only" => Ok(Self::SinkOnly),
-            "runner" => Ok(Self::Runner),
             "hub" => Ok(Self::Hub),
             "node" => Ok(Self::Node),
-            other => Err(anyhow!(
-                "无效的 --as 角色 `{other}`（可选：source、sink、sink-only、runner、hub、node）"
-            )),
+            other => Err(anyhow!("无效的 --as 角色 `{other}`（可选：hub、node）")),
         }
     }
 
@@ -59,31 +45,19 @@ impl Role {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Source => "source",
-            Self::Sink => "sink",
-            Self::SinkOnly => "sink-only",
-            Self::Runner => "runner",
             Self::Hub => "hub",
             Self::Node => "node",
         }
-    }
-
-    /// 按 OS 自动推断角色：macOS → source，其余 → sink。
-    #[must_use]
-    pub fn detect(is_macos: bool) -> Self {
-        if is_macos { Self::Source } else { Self::Sink }
     }
 }
 
 /// `abx init` 的选项。
 #[derive(Debug, Clone, Default)]
 pub struct InitOptions {
-    /// 显式角色（`None` 按 OS 推断）。
+    /// 显式角色（`None` 默认为 `node`）。
     pub role: Option<String>,
     /// 只打印将要执行的动作。
     pub dry_run: bool,
-    /// macOS source 的 `sink.url`（生成 source.yaml 用）。
-    pub sink_url: Option<String>,
     /// `hub` / `node` 角色的节点 id。
     pub node_id: Option<String>,
     /// `hub` / `node` 角色的监听地址。
@@ -92,8 +66,10 @@ pub struct InitOptions {
     pub advertise: Option<String>,
     /// `node` 角色要加入的 hub 地址。
     pub hub: Option<String>,
-    /// 节点网络共享 token。
-    pub token: Option<String>,
+    /// 覆盖自动选择的 cookie 同步角色：`source` / `sink` / `off`。
+    pub cookie_sync: Option<String>,
+    /// cookie source 的转发目标节点 id（默认 `hub`）。
+    pub cookie_target: Option<String>,
 }
 
 /// `abx init` / `abx uninstall` 的摘要（`--json` 输出）。
@@ -179,7 +155,7 @@ fn run_init_impl(
 ) -> Result<InitSummary> {
     let role = match &opts.role {
         Some(raw) => Role::parse(raw)?,
-        None => Role::detect(sys.is_macos()),
+        None => Role::Node,
     };
     let mut summary = InitSummary {
         role: role.as_str().to_string(),
@@ -194,40 +170,18 @@ fn run_init_impl(
     // 1) 默认配置（仅在不存在时写入，不覆盖用户修改）
     ensure_default_config(loaded, sys, dry_run, &mut summary)?;
 
-    // 2) 节点网络角色（hub / node）：不依赖 agentcookie，只安装配置、服务、abw 与 skill
-    if matches!(role, Role::Hub | Role::Node) {
-        init_node_network(loaded, opts, role == Role::Hub, sys, dry_run, home, &mut summary)?;
-        return Ok(summary);
-    }
-
-    // 3) 托管 agentcookie 二进制（runner 不需要）
-    let agentcookie_path = if role == Role::Runner {
-        None
-    } else {
-        Some(ensure_agentcookie(loaded, sys, downloader, get_env, dry_run, &mut summary)?)
-    };
-
-    match role {
-        Role::Source => {
-            init_source(
-                loaded,
-                opts,
-                sys,
-                dry_run,
-                agentcookie_path.as_deref(),
-                home,
-                &mut summary,
-            )?;
-        }
-        Role::Sink | Role::SinkOnly => {
-            init_sink(loaded, role, sys, dry_run, agentcookie_path.as_deref(), home, &mut summary)?;
-        }
-        Role::Runner => {
-            summary.action("runner 角色：仅安装配置、abw 与 skill；不配置 sink/source 服务");
-            install_abw_and_skill(loaded, home, sys, dry_run, &mut summary)?;
-        }
-        Role::Hub | Role::Node => {}
-    }
+    // 2) 节点网络 + cookie 同步：hub / node 一体化安装
+    init_node_network(
+        loaded,
+        opts,
+        role == Role::Hub,
+        sys,
+        downloader,
+        get_env,
+        dry_run,
+        home,
+        &mut summary,
+    )?;
     Ok(summary)
 }
 
@@ -284,29 +238,26 @@ fn resolve_node_id(
 }
 
 fn resolve_node_token(
-    opts: &InitOptions,
     current: &abx_core::config::NodeConfig,
     is_hub: bool,
     dry_run: bool,
     summary: &mut InitSummary,
 ) -> Result<String> {
-    if let Some(token) =
-        opts.token.clone().or_else(|| Some(current.token.clone()).filter(|v| !v.trim().is_empty()))
-    {
-        return Ok(token);
-    }
     if !is_hub {
-        if dry_run {
+        if current.network_token.trim().is_empty() && !dry_run {
             summary.action("node 使用 node_key 自动向 hub 申请加入，无需手工提供 token");
         }
-        return Ok(String::new());
+        return Ok(current.network_token.clone());
+    }
+    if let Some(token) = Some(current.network_token.clone()).filter(|v| !v.trim().is_empty()) {
+        return Ok(token);
     }
     if dry_run {
-        summary.action("未指定 --token，将自动生成 32 字节随机共享 token");
+        summary.action("hub 将自动生成 32 字节随机网络 token");
         return Ok(String::new());
     }
     let token = generate_node_token()?;
-    summary.action(format!("已自动生成共享 token: {token}"));
+    summary.action("已自动生成节点网络 token（仅保存在本机 0600 配置，不需要分发）");
     Ok(token)
 }
 
@@ -363,56 +314,54 @@ fn node_join_hint(node_cfg: &abx_core::config::NodeConfig) -> String {
     }
 }
 
+fn resolve_cookie_mode(
+    opts: &InitOptions,
+    is_hub: bool,
+    sys: &dyn System,
+) -> Result<abx_core::config::CookieSyncMode> {
+    if let Some(raw) = &opts.cookie_sync {
+        return abx_core::config::CookieSyncMode::parse(raw).map_err(|e| anyhow!(e));
+    }
+    if is_hub || !sys.is_macos() {
+        Ok(abx_core::config::CookieSyncMode::Sink)
+    } else {
+        Ok(abx_core::config::CookieSyncMode::Source)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn init_node_network(
     loaded: &LoadedConfig,
     opts: &InitOptions,
     is_hub: bool,
     sys: &dyn System,
+    downloader: &dyn Downloader,
+    get_env: &dyn Fn(&str) -> Option<String>,
     dry_run: bool,
     home: &Path,
     summary: &mut InitSummary,
 ) -> Result<()> {
     let current = &loaded.config.node;
-    let id = resolve_node_id(opts, current, is_hub, sys, summary);
-    let token = resolve_node_token(opts, current, is_hub, dry_run, summary)?;
-    let node_key = resolve_node_key(current, is_hub, dry_run, summary)?;
-    let listen = resolve_node_listen(opts, current, is_hub);
-    abx_core::parse_host_port(&listen)
-        .map_err(|err| anyhow!("无效的 --listen 地址 `{listen}`：{err}"))?;
-    let advertise = opts.advertise.clone().or_else(|| current.advertise.clone());
-    if let Some(addr) = advertise.as_deref().filter(|v| !v.trim().is_empty()) {
-        abx_core::parse_host_port(addr)
-            .map_err(|err| anyhow!("无效的 --advertise 地址 `{addr}`：{err}"))?;
-    }
-    let hub = if is_hub {
-        // hub 角色不保留旧的上游 hub 配置，避免误配成"hub 连 hub"。
-        None
-    } else {
-        let hub = opts
-            .hub
-            .clone()
-            .or_else(|| current.hub.clone())
-            .filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| anyhow!("init --as node 需要 --hub（或配置 [node].hub）"))?;
-        abx_core::parse_host_port(&hub)
-            .map_err(|err| anyhow!("无效的 --hub 地址 `{hub}`：{err}"))?;
-        Some(hub)
-    };
-    let node_cfg = abx_core::config::NodeConfig {
-        id: Some(id.trim().to_string()),
-        listen,
-        advertise,
-        hub,
-        token: token.trim().to_string(),
-        node_key,
-        allowed_ports: current.allowed_ports.clone(),
-    };
+    let node_cfg = build_node_config(current, opts, is_hub, sys, dry_run, summary)?;
+    let cookie_sync = node_cfg.cookie_sync;
     summary.action(format!(
         "节点 {} 配置: id={}, listen={}",
         if is_hub { "hub" } else { "node" },
-        id.trim(),
+        node_cfg.id.as_deref().unwrap_or_default().trim(),
         node_cfg.listen
     ));
+    match cookie_sync {
+        abx_core::config::CookieSyncMode::Source => summary.action(format!(
+            "cookie 同步: source（经节点网络转发到 {}:{}）",
+            node_cfg.cookie_target,
+            abx_core::config::COOKIE_SINK_PORT
+        )),
+        abx_core::config::CookieSyncMode::Sink => summary.action(format!(
+            "cookie 同步: sink（监听 127.0.0.1:{}，仅通过节点网络访问）",
+            abx_core::config::COOKIE_SINK_PORT
+        )),
+        abx_core::config::CookieSyncMode::Off => summary.action("cookie 同步: off"),
+    }
 
     // 1) 更新 config.toml 的 [node] 节（保留其他配置与注释）
     let config_path = &loaded.paths.config_path;
@@ -435,10 +384,25 @@ fn init_node_network(
         summary.action(format!("节点配置 [node] 已是最新: {}", config_path.display()));
     }
 
-    // 2) 安装常驻服务
+    // 2) 安装常驻服务：节点网络 daemon
     install_node_service(is_hub, sys, dry_run, home, summary)?;
 
-    // 3) abw 与 skill
+    // 3) cookie 同步服务（与节点网络共用同一套身份/隧道）
+    match cookie_sync {
+        abx_core::config::CookieSyncMode::Off => {}
+        abx_core::config::CookieSyncMode::Source => {
+            let agentcookie =
+                ensure_agentcookie(loaded, sys, downloader, get_env, dry_run, summary)?;
+            install_cookie_source(sys, dry_run, &agentcookie, home, summary)?;
+        }
+        abx_core::config::CookieSyncMode::Sink => {
+            let agentcookie =
+                ensure_agentcookie(loaded, sys, downloader, get_env, dry_run, summary)?;
+            install_cookie_sink(sys, dry_run, &agentcookie, home, summary)?;
+        }
+    }
+
+    // 4) abw 与 skill
     install_abw_and_skill(loaded, home, sys, dry_run, summary)?;
     if is_hub {
         summary.action(format!(
@@ -446,14 +410,65 @@ fn init_node_network(
             node_join_hint(&node_cfg)
         ));
     }
-    summary.warn(format!(
-        "节点已配置为运行 `abx {}`；如需同时在该机器同步 cookie，可再执行 abx init --as source/sink",
-        if is_hub { "hub" } else { "node" }
-    ));
     summary.warn(
-        "如需用 abw --node 连接其他节点 Chrome，请确认目标 Chrome 已开启远程调试端口（默认 9222）",
+        "如需用 abw --remote 连接本机 Chrome，请先在 Chrome 打开 chrome://inspect/#remote-debugging 并开启「Allow remote debugging」",
     );
     Ok(())
+}
+
+fn build_node_config(
+    current: &abx_core::config::NodeConfig,
+    opts: &InitOptions,
+    is_hub: bool,
+    sys: &dyn System,
+    dry_run: bool,
+    summary: &mut InitSummary,
+) -> Result<abx_core::config::NodeConfig> {
+    let id = resolve_node_id(opts, current, is_hub, sys, summary);
+    let token = resolve_node_token(current, is_hub, dry_run, summary)?;
+    let node_key = resolve_node_key(current, is_hub, dry_run, summary)?;
+    let listen = resolve_node_listen(opts, current, is_hub);
+    abx_core::parse_host_port(&listen)
+        .map_err(|err| anyhow!("无效的 --listen 地址 `{listen}`：{err}"))?;
+    let advertise = opts.advertise.clone().or_else(|| current.advertise.clone());
+    if let Some(addr) = advertise.as_deref().filter(|v| !v.trim().is_empty()) {
+        abx_core::parse_host_port(addr)
+            .map_err(|err| anyhow!("无效的 --advertise 地址 `{addr}`：{err}"))?;
+    }
+    let hub = if is_hub {
+        None
+    } else {
+        let hub = opts
+            .hub
+            .clone()
+            .or_else(|| current.hub.clone())
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| anyhow!("init --as node 需要 --hub（或配置 [node].hub）"))?;
+        abx_core::parse_host_port(&hub)
+            .map_err(|err| anyhow!("无效的 --hub 地址 `{hub}`：{err}"))?;
+        Some(hub)
+    };
+    let cookie_sync = resolve_cookie_mode(opts, is_hub, sys)?;
+    let cookie_target = opts
+        .cookie_target
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| Some(current.cookie_target.clone()).filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "hub".to_string());
+    if cookie_sync == abx_core::config::CookieSyncMode::Source {
+        crate::tunnel::enroll::validate_node_id(&cookie_target)?;
+    }
+    Ok(abx_core::config::NodeConfig {
+        id: Some(id.trim().to_string()),
+        listen,
+        advertise,
+        hub,
+        network_token: token.trim().to_string(),
+        node_key,
+        cookie_sync,
+        cookie_target: cookie_target.trim().to_string(),
+        allowed_ports: current.allowed_ports.clone(),
+    })
 }
 
 fn launch_agent_domain(sys: &dyn System) -> String {
@@ -624,59 +639,52 @@ fn ensure_agentcookie(
     Ok(installed)
 }
 
-fn init_source(
-    loaded: &LoadedConfig,
-    opts: &InitOptions,
+fn install_cookie_source(
     sys: &dyn System,
     dry_run: bool,
-    agentcookie_path: Option<&Path>,
+    agentcookie_path: &Path,
     home: &Path,
     summary: &mut InitSummary,
 ) -> Result<()> {
-    // source.yaml（不覆盖已有配置；缺 --sink-url 时跳过）
+    if !sys.is_macos() {
+        return Err(anyhow!("cookie source 仅支持 macOS（Google Chrome 所在机器）"));
+    }
+    let sink_url = format!("http://{}", abx_core::config::COOKIE_FORWARD_LISTEN);
     let source_yaml_path = home.join(".config/agentcookie/source.yaml");
     let existing = sys.read_to_string(&source_yaml_path)?;
-    let chrome_db = home.join(DEFAULT_CHROME_DB_REL);
-    let chrome_db_str = chrome_db.to_string_lossy().into_owned();
-    match templates::decide_source_yaml(
-        existing.as_deref(),
-        opts.sink_url.as_deref(),
-        &chrome_db_str,
-    ) {
-        SourceYamlDecision::KeepExisting => {
-            summary.action(format!("保留已有 source.yaml: {}", source_yaml_path.display()));
-        }
-        SourceYamlDecision::SkipMissingSinkUrl => {
-            summary.warn(format!(
-                "未提供 --sink-url 且没有现有 {}；已跳过 source.yaml 写入（示例：abx init --as source --sink-url http://<sink-ip>:9999）",
-                source_yaml_path.display()
-            ));
-        }
-        SourceYamlDecision::Write { content, backup_existing } => {
-            if backup_existing && let Some(old) = &existing {
-                let backup = backup_path(&source_yaml_path, unix_now());
-                summary.action(format!("备份已有 source.yaml → {}", backup.display()));
-                if !dry_run {
-                    sys.write_file(&backup, old, 0o600)?;
-                }
-            }
-            summary.action(format!("写入 source.yaml: {}", source_yaml_path.display()));
-            summary.warn(
-                "请检查 source.yaml 中的 chrome.db_path 与 security.shared_secret（与 sink 配对）",
-            );
+    let chrome_db_str = home.join(DEFAULT_CHROME_DB_REL).to_string_lossy().into_owned();
+    let (content, changed) =
+        templates::merge_source_yaml(existing.as_deref(), &sink_url, &chrome_db_str);
+    if changed {
+        if let Some(old) = &existing {
+            let backup = backup_path(&source_yaml_path, unix_now());
+            summary.action(format!("备份已有 source.yaml → {}", backup.display()));
             if !dry_run {
-                sys.write_file(&source_yaml_path, &content, 0o600)?;
+                sys.write_file(&backup, old, 0o600)?;
             }
         }
+        summary.action(format!(
+            "写入 source.yaml（sink.url={sink_url}，经节点网络转发）: {}",
+            source_yaml_path.display()
+        ));
+        summary.warn(
+            "请检查 source.yaml 中的 security.shared_secret（需与目标 sink 的 agentcookie 配对）",
+        );
+        if !dry_run {
+            sys.write_file(&source_yaml_path, &content, 0o600)?;
+        }
+    } else {
+        summary
+            .action(format!("source.yaml 已指向节点网络转发入口: {}", source_yaml_path.display()));
     }
 
-    // LaunchAgent plist
     let plist_path = home.join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE);
     let log_path = home.join(".agentcookie/agentcookie-source.log");
-    let bin_path = agentcookie_path
-        .map_or_else(|| agentcookie::managed_binary_path(&loaded.paths), Path::to_path_buf);
-    let plist =
-        templates::launch_agent_plist(&bin_path, &log_path, &templates::default_path_env(home));
+    let plist = templates::launch_agent_plist(
+        agentcookie_path,
+        &log_path,
+        &templates::default_path_env(home),
+    );
     let plist_existing = sys.read_to_string(&plist_path)?;
     if plist_existing.as_deref() == Some(plist.as_str()) {
         summary.action(format!("LaunchAgent 已是最新: {}", plist_path.display()));
@@ -692,63 +700,111 @@ fn init_source(
     } else {
         activate_launch_agent(LAUNCH_AGENT_LABEL, &plist_path, sys, summary);
     }
-
-    ensure_abw_installed(home, sys, dry_run, summary)?;
-    install_skill_report(loaded, sys, dry_run, summary);
-    summary.warn("如需 `abw --remote` 连接本机 Chrome，请先在 Chrome 打开 chrome://inspect/#remote-debugging 并开启「Allow remote debugging」");
     Ok(())
 }
 
-fn init_sink(
-    loaded: &LoadedConfig,
-    role: Role,
+fn install_cookie_sink(
     sys: &dyn System,
     dry_run: bool,
-    agentcookie_path: Option<&Path>,
+    agentcookie_path: &Path,
     home: &Path,
     summary: &mut InitSummary,
 ) -> Result<()> {
-    if role == Role::Sink {
-        let sink_yaml_path = home.join(".config/agentcookie/sink.yaml");
-        let existing = sys.read_to_string(&sink_yaml_path)?;
-        let (content, changed) =
-            templates::merge_sink_yaml(existing.as_deref(), &loaded.config.relay.target);
-        if changed {
-            if let Some(old) = &existing {
-                let backup = backup_path(&sink_yaml_path, unix_now());
-                summary.action(format!("备份已有 sink.yaml → {}", backup.display()));
-                if !dry_run {
-                    sys.write_file(&backup, old, 0o600)?;
-                }
-            }
-            summary.action(format!(
-                "写入 sink.yaml（live_cdp.enabled=false, skip_chrome_sqlite=true）: {}",
-                sink_yaml_path.display()
-            ));
+    let sink_yaml_path = home.join(".config/agentcookie/sink.yaml");
+    let existing = sys.read_to_string(&sink_yaml_path)?;
+    let listen_addr = format!("127.0.0.1:{}", abx_core::config::COOKIE_SINK_PORT);
+    let (content, changed) = templates::merge_sink_yaml(existing.as_deref(), &listen_addr);
+    if changed {
+        if let Some(old) = &existing {
+            let backup = backup_path(&sink_yaml_path, unix_now());
+            summary.action(format!("备份已有 sink.yaml → {}", backup.display()));
             if !dry_run {
-                sys.write_file(&sink_yaml_path, &content, 0o600)?;
+                sys.write_file(&backup, old, 0o600)?;
             }
-        } else {
-            summary.action(format!("sink.yaml 已包含所需配置: {}", sink_yaml_path.display()));
         }
-        let blocklist_path = home.join(".config/agentcookie/blocklist.yaml");
-        if sys.read_to_string(&blocklist_path)?.is_none() {
-            summary.action(format!(
-                "写入 blocklist.yaml（policy: blocklist，默认同步全部域名）: {}",
-                blocklist_path.display()
-            ));
-            if !dry_run {
-                sys.write_file(&blocklist_path, &templates::blocklist_yaml_template(), 0o600)?;
-            }
+        summary.action(format!(
+            "写入 sink.yaml（listen={listen_addr}, live_cdp.enabled=false, skip_chrome_sqlite=true）: {}",
+            sink_yaml_path.display()
+        ));
+        if !dry_run {
+            sys.write_file(&sink_yaml_path, &content, 0o600)?;
+        }
+    } else {
+        summary.action(format!("sink.yaml 已包含所需配置: {}", sink_yaml_path.display()));
+    }
+    let blocklist_path = home.join(".config/agentcookie/blocklist.yaml");
+    if sys.read_to_string(&blocklist_path)?.is_none() {
+        summary.action(format!(
+            "写入 blocklist.yaml（policy: blocklist，默认同步全部域名）: {}",
+            blocklist_path.display()
+        ));
+        if !dry_run {
+            sys.write_file(&blocklist_path, &templates::blocklist_yaml_template(), 0o600)?;
         }
     }
-
     let abx_exe = sys.current_exe()?;
+    install_cookie_sink_services(sys, dry_run, agentcookie_path, &abx_exe, home, summary)
+}
+
+fn install_cookie_sink_services(
+    sys: &dyn System,
+    dry_run: bool,
+    agentcookie_path: &Path,
+    abx_exe: &Path,
+    home: &Path,
+    summary: &mut InitSummary,
+) -> Result<()> {
+    if sys.is_macos() {
+        let log_dir = home.join(".abx");
+        if dry_run {
+            summary.action(format!("将确保日志目录存在: {}", log_dir.display()));
+        } else if !sys.exists(&log_dir) {
+            sys.create_dir_all(&log_dir)?;
+            summary.action(format!("创建日志目录: {}", log_dir.display()));
+        }
+        let path_env = templates::default_path_env(home);
+        let services = [
+            (
+                LAUNCH_AGENT_SINK_LABEL,
+                LAUNCH_AGENT_SINK_FILE,
+                templates::sink_launch_agent_plist(
+                    agentcookie_path,
+                    &log_dir.join("abx-sink.log"),
+                    &path_env,
+                ),
+            ),
+            (
+                LAUNCH_AGENT_WATCH_LABEL,
+                LAUNCH_AGENT_WATCH_FILE,
+                templates::watch_launch_agent_plist(
+                    abx_exe,
+                    &log_dir.join("abx-watch.log"),
+                    &path_env,
+                ),
+            ),
+        ];
+        for (label, file, plist) in services {
+            let plist_path = home.join("Library/LaunchAgents").join(file);
+            if sys.read_to_string(&plist_path)?.as_deref() == Some(plist.as_str()) {
+                summary.action(format!("LaunchAgent 已是最新: {}", plist_path.display()));
+            } else {
+                summary.action(format!("写入 LaunchAgent: {}", plist_path.display()));
+                if !dry_run {
+                    sys.write_file(&plist_path, &plist, 0o644)?;
+                }
+            }
+            if dry_run {
+                summary.action(format!("将执行: {}", bootstrap_command_hint(&plist_path, sys)));
+            } else {
+                activate_launch_agent(label, &plist_path, sys, summary);
+            }
+        }
+        return Ok(());
+    }
+
     let units = templates::systemd_units(
-        if role == Role::Sink { agentcookie_path } else { None },
-        &abx_exe,
-        &loaded.config.relay.listen,
-        &loaded.config.relay.target,
+        Some(agentcookie_path),
+        abx_exe,
         &templates::default_path_env(home),
     );
     let units_dir = home.join(".config/systemd/user");
@@ -765,7 +821,6 @@ fn init_sink(
             sys.write_file(&path, &unit.content, 0o644)?;
         }
     }
-    install_abw_and_skill(loaded, home, sys, dry_run, summary)?;
     let manual = format!(
         "systemctl --user daemon-reload && systemctl --user enable --now {}",
         unit_names.join(" ")
@@ -917,8 +972,7 @@ fn uninstall_systemd_units(
 ) -> Result<()> {
     let units_dir = home.join(".config/systemd/user");
     let mut removed_units: Vec<&str> = Vec::new();
-    for name in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_RELAY, UNIT_ABX_WATCH, UNIT_ABX_HUB, UNIT_ABX_NODE]
-    {
+    for name in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_WATCH, UNIT_ABX_HUB, UNIT_ABX_NODE] {
         let path = units_dir.join(name);
         let Some(text) = sys.read_to_string(&path)? else {
             continue;
@@ -970,6 +1024,8 @@ fn uninstall_launch_agent(
         (LAUNCH_AGENT_FILE, LAUNCH_AGENT_LABEL),
         (LAUNCH_AGENT_HUB_FILE, LAUNCH_AGENT_HUB_LABEL),
         (LAUNCH_AGENT_NODE_FILE, LAUNCH_AGENT_NODE_LABEL),
+        (LAUNCH_AGENT_SINK_FILE, LAUNCH_AGENT_SINK_LABEL),
+        (LAUNCH_AGENT_WATCH_FILE, LAUNCH_AGENT_WATCH_LABEL),
     ] {
         let plist_path = home.join("Library/LaunchAgents").join(file);
         let Some(text) = sys.read_to_string(&plist_path)? else {
@@ -1196,75 +1252,186 @@ mod tests {
         sys.seed(&agentcookie::managed_binary_path(&loaded.paths), "#!/bin/sh\nexit 0\n");
     }
 
-    #[test]
-    fn role_parse_and_detect() {
-        assert_eq!(Role::parse("source").unwrap(), Role::Source);
-        assert_eq!(Role::parse("sink-only").unwrap(), Role::SinkOnly);
-        assert!(Role::parse("bogus").is_err());
-        assert_eq!(Role::detect(true), Role::Source);
-        assert_eq!(Role::detect(false), Role::Sink);
+    fn seed_abw(sys: &FakeSys) {
+        sys.seed(Path::new("/fake/bin/abw"), "binary");
+    }
+
+    fn node_opts() -> InitOptions {
+        InitOptions {
+            role: Some("node".into()),
+            hub: Some("10.66.0.5:7940".into()),
+            ..InitOptions::default()
+        }
     }
 
     #[test]
-    fn init_sink_writes_config_yaml_units_and_enables_systemd() {
+    fn role_parse_accepts_only_hub_and_node() {
+        assert_eq!(Role::parse("hub").unwrap(), Role::Hub);
+        assert_eq!(Role::parse("node").unwrap(), Role::Node);
+        assert!(Role::parse("source").is_err());
+        assert!(Role::parse("sink").is_err());
+        assert!(Role::parse("sink-only").is_err());
+    }
+
+    #[test]
+    fn init_node_requires_hub() {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
         let sys = FakeSys::default();
         seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        let opts = InitOptions { role: Some("node".into()), ..InitOptions::default() };
+        let err = run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap_err();
+        assert!(err.to_string().contains("--hub"), "{err:#}");
+    }
+
+    #[test]
+    fn init_node_linux_defaults_to_cookie_sink_and_node_service() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys { hostname: Some("linux-1".into()), ..FakeSys::default() };
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
         let summary =
-            run_init_with(&loaded, &InitOptions::default(), &sys, &NoopDownloader, &|_| None)
-                .unwrap();
-        assert_eq!(summary.role, "sink");
-        // 默认配置
-        let config_text = sys.get(&loaded.paths.config_path).unwrap();
-        assert!(config_text.contains(MANAGED_MARKER));
-        assert!(Config::parse(&config_text).is_ok());
-        // sink.yaml
+            run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
+        assert_eq!(summary.role, "node");
+        let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
+        assert_eq!(config.node.id.as_deref(), Some("linux-1"));
+        assert_eq!(config.node.hub.as_deref(), Some("10.66.0.5:7940"));
+        assert_eq!(config.node.cookie_sync, abx_core::config::CookieSyncMode::Sink);
+        assert_eq!(config.node.cookie_target, "hub");
+        assert!(
+            config.node.network_token.is_empty(),
+            "node 的 network_token 应等 hub 审批后自动写回"
+        );
+        assert_eq!(config.node.node_key.as_deref().map(str::len), Some(64));
+        assert!(config.allowed_target_ports().contains(&abx_core::config::COOKIE_SINK_PORT));
+
         let sink_yaml = sys.get(&home.path().join(".config/agentcookie/sink.yaml")).unwrap();
-        assert!(sink_yaml.contains("live_cdp:"));
-        assert!(sink_yaml.contains("enabled: false"));
-        assert!(sink_yaml.contains("skip_chrome_sqlite: true"));
-        // blocklist.yaml（Linux sink 缺省 allowlist-empty，必须显式生成 blocklist 策略）
+        assert!(sink_yaml.contains("addr: \"127.0.0.1:9998\""), "{sink_yaml}");
+        assert!(sink_yaml.contains("live_cdp:\n  enabled: false"), "{sink_yaml}");
+        assert!(sink_yaml.contains("skip_chrome_sqlite: true"), "{sink_yaml}");
+        assert!(sys.get(&home.path().join(".config/agentcookie/source.yaml")).is_none());
         let blocklist = sys.get(&home.path().join(".config/agentcookie/blocklist.yaml")).unwrap();
-        assert!(blocklist.contains(MANAGED_MARKER));
         assert!(blocklist.contains("policy: blocklist"));
-        // systemd 单元
-        for unit in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_RELAY, UNIT_ABX_WATCH] {
+
+        for unit in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_WATCH, UNIT_ABX_NODE] {
             let text = sys.get(&home.path().join(".config/systemd/user").join(unit)).unwrap();
             assert!(text.contains(MANAGED_MARKER), "{unit}");
         }
-        let sink_unit =
-            sys.get(&home.path().join(".config/systemd/user").join(UNIT_AGENTCOOKIE_SINK)).unwrap();
-        assert!(sink_unit.contains("agentcookie-v1.11.0") && sink_unit.contains(" sink"));
         let commands = sys.commands.borrow().clone();
         assert!(commands.iter().any(|c| c == "systemctl --user daemon-reload"));
-        assert!(commands.iter().any(|c| c.contains("enable --now agentcookie-sink.service")));
         assert_eq!(commands.iter().filter(|c| c.contains("enable --now")).count(), 3);
-        // 幂等：再次 init 不重复写 sink.yaml 备份、单元仍最新
+        assert!(commands.iter().any(|c| c.contains("enable --now agentcookie-sink.service")));
+        assert!(commands.iter().any(|c| c.contains("enable --now abx-watch.service")));
+        assert!(commands.iter().any(|c| c.contains("enable --now abx-node.service")));
+        // abw / skill 也一并安装
+        assert!(sys.exists(&home.path().join(".local/bin/abw")));
+        assert!(sys.get(&home.path().join(".agents/skills/agent-browser/SKILL.md")).is_some());
+
+        // 幂等：再次 init 不重复写配置或单元
         sys.commands.borrow_mut().clear();
         let second =
-            run_init_with(&loaded, &InitOptions::default(), &sys, &NoopDownloader, &|_| None)
-                .unwrap();
+            run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
         assert!(second.actions.iter().any(|a| a.contains("sink.yaml 已包含所需配置")));
         assert!(second.actions.iter().any(|a| a.contains("systemd 单元已是最新")));
     }
 
     #[test]
-    fn init_sink_only_skips_sink_yaml_and_agentcookie_unit() {
+    fn init_node_macos_defaults_to_cookie_source_over_node_network() {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
-        let sys = FakeSys::default();
+        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys);
-        let opts = InitOptions { role: Some("sink-only".into()), ..InitOptions::default() };
-        let summary = run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
-        assert_eq!(summary.role, "sink-only");
-        assert!(sys.get(&home.path().join(".config/agentcookie/sink.yaml")).is_none());
-        assert!(
-            sys.get(&home.path().join(".config/systemd/user").join(UNIT_AGENTCOOKIE_SINK))
-                .is_none()
+        seed_abw(&sys);
+        // 已有 source.yaml（含 old sink URL 与 shared_secret）应就地更新 url，保留 secret。
+        let source_path = home.path().join(".config/agentcookie/source.yaml");
+        sys.seed(
+            &source_path,
+            "sink:\n  url: \"http://10.37.52.33:9999\"\nsecurity:\n  shared_secret: \"keep-me\"\n",
         );
-        assert!(sys.get(&home.path().join(".config/systemd/user").join(UNIT_ABX_RELAY)).is_some());
-        assert!(sys.get(&home.path().join(".config/systemd/user").join(UNIT_ABX_WATCH)).is_some());
+
+        let mut opts = node_opts();
+        opts.node_id = Some("mac-1".into());
+        let summary = run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
+        assert_eq!(summary.role, "node");
+        let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
+        assert_eq!(config.node.id.as_deref(), Some("mac-1"));
+        assert_eq!(config.node.cookie_sync, abx_core::config::CookieSyncMode::Source);
+        assert_eq!(config.node.cookie_target, "hub");
+
+        let source_yaml = sys.get(&source_path).unwrap();
+        assert!(source_yaml.contains("url: \"http://127.0.0.1:9999\""), "{source_yaml}");
+        assert!(!source_yaml.contains("10.37.52.33"), "{source_yaml}");
+        assert!(source_yaml.contains("shared_secret: \"keep-me\""), "{source_yaml}");
+        assert!(
+            sys.list_dir(&home.path().join(".config/agentcookie"))
+                .unwrap()
+                .iter()
+                .any(|n| n.starts_with("source.yaml.bak."))
+        );
+
+        // node + source 两个 LaunchAgent
+        let node_plist = sys
+            .get(&home.path().join("Library/LaunchAgents").join("com.yinhangfeng.abx-node.plist"));
+        assert!(node_plist.is_some());
+        let plist_path = home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE);
+        let plist = sys.get(&plist_path).unwrap();
+        assert!(plist.contains("<string>--skip-local-storage</string>"));
+        assert!(plist.contains("agentcookie-v1.11.0"));
+        assert!(sys.get(&home.path().join(".config/agentcookie/sink.yaml")).is_none());
+        let commands = sys.commands.borrow().clone();
+        assert!(
+            commands.iter().any(|c| c.starts_with("launchctl bootstrap gui/501 ")),
+            "{commands:?}"
+        );
+        assert!(summary.warnings.iter().any(|w| w.contains("chrome://inspect/#remote-debugging")));
+    }
+
+    #[test]
+    fn init_node_macos_source_retries_launchctl_bootstrap_after_bootout_race() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys {
+            is_macos: true,
+            uid: Some(501),
+            launchctl_bootstrap_failures: Cell::new(1),
+            ..FakeSys::default()
+        };
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        let summary =
+            run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
+        let commands = sys.commands.borrow().clone();
+        let bootstraps =
+            commands.iter().filter(|c| c.starts_with("launchctl bootstrap gui/501 ")).count();
+        assert_eq!(bootstraps, 3, "{commands:?}");
+        assert!(
+            summary.actions.iter().any(|a| a.contains("已启动 com.yinhangfeng.agentcookie-source")),
+            "{:?}",
+            summary.actions
+        );
+        assert!(
+            !summary.warnings.iter().any(|w| w.contains("launchctl bootstrap 失败")),
+            "{:?}",
+            summary.warnings
+        );
+    }
+
+    #[test]
+    fn init_node_macos_supports_cookie_target_override() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        let mut opts = node_opts();
+        opts.cookie_sync = Some("source".into());
+        opts.cookie_target = Some("linux-sink".into());
+        run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
+        let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
+        assert_eq!(config.node.cookie_sync, abx_core::config::CookieSyncMode::Source);
+        assert_eq!(config.node.cookie_target, "linux-sink");
     }
 
     #[test]
@@ -1273,7 +1440,9 @@ mod tests {
         let loaded = loaded_in(home.path());
         let sys = FakeSys::default();
         seed_agentcookie(&loaded, &sys);
-        let opts = InitOptions { dry_run: true, ..InitOptions::default() };
+        seed_abw(&sys);
+        let mut opts = node_opts();
+        opts.dry_run = true;
         let before = sys.files.borrow().clone();
         let summary = run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
         assert!(
@@ -1287,12 +1456,11 @@ mod tests {
     fn init_sink_reports_manual_command_when_systemctl_fails() {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
-        let sys = FakeSys::default();
-        sys.fail_systemctl.set(true);
+        let sys = FakeSys { fail_systemctl: Cell::new(true), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
         let summary =
-            run_init_with(&loaded, &InitOptions::default(), &sys, &NoopDownloader, &|_| None)
-                .unwrap();
+            run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
         assert!(
             summary
                 .warnings
@@ -1309,12 +1477,14 @@ mod tests {
         let loaded = loaded_in(home.path());
         let sys = FakeSys::default();
         seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
         let sink_path = home.path().join(".config/agentcookie/sink.yaml");
-        sys.seed(&sink_path, "shared_secret: \"secret\"\n");
-        let _ = run_init_with(&loaded, &InitOptions::default(), &sys, &NoopDownloader, &|_| None)
-            .unwrap();
+        sys.seed(&sink_path, "listen:\n  addr: \"0.0.0.0:9998\"\nshared_secret: \"secret\"\n");
+        let _ = run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
         let merged = sys.get(&sink_path).unwrap();
         assert!(merged.contains("shared_secret: \"secret\""));
+        assert!(merged.contains("addr: \"127.0.0.1:9998\""), "{merged}");
+        assert!(!merged.contains("0.0.0.0:9998"), "{merged}");
         assert!(merged.contains("skip_chrome_sqlite: true"));
         assert!(merged.contains("live_cdp:"));
         let backups: Vec<String> = sys.list_dir(&home.path().join(".config/agentcookie")).unwrap();
@@ -1322,92 +1492,94 @@ mod tests {
     }
 
     #[test]
-    fn init_source_on_macos_generates_yaml_plist_skill_and_abw() {
+    fn init_hub_defaults_to_hostname_random_token_and_cookie_sink() {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
-        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
+        let sys =
+            FakeSys { hostname: Some("Yinhf's MacBook-Pro.local".into()), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys);
-        sys.seed(Path::new("/fake/bin/abw"), "binary");
-        let opts = InitOptions {
-            role: Some("source".into()),
-            dry_run: false,
-            sink_url: Some("http://10.37.52.33:9999".into()),
-            ..InitOptions::default()
-        };
+        seed_abw(&sys);
+        let opts = InitOptions { role: Some("hub".into()), ..InitOptions::default() };
         let summary = run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
-        assert_eq!(summary.role, "source");
-        let source_yaml = sys.get(&home.path().join(".config/agentcookie/source.yaml")).unwrap();
-        assert!(source_yaml.contains("url: \"http://10.37.52.33:9999\""));
-        assert!(source_yaml.contains("db_path:"));
-        let plist_path = home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE);
-        let plist = sys.get(&plist_path).unwrap();
-        assert!(plist.contains("<string>--skip-local-storage</string>"));
-        assert!(plist.contains("<key>RunAtLoad</key>"));
-        assert!(plist.contains("<key>SuccessfulExit</key>"));
-        assert!(plist.contains("<integer>10</integer>"));
-        assert!(plist.contains("agentcookie-source.log"));
-        assert!(plist.contains("agentcookie-v1.11.0"));
-        // launchctl bootstrap
-        let commands = sys.commands.borrow().clone();
+        let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
+        assert_eq!(config.node.id.as_deref(), Some("Yinhf-s-MacBook-Pro.local"));
+        assert_eq!(config.node.listen, "0.0.0.0:7940");
+        assert_eq!(config.node.network_token.len(), 64);
+        assert!(config.node.network_token.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(config.node.cookie_sync, abx_core::config::CookieSyncMode::Sink);
+        assert!(config.node.node_key.is_none(), "hub 不需要 node_key");
+        // 不再向终端打印 token，也不要求节点手工携带 token。
+        assert!(!summary.actions.iter().any(|a| a.contains(&config.node.network_token)));
         assert!(
-            commands.iter().any(|c| c.starts_with("launchctl bootstrap gui/501 ")),
-            "{commands:?}"
-        );
-        // abw 安装
-        assert!(sys.exists(&home.path().join(".local/bin/abw")));
-        // skill 安装
-        let skill_path = home.path().join(".agents/skills/agent-browser/SKILL.md");
-        let skill_text = sys.get(&skill_path).unwrap();
-        assert!(skill_text.contains("## abx 扩展"));
-        assert!(skill_text.contains("Bash(abw:*)"));
-        // 提醒 Chrome 远程调试
-        assert!(summary.warnings.iter().any(|w| w.contains("chrome://inspect/#remote-debugging")));
-    }
-
-    #[test]
-    fn init_source_retries_launchctl_bootstrap_after_bootout_race() {
-        let home = tempfile::tempdir().unwrap();
-        let loaded = loaded_in(home.path());
-        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
-        sys.launchctl_bootstrap_failures.set(1);
-        seed_agentcookie(&loaded, &sys);
-        let summary =
-            run_init_with(&loaded, &InitOptions::default(), &sys, &NoopDownloader, &|_| None)
-                .unwrap();
-        let commands = sys.commands.borrow().clone();
-        let bootstraps =
-            commands.iter().filter(|c| c.starts_with("launchctl bootstrap gui/501 ")).count();
-        assert_eq!(bootstraps, 2, "{commands:?}");
-        assert!(
-            summary.actions.iter().any(|a| a.contains("已启动 com.yinhangfeng.agentcookie-source")),
+            summary
+                .actions
+                .iter()
+                .any(|a| a.contains("abx init --as node --hub") && a.contains("abx hub approve")),
             "{:?}",
             summary.actions
         );
+    }
+
+    #[test]
+    fn init_hub_dry_run_does_not_generate_token_or_write_files() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys { hostname: Some("hub-host".into()), ..FakeSys::default() };
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        let opts =
+            InitOptions { role: Some("hub".into()), dry_run: true, ..InitOptions::default() };
+        let summary = run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
+        assert!(summary.dry_run);
+        assert!(sys.get(&loaded.paths.config_path).is_none());
         assert!(
-            !summary.warnings.iter().any(|w| w.contains("launchctl bootstrap 失败")),
+            summary.actions.iter().any(|a| a.contains("hub 将自动生成 32 字节随机网络 token")),
             "{:?}",
-            summary.warnings
+            summary.actions
         );
     }
 
     #[test]
-    fn init_source_without_sink_url_skips_source_yaml_with_warning() {
+    fn init_node_uses_hostname_id_and_generates_node_key_without_token() {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
-        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
+        let sys = FakeSys { hostname: Some("my-linux".into()), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys);
-        let summary =
-            run_init_with(&loaded, &InitOptions::default(), &sys, &NoopDownloader, &|_| None)
-                .unwrap();
-        assert_eq!(summary.role, "source");
-        assert!(sys.get(&home.path().join(".config/agentcookie/source.yaml")).is_none());
-        assert!(summary.warnings.iter().any(|w| w.contains("--sink-url")));
-        // 未找到同目录 abw 时给出警告而不是失败
-        assert!(summary.warnings.iter().any(|w| w.contains("abw")));
-        // plist 仍然写入
-        assert!(
-            sys.get(&home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE)).is_some()
+        seed_abw(&sys);
+        run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
+        let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
+        assert_eq!(config.node.id.as_deref(), Some("my-linux"));
+        assert_eq!(config.node.listen, "127.0.0.1:7940");
+        assert!(config.node.network_token.is_empty(), "新节点不应要求手工 token");
+        let key = config.node.node_key.as_deref().unwrap_or_default();
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn init_hub_clears_stale_node_key_and_upstream_hub() {
+        let home = tempfile::tempdir().unwrap();
+        let mut loaded = loaded_in(home.path());
+        loaded.config.node.network_token = "old-token".into();
+        let sys = FakeSys::default();
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        sys.seed(
+            &loaded.paths.config_path,
+            "[watch]\ninterval_ms = 4000\n\n[node]\nid = \"old\"\nhub = \"10.0.0.1:7940\"\nnetwork_token = \"old-token\"\nnode_key = \"deadbeef\"\n",
         );
+        let opts = InitOptions {
+            role: Some("hub".into()),
+            node_id: Some("hub-1".into()),
+            ..InitOptions::default()
+        };
+        run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
+        let hub_cfg = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
+        assert_eq!(hub_cfg.watch.interval_ms, 4000);
+        assert_eq!(hub_cfg.node.id.as_deref(), Some("hub-1"));
+        assert!(hub_cfg.node.hub.is_none(), "hub 角色不应保留上游 hub");
+        assert!(hub_cfg.node.node_key.is_none(), "hub 角色不应保留 node_key");
+        assert_eq!(hub_cfg.node.network_token, "old-token", "hub 重跑应保留已有 token");
     }
 
     #[test]
@@ -1416,39 +1588,34 @@ mod tests {
         let loaded = loaded_in(home.path());
         let sys = FakeSys { uid: Some(501), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys);
-        // 预置旧官方 skill 备份（init 会安装托管 skill，uninstall 应恢复备份）
+        seed_abw(&sys);
         let skill_path = home.path().join(".agents/skills/agent-browser/SKILL.md");
         sys.seed(&skill_path.with_file_name("SKILL.md.bak.1"), "OLD OFFICIAL SKILL");
-        // 预置用户自有配置（无标记）
         let user_cfg = home.path().join(".config/agentcookie/custom.yaml");
         sys.seed(&user_cfg, "mine: true\n");
-        let _ = run_init_with(&loaded, &InitOptions::default(), &sys, &NoopDownloader, &|_| None)
-            .unwrap();
+        let _ = run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
         sys.commands.borrow_mut().clear();
 
         let summary = run_uninstall(&loaded, false, &sys).unwrap();
         assert_eq!(summary.role, "uninstall");
-        assert!(
-            sys.get(&home.path().join(".config/systemd/user").join(UNIT_AGENTCOOKIE_SINK))
-                .is_none()
-        );
-        assert!(sys.get(&home.path().join(".config/systemd/user").join(UNIT_ABX_RELAY)).is_none());
-        assert!(sys.get(&home.path().join(".config/systemd/user").join(UNIT_ABX_WATCH)).is_none());
+        for unit in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_WATCH, UNIT_ABX_NODE] {
+            assert!(
+                sys.get(&home.path().join(".config/systemd/user").join(unit)).is_none(),
+                "{unit} 应被删除"
+            );
+        }
         assert!(sys.get(&loaded.paths.config_path).is_none());
         assert!(sys.get(&home.path().join(".config/agentcookie/sink.yaml")).is_none());
-        // skill 恢复为旧内容
         assert_eq!(sys.get(&skill_path).as_deref(), Some("OLD OFFICIAL SKILL"));
-        // 用户自有配置保留
         assert!(sys.exists(&user_cfg));
-        // 数据目录保留
         assert!(sys.exists(&agentcookie::managed_binary_path(&loaded.paths)));
         let commands = sys.commands.borrow().clone();
         assert!(commands.iter().any(|c| c.starts_with("systemctl --user disable --now")));
-        // dry-run 不改文件
+
         let sys2 = FakeSys { uid: Some(501), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys2);
-        let _ = run_init_with(&loaded, &InitOptions::default(), &sys2, &NoopDownloader, &|_| None)
-            .unwrap();
+        seed_abw(&sys2);
+        let _ = run_init_with(&loaded, &node_opts(), &sys2, &NoopDownloader, &|_| None).unwrap();
         let dry = run_uninstall(&loaded, true, &sys2).unwrap();
         assert!(dry.dry_run);
         assert!(sys2.exists(&home.path().join(".config/systemd/user").join(UNIT_ABX_WATCH)));
@@ -1467,158 +1634,13 @@ mod tests {
     }
 
     #[test]
-    fn init_node_role_writes_config_unit_and_skips_agentcookie() {
-        let home = tempfile::TempDir::new().unwrap();
-        let loaded = LoadedConfig {
-            config: Config::default(),
-            paths: Paths::resolve(home.path(), |_| None),
-            rules: DomainRules::default(),
-            max_cookies: 3000,
-        };
-        let sys = FakeSys { is_macos: false, uid: Some(501), ..FakeSys::default() };
-        let opts = InitOptions {
-            role: Some("node".into()),
-            node_id: Some("mac-1".into()),
-            listen: Some("0.0.0.0:7940".into()),
-            hub: Some("10.66.0.5:7940".into()),
-            token: Some("secret".into()),
-            ..InitOptions::default()
-        };
-        let summary = run_init_with(&loaded, &opts, &sys, &CurlDownloader, &|_| None).unwrap();
-        assert_eq!(summary.role, "node");
-        let config_text = sys.get(&loaded.paths.config_path).unwrap();
-        let config = Config::parse(&config_text).unwrap();
-        assert_eq!(config.node.id.as_deref(), Some("mac-1"));
-        assert_eq!(config.node.hub.as_deref(), Some("10.66.0.5:7940"));
-        assert_eq!(config.node.token, "secret");
-        assert_eq!(config.node.node_key.as_deref().map(str::len), Some(64));
-        let unit = sys.get(&home.path().join(".config/systemd/user/abx-node.service")).unwrap();
-        assert!(unit.contains("ExecStart="), "{unit}");
-        assert!(unit.contains(" node\n"), "{unit}");
-        // node 角色不下载 agentcookie
-        assert!(sys.commands.borrow().iter().all(|c| !c.contains("agentcookie")));
-    }
-
-    #[test]
-    fn init_node_macos_creates_log_dir_and_clears_stale_hub_on_hub_role() {
-        let home = tempfile::TempDir::new().unwrap();
-        let loaded = LoadedConfig {
-            config: Config::default(),
-            paths: Paths::resolve(home.path(), |_| None),
-            rules: DomainRules::default(),
-            max_cookies: 3000,
-        };
-        // 旧配置：无管理标记，且已有上游 hub。
-        let old_cfg =
-            "[watch]\ninterval_ms = 4000\n\n[node]\nhub = \"10.0.0.1:7940\"\ntoken = \"old\"\n";
-        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
-        sys.seed(&loaded.paths.config_path, old_cfg);
-        let opts = InitOptions {
-            role: Some("node".into()),
-            node_id: Some("mac-1".into()),
-            hub: Some("10.66.0.5:7940".into()),
-            token: Some("secret".into()),
-            ..InitOptions::default()
-        };
-        run_init_with(&loaded, &opts, &sys, &CurlDownloader, &|_| None).unwrap();
-        let config_text = sys.get(&loaded.paths.config_path).unwrap();
-        assert!(config_text.starts_with(MANAGED_MARKER), "{config_text}");
-        let config = Config::parse(&config_text).unwrap();
-        assert_eq!(config.watch.interval_ms, 4000);
-        assert_eq!(config.node.hub.as_deref(), Some("10.66.0.5:7940"));
-        // macOS 安装 node LaunchAgent 前应创建 ~/.abx 日志目录。
-        assert!(
-            sys.created_dirs.borrow().iter().any(|dir| dir == &home.path().join(".abx")),
-            "应创建 ~/.abx: {:?}",
-            sys.created_dirs.borrow()
-        );
-
-        // 切换为 hub 角色：清空旧的上游 hub。
-        let sys2 = FakeSys { is_macos: false, uid: Some(501), ..FakeSys::default() };
-        sys2.seed(&loaded.paths.config_path, &config_text);
-        let hub_opts = InitOptions {
-            role: Some("hub".into()),
-            node_id: Some("hub-1".into()),
-            token: Some("secret".into()),
-            ..InitOptions::default()
-        };
-        run_init_with(&loaded, &hub_opts, &sys2, &CurlDownloader, &|_| None).unwrap();
-        let hub_cfg = Config::parse(&sys2.get(&loaded.paths.config_path).unwrap()).unwrap();
-        assert_eq!(hub_cfg.node.id.as_deref(), Some("hub-1"));
-        assert!(hub_cfg.node.hub.is_none(), "hub 角色不应保留上游 hub");
-    }
-
-    #[test]
-    fn init_hub_defaults_to_hostname_random_token_and_all_interfaces() {
+    fn init_rejects_invalid_cookie_sync_role() {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
-        let sys = FakeSys {
-            is_macos: true,
-            uid: Some(501),
-            hostname: Some("Yinhf's MacBook-Pro.local".into()),
-            ..FakeSys::default()
-        };
-        let opts = InitOptions { role: Some("hub".into()), ..InitOptions::default() };
-        let summary = run_init_with(&loaded, &opts, &sys, &CurlDownloader, &|_| None).unwrap();
-        let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
-        assert_eq!(config.node.id.as_deref(), Some("Yinhf-s-MacBook-Pro.local"));
-        assert_eq!(config.node.listen, "0.0.0.0:7940");
-        assert_eq!(config.node.token.len(), 64);
-        assert!(config.node.token.bytes().all(|b| b.is_ascii_hexdigit()), "{}", config.node.token);
-        assert!(
-            summary
-                .actions
-                .iter()
-                .any(|a| a.contains(&format!("已自动生成共享 token: {}", config.node.token))),
-            "{:?}",
-            summary.actions
-        );
-        assert!(
-            summary.actions.iter().any(|a| a.contains("abx init --as node --hub <本机IP>:7940")),
-            "{:?}",
-            summary.actions
-        );
-    }
-
-    #[test]
-    fn init_hub_dry_run_plans_defaults_without_writing_or_generating_token() {
-        let home = tempfile::tempdir().unwrap();
-        let loaded = loaded_in(home.path());
-        let sys = FakeSys { hostname: Some("hub-host".into()), ..FakeSys::default() };
-        let opts =
-            InitOptions { role: Some("hub".into()), dry_run: true, ..InitOptions::default() };
-        let summary = run_init_with(&loaded, &opts, &sys, &CurlDownloader, &|_| None).unwrap();
-        assert!(summary.dry_run);
-        assert!(sys.get(&loaded.paths.config_path).is_none());
-        assert!(
-            summary.actions.iter().any(|a| a.contains("将自动生成 32 字节随机共享 token")),
-            "{:?}",
-            summary.actions
-        );
-        assert!(
-            !summary.actions.iter().any(|a| a.contains("已自动生成共享 token")),
-            "{:?}",
-            summary.actions
-        );
-    }
-
-    #[test]
-    fn init_node_uses_hostname_id_and_generates_node_key_without_token() {
-        let home = tempfile::tempdir().unwrap();
-        let loaded = loaded_in(home.path());
-        let sys = FakeSys { hostname: Some("my-mac".into()), ..FakeSys::default() };
-        let opts = InitOptions {
-            role: Some("node".into()),
-            hub: Some("10.66.0.5:7940".into()),
-            ..InitOptions::default()
-        };
-        run_init_with(&loaded, &opts, &sys, &CurlDownloader, &|_| None).unwrap();
-        let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
-        assert_eq!(config.node.id.as_deref(), Some("my-mac"));
-        assert_eq!(config.node.listen, "127.0.0.1:7940");
-        assert!(config.node.token.is_empty(), "新节点不应要求手工 token");
-        let key = config.node.node_key.as_deref().unwrap_or_default();
-        assert_eq!(key.len(), 64);
-        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        let sys = FakeSys::default();
+        let mut opts = node_opts();
+        opts.cookie_sync = Some("bogus".into());
+        let err = run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap_err();
+        assert!(err.to_string().contains("无效的 cookie 同步角色"), "{err:#}");
     }
 }

@@ -168,7 +168,7 @@ pub fn persist_node_token(path: &Path, token: &str) -> Result<()> {
     };
     let mut config =
         Config::parse(&existing).map_err(|e| anyhow!("{e}（文件: {}）", path.display()))?;
-    config.node.token = token.to_string();
+    config.node.network_token = token.to_string();
     let merged = merge_node_config(&existing, &config.node);
     RealSystem.write_file(path, &merged, 0o600)
 }
@@ -193,7 +193,7 @@ pub fn rotate_node_token(path: &Path) -> Result<bool> {
     };
     let mut config =
         Config::parse(&text).map_err(|e| anyhow!("{e}（文件: {}）", path.display()))?;
-    if config.node.token.trim().is_empty() {
+    if config.node.network_token.trim().is_empty() {
         return Ok(false);
     }
     let mut bytes = [0u8; 32];
@@ -203,7 +203,7 @@ pub fn rotate_node_token(path: &Path) -> Result<bool> {
         use std::fmt::Write as _;
         let _ = write!(&mut token, "{byte:02x}");
     }
-    config.node.token = token;
+    config.node.network_token = token;
     let merged = merge_node_config(&text, &config.node);
     RealSystem.write_file(path, &merged, 0o600)?;
     Ok(true)
@@ -221,7 +221,6 @@ mod tests {
         assert_eq!(loaded.state_path(), home.path().join(".cache/abx/state.json"));
         assert_eq!(loaded.sidecar_db(), home.path().join(".agentcookie/cookies-plain.db"));
         assert_eq!(loaded.max_cookies, 3000);
-        assert_eq!(loaded.config.relay.listen, "127.0.0.1:9999");
     }
 
     #[test]

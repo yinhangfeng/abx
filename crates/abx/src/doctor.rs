@@ -1,6 +1,5 @@
 //! `abx doctor`：逐项检查环境、文件、常驻服务与隧道状态（单项失败不 panic）。
 
-use abx_core::parse_host_port;
 use serde::Serialize;
 
 use crate::agent_browser::AgentBrowser;
@@ -8,13 +7,14 @@ use crate::agentcookie::resolve_binary;
 use crate::config::LoadedConfig;
 use crate::inject::read_state_cookies;
 use crate::registry::RegistryStore;
-use crate::remote::{pid_path, process_alive, status_from_text};
 use crate::skill::{DEFAULT_SKILL_NAME, EXTENSION_HEADING, skill_file_path};
 use crate::sync::read_sidecar;
 use crate::system::System;
 use crate::templates::{
-    LAUNCH_AGENT_FILE, LAUNCH_AGENT_HUB_FILE, LAUNCH_AGENT_LABEL, PLIST_MARKER, UNIT_ABX_HUB,
-    UNIT_ABX_RELAY, UNIT_ABX_WATCH, UNIT_AGENTCOOKIE_SINK,
+    LAUNCH_AGENT_FILE, LAUNCH_AGENT_HUB_FILE, LAUNCH_AGENT_HUB_LABEL, LAUNCH_AGENT_LABEL,
+    LAUNCH_AGENT_NODE_FILE, LAUNCH_AGENT_NODE_LABEL, LAUNCH_AGENT_SINK_FILE,
+    LAUNCH_AGENT_SINK_LABEL, LAUNCH_AGENT_WATCH_FILE, LAUNCH_AGENT_WATCH_LABEL, PLIST_MARKER,
+    UNIT_ABX_HUB, UNIT_ABX_NODE, UNIT_ABX_WATCH, UNIT_AGENTCOOKIE_SINK,
 };
 
 /// 单项检查状态。
@@ -193,62 +193,71 @@ fn check_registry(loaded: &LoadedConfig, report: &mut DoctorReport) {
 }
 
 fn check_macos_launch_agent(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
-    let plist = loaded.paths.home.join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE);
-    match sys.read_to_string(&plist) {
-        Ok(Some(text)) => {
-            if !text.contains(PLIST_MARKER) {
+    let dir = loaded.paths.home.join("Library/LaunchAgents");
+    let services = [
+        (LAUNCH_AGENT_FILE, LAUNCH_AGENT_LABEL),
+        (LAUNCH_AGENT_SINK_FILE, LAUNCH_AGENT_SINK_LABEL),
+        (LAUNCH_AGENT_WATCH_FILE, LAUNCH_AGENT_WATCH_LABEL),
+        (LAUNCH_AGENT_HUB_FILE, LAUNCH_AGENT_HUB_LABEL),
+        (LAUNCH_AGENT_NODE_FILE, LAUNCH_AGENT_NODE_LABEL),
+    ];
+    let domain = format!("gui/{}", sys.uid().unwrap_or(501));
+    let mut found = 0_usize;
+    let mut loaded_count = 0_usize;
+    let mut summaries = Vec::new();
+    for (file, label) in services {
+        let plist = dir.join(file);
+        match sys.read_to_string(&plist) {
+            Ok(Some(text)) => {
+                if !text.contains(PLIST_MARKER) {
+                    summaries.push(format!("{label}=非 abx 生成"));
+                    continue;
+                }
+                found += 1;
+                let target = format!("{domain}/{label}");
+                match sys.run("launchctl", &["print", &target]) {
+                    Ok(out) if out.success => {
+                        loaded_count += 1;
+                        summaries.push(format!("{label}=loaded"));
+                    }
+                    Ok(out) => summaries.push(format!("{label}=not-loaded({})", out.stderr.trim())),
+                    Err(err) => {
+                        report.push(
+                            "service",
+                            CheckStatus::Warn,
+                            format!("无法执行 launchctl：{err:#}"),
+                        );
+                        return;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
                 report.push(
                     "service",
                     CheckStatus::Warn,
-                    format!("LaunchAgent 非 abx 生成：{}", plist.display()),
+                    format!("读取 LaunchAgent 失败：{err:#}"),
                 );
                 return;
             }
-            let domain = format!("gui/{}", sys.uid().unwrap_or(501));
-            let target = format!("{domain}/{LAUNCH_AGENT_LABEL}");
-            match sys.run("launchctl", &["print", &target]) {
-                Ok(out) if out.success => {
-                    report.push(
-                        "service",
-                        CheckStatus::Ok,
-                        format!("LaunchAgent 已加载（{target}）"),
-                    );
-                }
-                Ok(out) => report.push(
-                    "service",
-                    CheckStatus::Warn,
-                    format!("LaunchAgent 未加载（{target}）：{}", out.stderr.trim()),
-                ),
-                Err(err) => report.push(
-                    "service",
-                    CheckStatus::Warn,
-                    format!("无法执行 launchctl：{err:#}"),
-                ),
-            }
         }
-        Ok(None) => report.push(
-            "service",
-            CheckStatus::Warn,
-            "未找到 LaunchAgent（运行 abx init --as source）",
-        ),
-        Err(err) => {
-            report.push("service", CheckStatus::Warn, format!("读取 LaunchAgent 失败：{err:#}"));
-        }
+    }
+    if found == 0 {
+        report.push("service", CheckStatus::Warn, "未找到 LaunchAgent（运行 abx init）");
+    } else {
+        let status = if loaded_count == found { CheckStatus::Ok } else { CheckStatus::Warn };
+        report.push("service", status, summaries.join(", "));
     }
 }
 
 fn check_linux_units(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
     let home = loaded.paths.home.as_path();
     let units_dir = home.join(".config/systemd/user");
-    let units = [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_RELAY, UNIT_ABX_WATCH];
+    let units = [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_WATCH, UNIT_ABX_HUB, UNIT_ABX_NODE];
     let existing: Vec<&str> =
         units.iter().copied().filter(|u| sys.exists(&units_dir.join(u))).collect();
     if existing.is_empty() {
-        report.push(
-            "service",
-            CheckStatus::Warn,
-            "未找到 systemd user 单元（运行 abx init --as sink）",
-        );
+        report.push("service", CheckStatus::Warn, "未找到 systemd user 单元（运行 abx init）");
     } else {
         let mut active = 0_usize;
         let mut summaries = Vec::new();
@@ -278,29 +287,6 @@ fn check_linux_units(loaded: &LoadedConfig, sys: &dyn System, report: &mut Docto
     }
 }
 
-fn check_linux_services(
-    loaded: &LoadedConfig,
-    sys: &dyn System,
-    probe: &dyn Fn(u16) -> bool,
-    report: &mut DoctorReport,
-) {
-    check_linux_units(loaded, sys, report);
-    let port = parse_host_port(&loaded.config.relay.listen).map_or(9999, |addr| addr.port);
-    if sys.exists(&loaded.paths.config_path)
-        || sys.exists(&loaded.paths.home.join(".config/systemd/user").join(UNIT_AGENTCOOKIE_SINK))
-    {
-        if probe(port) {
-            report.push("port", CheckStatus::Ok, format!("127.0.0.1:{port} 可连"));
-        } else {
-            report.push(
-                "port",
-                CheckStatus::Warn,
-                format!("127.0.0.1:{port} 不可连（sink/relay 未运行或监听其他地址）"),
-            );
-        }
-    }
-}
-
 fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
     let node = &loaded.config.node;
     let has_id = node.id.as_deref().is_some_and(|v| !v.trim().is_empty());
@@ -313,13 +299,13 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
         );
         return;
     }
-    let has_token = !node.token.trim().is_empty();
+    let has_token = !node.network_token.trim().is_empty();
     let has_node_key = node.node_key.as_deref().is_some_and(|v| !v.trim().is_empty());
     if !has_token && !has_node_key {
         report.push(
             "node",
             CheckStatus::Warn,
-            "节点网络缺少凭据（请执行 abx init --as node 自动生成 node_key，或配置 [node].token）",
+            "节点网络缺少凭据（请执行 abx init --as node --hub ... 自动生成 node_key）",
         );
         return;
     }
@@ -346,44 +332,16 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
         "node",
         CheckStatus::Ok,
         format!(
-            "id={} listen={} hub={} token={} node_key={}",
+            "id={} listen={} hub={} token={} node_key={} cookie_sync={} cookie_target={}",
             node.id.as_deref().unwrap_or("-"),
             node.listen,
             node.hub.as_deref().unwrap_or("-（hub 自身）"),
             if has_token { "已配置" } else { "未配置" },
-            if has_node_key { "已配置" } else { "未配置" }
+            if has_node_key { "已配置" } else { "未配置" },
+            node.cookie_sync.as_str(),
+            node.cookie_target
         ),
     );
-}
-
-fn check_remote(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
-    let port = if loaded.config.remote.port == 0 {
-        abx_core::config::DEFAULT_REMOTE_PORT
-    } else {
-        loaded.config.remote.port
-    };
-    let pid_text = sys.read_to_string(&pid_path(&loaded.paths.cache_dir, port)).ok().flatten();
-    let status = status_from_text(
-        pid_text.as_deref(),
-        port,
-        &loaded.paths.cache_dir,
-        loaded.config.remote.host.as_deref(),
-        &process_alive,
-    );
-    if status.running {
-        let host = status.host.as_deref().unwrap_or("?");
-        report.push(
-            "remote",
-            CheckStatus::Ok,
-            format!("运行中：pid={} host={host} port={port}", status.pid.unwrap_or(0)),
-        );
-    } else {
-        report.push(
-            "remote",
-            CheckStatus::Warn,
-            format!("未运行（端口 {port}；可运行 abx remote up --host <ssh-host>）"),
-        );
-    }
 }
 
 fn check_skill(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
@@ -410,7 +368,6 @@ pub fn run_doctor_with(
     loaded: &LoadedConfig,
     load_error: Option<&str>,
     sys: &dyn System,
-    probe: &dyn Fn(u16) -> bool,
 ) -> DoctorReport {
     let mut report = DoctorReport { checks: Vec::new() };
     check_config(loaded, load_error, sys, &mut report);
@@ -422,10 +379,9 @@ pub fn run_doctor_with(
     if sys.is_macos() {
         check_macos_launch_agent(loaded, sys, &mut report);
     } else {
-        check_linux_services(loaded, sys, probe, &mut report);
+        check_linux_units(loaded, sys, &mut report);
     }
     check_node(loaded, sys, &mut report);
-    check_remote(loaded, sys, &mut report);
     check_skill(loaded, sys, &mut report);
     report
 }
@@ -506,7 +462,7 @@ mod tests {
             outputs: RefCell::new(BTreeMap::new()),
             is_macos: false,
         };
-        let report = run_doctor_with(&loaded, None, &sys, &|_| false);
+        let report = run_doctor_with(&loaded, None, &sys);
         let names: Vec<&str> = report.checks.iter().map(|c| c.name.as_str()).collect();
         for expected in [
             "config",
@@ -516,7 +472,7 @@ mod tests {
             "state",
             "registry",
             "service",
-            "remote",
+            "node",
             "skill",
         ] {
             assert!(names.contains(&expected), "missing {expected}: {names:?}");
@@ -548,24 +504,24 @@ mod tests {
         );
         let sys =
             FakeSys { files: RefCell::new(files), outputs: RefCell::new(outputs), is_macos: true };
-        let report = run_doctor_with(&loaded, None, &sys, &|_| false);
+        let report = run_doctor_with(&loaded, None, &sys);
         let service = report.checks.iter().find(|c| c.name == "service").unwrap();
         assert_eq!(service.status, CheckStatus::Ok, "{}", service.detail);
     }
 
     #[test]
-    fn doctor_linux_units_active_ok_and_port_probe() {
+    fn doctor_linux_units_active_ok() {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded(home.path());
         let mut files = BTreeMap::new();
-        for unit in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_RELAY, UNIT_ABX_WATCH] {
+        for unit in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_WATCH] {
             files.insert(
                 home.path().join(".config/systemd/user").join(unit),
                 "# managed by abx\n".into(),
             );
         }
         let mut outputs = BTreeMap::new();
-        for unit in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_RELAY, UNIT_ABX_WATCH] {
+        for unit in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_WATCH] {
             outputs.insert(
                 format!("systemctl --user is-active {unit}"),
                 CommandOutput {
@@ -578,11 +534,10 @@ mod tests {
         }
         let sys =
             FakeSys { files: RefCell::new(files), outputs: RefCell::new(outputs), is_macos: false };
-        let report = run_doctor_with(&loaded, None, &sys, &|port| port == 9999);
+        let report = run_doctor_with(&loaded, None, &sys);
         let service = report.checks.iter().find(|c| c.name == "service").unwrap();
         assert_eq!(service.status, CheckStatus::Ok, "{}", service.detail);
-        let port = report.checks.iter().find(|c| c.name == "port").unwrap();
-        assert_eq!(port.status, CheckStatus::Ok, "{}", port.detail);
+        assert!(report.checks.iter().all(|c| c.name != "remote" && c.name != "port"));
     }
 
     #[test]
@@ -590,13 +545,13 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut loaded = loaded(home.path());
         loaded.config.node.id = Some("mac-1".into());
-        loaded.config.node.token = "secret".into();
+        loaded.config.node.network_token = "secret".into();
         let sys = FakeSys {
             files: RefCell::new(BTreeMap::new()),
             outputs: RefCell::new(BTreeMap::new()),
             is_macos: false,
         };
-        let report = run_doctor_with(&loaded, None, &sys, &|_| false);
+        let report = run_doctor_with(&loaded, None, &sys);
         let node = report.checks.iter().find(|c| c.name == "node").unwrap();
         assert_eq!(node.status, CheckStatus::Warn, "{}", node.detail);
         assert!(node.detail.contains("缺少 [node].hub"), "{}", node.detail);
@@ -605,7 +560,7 @@ mod tests {
             home.path().join(".config/systemd/user").join(UNIT_ABX_HUB),
             "# managed by abx\n".into(),
         );
-        let report = run_doctor_with(&loaded, None, &sys, &|_| false);
+        let report = run_doctor_with(&loaded, None, &sys);
         let node = report.checks.iter().find(|c| c.name == "node").unwrap();
         assert_eq!(node.status, CheckStatus::Ok, "{}", node.detail);
     }

@@ -1,4 +1,4 @@
-//! `abx status`：汇总 state / sidecar / 注册表 / 最近一次 watch 注入 / 远端隧道 / skill 状态。
+//! `abx status`：汇总 state / sidecar / 注册表 / 最近一次 watch 注入 / skill / 节点网络状态。
 
 use std::path::{Path, PathBuf};
 
@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::config::LoadedConfig;
 use crate::inject::read_state_cookies;
 use crate::registry::RegistryStore;
-use crate::remote::{RemoteStatus, pid_path, process_alive, status_from_text};
 use crate::skill::{DEFAULT_SKILL_NAME, EXTENSION_HEADING, skill_file_path};
 use crate::sync::{read_sidecar, unix_now, write_atomic};
 use crate::system::System;
@@ -100,10 +99,14 @@ pub struct NodeStatus {
     pub listen: String,
     /// 上游 hub 地址。
     pub hub: Option<String>,
-    /// 是否配置了共享 token（只报告布尔值，不泄露 token）。
-    pub has_token: bool,
+    /// 是否已获取节点网络 token（只报告布尔值，不泄露 token）。
+    pub has_network_token: bool,
     /// 是否已生成 `node_key`（等待审批/自动申请加入的节点身份）。
     pub has_node_key: bool,
+    /// cookie 同步角色。
+    pub cookie_sync: abx_core::config::CookieSyncMode,
+    /// cookie source 的目标节点 id。
+    pub cookie_target: String,
 }
 
 /// `abx status` 汇总结果。
@@ -118,8 +121,6 @@ pub struct StatusReport {
     pub registry: RegistryStatus,
     /// 最近一次 watch 注入。
     pub last_inject: Option<WatchState>,
-    /// 远端隧道状态。
-    pub remote: RemoteStatus,
     /// skill 状态。
     pub skill: SkillStatus,
     /// 节点网络配置。
@@ -161,20 +162,6 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
         },
     );
 
-    let port = if loaded.config.remote.port == 0 {
-        abx_core::config::DEFAULT_REMOTE_PORT
-    } else {
-        loaded.config.remote.port
-    };
-    let pid_text = sys.read_to_string(&pid_path(&loaded.paths.cache_dir, port)).ok().flatten();
-    let remote = status_from_text(
-        pid_text.as_deref(),
-        port,
-        &loaded.paths.cache_dir,
-        loaded.config.remote.host.as_deref(),
-        &process_alive,
-    );
-
     let skill_path = skill_file_path(loaded, DEFAULT_SKILL_NAME);
     let skill_installed = sys
         .read_to_string(&skill_path)
@@ -187,7 +174,6 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
         sidecar,
         registry,
         last_inject: read_watch_state(&loaded.paths.cache_dir),
-        remote,
         skill: SkillStatus {
             name: DEFAULT_SKILL_NAME.to_string(),
             path: skill_path,
@@ -197,13 +183,15 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
             id: loaded.config.node.id.clone(),
             listen: loaded.config.node.listen.clone(),
             hub: loaded.config.node.hub.clone(),
-            has_token: !loaded.config.node.token.trim().is_empty(),
+            has_network_token: !loaded.config.node.network_token.trim().is_empty(),
             has_node_key: loaded
                 .config
                 .node
                 .node_key
                 .as_deref()
                 .is_some_and(|v| !v.trim().is_empty()),
+            cookie_sync: loaded.config.node.cookie_sync,
+            cookie_target: loaded.config.node.cookie_target.clone(),
         },
     }
 }
@@ -230,12 +218,9 @@ mod tests {
         assert_eq!(report.registry.entries, 0);
         assert_eq!(report.registry.active_managed, 0);
         assert!(report.last_inject.is_none());
-        assert!(!report.remote.running);
-        assert_eq!(report.remote.port, 9222);
         assert!(!report.skill.installed);
         let json = serde_json::to_value(&report).unwrap();
         assert!(json["state"]["exists"].is_boolean());
-        assert!(json["remote"]["running"].is_boolean());
         assert!(json["skill"]["installed"].is_boolean());
     }
 

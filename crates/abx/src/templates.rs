@@ -22,10 +22,16 @@ pub const LAUNCH_AGENT_HUB_FILE: &str = "com.yinhangfeng.abx-hub.plist";
 pub const LAUNCH_AGENT_NODE_LABEL: &str = "com.yinhangfeng.abx-node";
 /// node 网络 node 角色的 `LaunchAgent` 文件名。
 pub const LAUNCH_AGENT_NODE_FILE: &str = "com.yinhangfeng.abx-node.plist";
+/// cookie sink 的 `LaunchAgent` label。
+pub const LAUNCH_AGENT_SINK_LABEL: &str = "com.yinhangfeng.abx-sink";
+/// cookie sink 的 `LaunchAgent` 文件名。
+pub const LAUNCH_AGENT_SINK_FILE: &str = "com.yinhangfeng.abx-sink.plist";
+/// watch 的 `LaunchAgent` label。
+pub const LAUNCH_AGENT_WATCH_LABEL: &str = "com.yinhangfeng.abx-watch";
+/// watch 的 `LaunchAgent` 文件名。
+pub const LAUNCH_AGENT_WATCH_FILE: &str = "com.yinhangfeng.abx-watch.plist";
 /// systemd 单元名：agentcookie sink。
 pub const UNIT_AGENTCOOKIE_SINK: &str = "agentcookie-sink.service";
-/// systemd 单元名：abx relay。
-pub const UNIT_ABX_RELAY: &str = "abx-relay.service";
 /// systemd 单元名：abx watch。
 pub const UNIT_ABX_WATCH: &str = "abx-watch.service";
 /// systemd 单元名：abx hub。
@@ -52,12 +58,8 @@ pub fn default_config_toml() -> String {
 [watch]\n\
 interval_ms = 5000\n\
 \n\
-[relay]\n\
-listen = \"127.0.0.1:9999\"\n\
-target = \"127.0.0.1:9998\"\n\
-\n\
 [remote]\n\
-# host = \"n37\"\n\
+# 远程 Chrome 调试默认端口（abw --remote / --node 未指定端口时使用）\n\
 port = 9222\n\
 \n\
 [cookie]\n\
@@ -71,12 +73,16 @@ listen = \"{listen}\"\n\
 # advertise = \"192.168.1.10:7940\"\n\
 # 上游 hub 地址（abx node / abw --node / abx connect 使用）\n\
 # hub = \"10.66.0.5:7940\"\n\
-# 节点私钥（abx init --as node 自动生成，用于向 hub 申请加入；可用 ABX_NODE_KEY 覆盖）\n\
+# 节点私钥（abx init 自动生成，用于向 hub 申请加入）\n\
 # node_key = \"自动生成\"\n\
-# 共享 token（通过 hub 审批后自动下发写入，通常无需手工填写）\n\
-# 除 remote.port 外额外允许经节点网络转发的本地目标端口（默认只允许 remote.port）\n\
-# allowed_ports = [9223]\n\
-token = \"\"\n",
+# 节点网络令牌（hub 审批后自动下发写回，无需手工填写）\n\
+network_token = \"\"\n\
+# cookie 同步角色：source / sink / off（abx init 按平台自动配置）\n\
+# cookie_sync = \"source\"\n\
+# source 的转发目标节点 id；hub 表示 hub 自身\n\
+cookie_target = \"hub\"\n\
+# 除 remote.port 与 cookie sink 端口外额外允许转发的本地目标端口\n\
+# allowed_ports = [9223]\n",
         listen = abx_core::config::DEFAULT_NODE_LISTEN,
     )
 }
@@ -102,7 +108,9 @@ pub fn merge_node_config(existing: &str, node: &NodeConfig) -> String {
     if let Some(key) = node.node_key.as_deref().filter(|v| !v.trim().is_empty()) {
         let _ = writeln!(section, "node_key = {}", toml_string(key));
     }
-    let _ = writeln!(section, "token = {}", toml_string(&node.token));
+    let _ = writeln!(section, "network_token = {}", toml_string(&node.network_token));
+    let _ = writeln!(section, "cookie_sync = {}", toml_string(node.cookie_sync.as_str()));
+    let _ = writeln!(section, "cookie_target = {}", toml_string(node.cookie_target.trim()));
 
     let lines: Vec<&str> = existing.split_inclusive('\n').collect();
     let start = lines.iter().position(|line| is_table_header(line, "node"));
@@ -134,7 +142,7 @@ pub fn merge_node_config(existing: &str, node: &NodeConfig) -> String {
         }
         output.push_str(&section);
     }
-    // 旧配置若没有管理标记，init 修改后补上标记，确保 uninstall 能清理其中的 [node].token。
+    // 旧配置若没有管理标记，init 修改后补上标记，确保 uninstall 能清理其中的 [node] 字段。
     if !existing.trim().is_empty() && !output.contains(MANAGED_MARKER) {
         output = format!("{MANAGED_MARKER}\n{output}");
     }
@@ -170,12 +178,44 @@ pub fn merge_sink_yaml(existing: Option<&str>, listen_addr: &str) -> (String, bo
     let Some(existing) = existing else {
         return (sink_yaml_template(listen_addr), true);
     };
-    let lower = existing.to_ascii_lowercase();
     let mut merged = existing.to_string();
     if !merged.ends_with('\n') {
         merged.push('\n');
     }
     let mut changed = false;
+    // 强制把 listen.addr 收敛到指定的回环地址，避免旧配置继续监听 0.0.0.0。
+    let new_addr_line = format!("  addr: \"{}\"", yaml_escape(listen_addr));
+    let lines: Vec<&str> = merged.split_inclusive('\n').collect();
+    if let Some(listen_idx) = lines.iter().position(|line| line.trim() == "listen:") {
+        let end = lines
+            .iter()
+            .enumerate()
+            .skip(listen_idx + 1)
+            .find(|(_, line)| {
+                let trimmed = line.trim();
+                !trimmed.is_empty() && !trimmed.starts_with('#') && !line.starts_with(' ')
+            })
+            .map_or(lines.len(), |(idx, _)| idx);
+        let mut out = String::new();
+        let mut replaced = false;
+        for (idx, line) in lines.iter().enumerate() {
+            if idx > listen_idx && idx < end && line.trim_start().starts_with("addr:") && !replaced
+            {
+                out.push_str(&new_addr_line);
+                if line.ends_with('\n') {
+                    out.push('\n');
+                }
+                replaced = true;
+            } else {
+                out.push_str(line);
+            }
+        }
+        if replaced && out != merged {
+            merged = out;
+            changed = true;
+        }
+    }
+    let lower = merged.to_ascii_lowercase();
     let mut appended = String::new();
     if !lower.contains("live_cdp") {
         appended.push_str("live_cdp:\n  enabled: false\n");
@@ -210,57 +250,68 @@ security:\n  shared_secret: \"\"\n",
     )
 }
 
-/// `source.yaml` 的写入决策。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SourceYamlDecision {
-    /// 已有配置：原样保留，不写文件。
-    KeepExisting,
-    /// 缺少 `--sink-url` 且没有现有配置：跳过写入并提示。
-    SkipMissingSinkUrl,
-    /// 写入新内容（可能是全新文件，也可能是补全后的合并结果）。
-    Write {
-        /// 要写入的完整内容。
-        content: String,
-        /// 写入前是否需要备份旧文件。
-        backup_existing: bool,
-    },
-}
-
-/// 决定 `source.yaml` 如何处理：已有则保留（不覆盖关键字段）；缺失 `sink.url` 则跳过。
+/// 合并 `source.yaml`：把 `sink.url` 指向本地节点网络转发入口，保留已有其他字段（如 `security.shared_secret`）。
+///
+/// 返回 `(文件内容, 是否有改动)`；`existing` 为 `None` 时生成模板。
 #[must_use]
-pub fn decide_source_yaml(
+pub fn merge_source_yaml(
     existing: Option<&str>,
-    sink_url: Option<&str>,
+    sink_url: &str,
     chrome_db_path: &str,
-) -> SourceYamlDecision {
-    match (existing, sink_url) {
-        (Some(_), None) => SourceYamlDecision::KeepExisting,
-        (None, None) => SourceYamlDecision::SkipMissingSinkUrl,
-        (None, Some(url)) => SourceYamlDecision::Write {
-            content: source_yaml(url, chrome_db_path),
-            backup_existing: false,
-        },
-        (Some(existing), Some(url)) => {
-            let lower = existing.to_ascii_lowercase();
-            if lower.contains("sink:") && lower.contains("url:") {
-                SourceYamlDecision::KeepExisting
-            } else if !lower.contains("sink:") {
-                let mut content = existing.to_string();
-                if !content.ends_with('\n') {
-                    content.push('\n');
+) -> (String, bool) {
+    let Some(existing) = existing else {
+        return (source_yaml(sink_url, chrome_db_path), true);
+    };
+    let new_url_line = format!("  url: \"{}\"", yaml_escape(sink_url));
+    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
+    let sink_idx = lines.iter().position(|line| line.trim() == "sink:");
+    if let Some(sink_idx) = sink_idx {
+        let end = lines
+            .iter()
+            .enumerate()
+            .skip(sink_idx + 1)
+            .find(|(_, line)| {
+                let trimmed = line.trim();
+                !trimmed.is_empty() && !trimmed.starts_with('#') && !line.starts_with(' ')
+            })
+            .map_or(lines.len(), |(idx, _)| idx);
+        let mut out = String::new();
+        let mut replaced = false;
+        for (idx, line) in lines.iter().enumerate() {
+            if idx > sink_idx && idx < end && line.trim_start().starts_with("url:") && !replaced {
+                out.push_str(&new_url_line);
+                if line.ends_with('\n') {
+                    out.push('\n');
                 }
-                let _ = write!(
-                    content,
-                    "{MANAGED_MARKER} (merged)\nsink:\n  url: \"{}\"\n",
-                    yaml_escape(url)
-                );
-                SourceYamlDecision::Write { content, backup_existing: true }
+                replaced = true;
             } else {
-                // 已有 sink 段但没有 url：不冒险重写嵌套结构，保留原文件
-                SourceYamlDecision::KeepExisting
+                out.push_str(line);
             }
         }
+        if replaced {
+            if out == existing {
+                return (existing.to_string(), false);
+            }
+            return (out, true);
+        }
+        let mut merged = existing.to_string();
+        if !merged.ends_with('\n') {
+            merged.push('\n');
+        }
+        merged.push_str(&new_url_line);
+        merged.push('\n');
+        return (merged, true);
     }
+    let mut merged = existing.to_string();
+    if !merged.ends_with('\n') {
+        merged.push('\n');
+    }
+    let _ = writeln!(
+        merged,
+        "{MANAGED_MARKER} (merged)\nsink:\n{new_url_line}\nchrome:\n  db_path: \"{}\"",
+        yaml_escape(chrome_db_path)
+    );
+    (merged, true)
 }
 
 /// Linux 上 agentcookie 缺少 blocklist.yaml 时默认 allowlist-empty（不落地任何 cookie）；
@@ -280,6 +331,20 @@ pub fn launch_agent_plist(agentcookie_path: &Path, log_path: &Path, path_env: &s
         "--skip-local-storage".to_string(),
     ];
     launch_agent_with_args(LAUNCH_AGENT_LABEL, &args, log_path, path_env)
+}
+
+/// 生成 agentcookie sink 常驻服务的 macOS `LaunchAgent` plist。
+#[must_use]
+pub fn sink_launch_agent_plist(agentcookie_path: &Path, log_path: &Path, path_env: &str) -> String {
+    let args = vec![agentcookie_path.to_string_lossy().into_owned(), "sink".to_string()];
+    launch_agent_with_args(LAUNCH_AGENT_SINK_LABEL, &args, log_path, path_env)
+}
+
+/// 生成 `abx watch` 常驻服务的 macOS `LaunchAgent` plist。
+#[must_use]
+pub fn watch_launch_agent_plist(abx_path: &Path, log_path: &Path, path_env: &str) -> String {
+    let args = vec![abx_path.to_string_lossy().into_owned(), "watch".to_string()];
+    launch_agent_with_args(LAUNCH_AGENT_WATCH_LABEL, &args, log_path, path_env)
 }
 
 /// 生成 `abx hub` / `abx node` 常驻服务的 macOS `LaunchAgent` plist。
@@ -352,15 +417,13 @@ pub struct SystemdUnit {
     pub content: String,
 }
 
-/// 生成 Linux sink 侧的 `systemd` user 单元。
+/// 生成 Linux cookie 侧 `systemd` user 单元（sink + watch）。
 ///
-/// `agentcookie_path` 为 `None`（`sink-only` 角色）时不生成 `agentcookie-sink.service`。
+/// `agentcookie_path` 为 `None` 时只生成 watch 单元。
 #[must_use]
 pub fn systemd_units(
     agentcookie_path: Option<&Path>,
     abx_path: &Path,
-    relay_listen: &str,
-    relay_target: &str,
     path_env: &str,
 ) -> Vec<SystemdUnit> {
     let abx = systemd_quote(&abx_path.to_string_lossy());
@@ -388,26 +451,6 @@ WantedBy=default.target\n"
             ),
         });
     }
-    units.push(SystemdUnit {
-        name: UNIT_ABX_RELAY,
-        content: format!(
-            "{MANAGED_MARKER}\n\
-[Unit]\n\
-Description=abx relay TCP 转发（由 abx 管理）\n\
-After=network.target\n\
-\n\
-[Service]\n\
-Type=simple\n\
-WorkingDirectory=%h\n\
-Environment=\"PATH={path_env}\"\n\
-ExecStart={abx} relay --listen {relay_listen} --target {relay_target}\n\
-Restart=on-failure\n\
-RestartSec=3\n\
-\n\
-[Install]\n\
-WantedBy=default.target\n"
-        ),
-    });
     units.push(SystemdUnit {
         name: UNIT_ABX_WATCH,
         content: format!(
@@ -531,8 +574,8 @@ mod tests {
 
     #[test]
     fn merge_sink_yaml_keeps_existing_complete_config() {
-        let existing = "listen:\n  addr: \"0.0.0.0:9999\"\nlive_cdp:\n  enabled: true\nskip_chrome_sqlite: false\nshared_secret: \"s\"\n";
-        let (content, changed) = merge_sink_yaml(Some(existing), "127.0.0.1:9999");
+        let existing = "listen:\n  addr: \"127.0.0.1:9998\"\nlive_cdp:\n  enabled: true\nskip_chrome_sqlite: false\nshared_secret: \"s\"\n";
+        let (content, changed) = merge_sink_yaml(Some(existing), "127.0.0.1:9998");
         assert!(!changed);
         assert_eq!(content, existing);
     }
@@ -550,42 +593,33 @@ mod tests {
     }
 
     #[test]
-    fn source_yaml_decisions() {
-        assert_eq!(
-            decide_source_yaml(None, None, "/cookies"),
-            SourceYamlDecision::SkipMissingSinkUrl
-        );
-        match decide_source_yaml(None, Some("http://10.0.0.1:9999"), "/cookies") {
-            SourceYamlDecision::Write { content, backup_existing } => {
-                assert!(!backup_existing);
-                assert!(content.contains("url: \"http://10.0.0.1:9999\""));
-                assert!(content.contains("db_path: \"/cookies\""));
-                assert!(content.contains("shared_secret"));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
+    fn merge_source_yaml_creates_and_updates_sink_url() {
+        let (content, changed) = merge_source_yaml(None, "http://127.0.0.1:9999", "/cookies");
+        assert!(changed);
+        assert!(content.contains("url: \"http://127.0.0.1:9999\""));
+        assert!(content.contains("db_path: \"/cookies\""));
+        assert!(content.contains("shared_secret"));
+
         let existing = "sink:\n  url: \"http://old:9999\"\nsecurity:\n  shared_secret: \"x\"\n";
-        assert_eq!(
-            decide_source_yaml(Some(existing), Some("http://new:9999"), "/cookies"),
-            SourceYamlDecision::KeepExisting
-        );
-        assert_eq!(
-            decide_source_yaml(Some(existing), None, "/cookies"),
-            SourceYamlDecision::KeepExisting
-        );
-        // 已有文件但只有别的字段 → 合并 sink.url 并备份
-        match decide_source_yaml(
+        let (updated, changed) =
+            merge_source_yaml(Some(existing), "http://127.0.0.1:9999", "/cookies");
+        assert!(changed);
+        assert!(updated.contains("url: \"http://127.0.0.1:9999\""), "{updated}");
+        assert!(!updated.contains("http://old:9999"), "{updated}");
+        assert!(updated.contains("shared_secret: \"x\""), "{updated}");
+        let (same, changed) =
+            merge_source_yaml(Some(&updated), "http://127.0.0.1:9999", "/cookies");
+        assert!(!changed);
+        assert_eq!(same, updated);
+
+        let (merged, changed) = merge_source_yaml(
             Some("security:\n  shared_secret: \"x\"\n"),
-            Some("http://n:1"),
+            "http://127.0.0.1:9999",
             "/c",
-        ) {
-            SourceYamlDecision::Write { content, backup_existing } => {
-                assert!(backup_existing);
-                assert!(content.contains("shared_secret: \"x\""));
-                assert!(content.contains("url: \"http://n:1\""));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
+        );
+        assert!(changed);
+        assert!(merged.contains("shared_secret: \"x\""));
+        assert!(merged.contains("url: \"http://127.0.0.1:9999\""));
     }
 
     #[test]
@@ -606,38 +640,28 @@ mod tests {
     }
 
     #[test]
-    fn systemd_units_full_and_sink_only() {
+    fn systemd_units_sink_and_watch() {
         let abx = Path::new("/usr/local/bin/abx");
         let cookie = Path::new("/home/u/.local/share/abx/bin/agentcookie-v1.11.0");
-        let units = systemd_units(Some(cookie), abx, "0.0.0.0:9999", "127.0.0.1:9999", "/usr/bin");
+        let units = systemd_units(Some(cookie), abx, "/usr/bin");
         let names: Vec<&str> = units.iter().map(|u| u.name).collect();
-        assert_eq!(names, vec![UNIT_AGENTCOOKIE_SINK, UNIT_ABX_RELAY, UNIT_ABX_WATCH]);
+        assert_eq!(names, vec![UNIT_AGENTCOOKIE_SINK, UNIT_ABX_WATCH]);
         let sink = &units[0].content;
         assert!(sink.contains(MANAGED_MARKER));
         assert!(sink.contains("ExecStart=/home/u/.local/share/abx/bin/agentcookie-v1.11.0 sink"));
-        let relay = &units[1].content;
-        assert!(relay.contains(
-            "ExecStart=/usr/local/bin/abx relay --listen 0.0.0.0:9999 --target 127.0.0.1:9999"
-        ));
-        let watch = &units[2].content;
+        let watch = &units[1].content;
         assert!(watch.contains("ExecStart=/usr/local/bin/abx watch"));
         assert!(watch.contains("WantedBy=default.target"));
 
-        let sink_only = systemd_units(None, abx, "127.0.0.1:9999", "127.0.0.1:9999", "/usr/bin");
-        let names: Vec<&str> = sink_only.iter().map(|u| u.name).collect();
-        assert_eq!(names, vec![UNIT_ABX_RELAY, UNIT_ABX_WATCH]);
+        let watch_only = systemd_units(None, abx, "/usr/bin");
+        let names: Vec<&str> = watch_only.iter().map(|u| u.name).collect();
+        assert_eq!(names, vec![UNIT_ABX_WATCH]);
     }
 
     #[test]
     fn paths_with_spaces_are_quoted_in_systemd() {
-        let units = systemd_units(
-            None,
-            Path::new("/Users/me/My Apps/abx"),
-            "127.0.0.1:9999",
-            "127.0.0.1:9999",
-            "/usr/bin",
-        );
-        assert!(units[0].content.contains("ExecStart=\"/Users/me/My Apps/abx\" relay"));
+        let units = systemd_units(None, Path::new("/Users/me/My Apps/abx"), "/usr/bin");
+        assert!(units[0].content.contains("ExecStart=\"/Users/me/My Apps/abx\" watch"));
     }
 
     #[test]
@@ -647,8 +671,10 @@ mod tests {
             listen: "0.0.0.0:7940".into(),
             advertise: None,
             hub: Some("10.66.0.5:7940".into()),
-            token: "secret".into(),
+            network_token: "secret".into(),
             node_key: Some("node-key".into()),
+            cookie_sync: abx_core::config::CookieSyncMode::Source,
+            cookie_target: "hub".into(),
             allowed_ports: vec![9222, 9223],
         };
         let inserted = merge_node_config("# top\n[watch]\ninterval_ms = 7000\n", &node);
@@ -661,9 +687,11 @@ mod tests {
         assert_eq!(parsed.node.hub.as_deref(), Some("10.66.0.5:7940"));
         assert_eq!(parsed.watch.interval_ms, 7000);
 
-        let updated = merge_node_config(&inserted, &NodeConfig { token: "new".into(), ..node });
+        let updated =
+            merge_node_config(&inserted, &NodeConfig { network_token: "new".into(), ..node });
         let parsed = Config::parse(&updated).unwrap();
-        assert_eq!(parsed.node.token, "new");
+        assert_eq!(parsed.node.network_token, "new");
+        assert_eq!(parsed.node.cookie_sync, abx_core::config::CookieSyncMode::Source);
         assert_eq!(parsed.node.allowed_ports, vec![9222, 9223]);
         assert_eq!(updated.matches("[node]").count(), 1, "{updated}");
         assert_eq!(updated.matches(MANAGED_MARKER).count(), 1, "{updated}");

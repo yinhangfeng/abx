@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// 默认的 relay 监听地址。
-pub const DEFAULT_RELAY_LISTEN: &str = "127.0.0.1:9999";
-/// 默认的 relay 目标地址。
-pub const DEFAULT_RELAY_TARGET: &str = "127.0.0.1:9998";
+/// 本地 cookie 转发入口（macOS source 推送到该地址，由 abx node 经节点网络转发到 sink）。
+pub const COOKIE_FORWARD_LISTEN: &str = "127.0.0.1:9999";
+/// cookie sink 本地监听端口（只监听回环，由节点网络鉴权后转发访问）。
+pub const COOKIE_SINK_PORT: u16 = 9998;
 /// 默认的 watch 轮询间隔（毫秒）。
 pub const DEFAULT_WATCH_INTERVAL_MS: u64 = 5000;
 /// 默认的 remote 隧道端口（Chrome 调试端口）。
@@ -64,9 +64,7 @@ pub struct Config {
     pub sidecar_db: Option<PathBuf>,
     /// watcher 配置。
     pub watch: WatchConfig,
-    /// relay 配置。
-    pub relay: RelayConfig,
-    /// remote 隧道配置。
+    /// 远程 Chrome 调试默认配置。
     pub remote: RemoteConfig,
     /// 节点网络配置（hub / node / connect）。
     pub node: NodeConfig,
@@ -92,35 +90,56 @@ impl Default for WatchConfig {
     }
 }
 
-/// `[relay]` 配置节。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RelayConfig {
-    /// 监听地址。
-    pub listen: String,
-    /// 目标地址。
-    pub target: String,
-}
-
-impl Default for RelayConfig {
-    fn default() -> Self {
-        Self { listen: DEFAULT_RELAY_LISTEN.to_string(), target: DEFAULT_RELAY_TARGET.to_string() }
-    }
-}
-
-/// `[remote]` 配置节。
+/// `[remote]` 配置节：远程 Chrome 调试默认端口。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemoteConfig {
-    /// 默认 SSH 主机。
-    pub host: Option<String>,
-    /// 默认隧道端口。
+    /// Chrome 远程调试端口。
     pub port: u16,
 }
 
 impl Default for RemoteConfig {
     fn default() -> Self {
-        Self { host: None, port: DEFAULT_REMOTE_PORT }
+        Self { port: DEFAULT_REMOTE_PORT }
+    }
+}
+
+/// 节点在 cookie 同步链路中的角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CookieSyncMode {
+    /// 不参与 cookie 同步。
+    #[default]
+    Off,
+    /// 作为 cookie source：本机 Chrome 的 cookie 经节点网络转发到目标 sink。
+    Source,
+    /// 作为 cookie sink：本机监听 `127.0.0.1:9998` 接收并写入 sidecar。
+    Sink,
+}
+
+impl CookieSyncMode {
+    /// 解析字符串形式。
+    ///
+    /// # Errors
+    ///
+    /// 非 `off` / `source` / `sink` 时返回错误文本。
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "source" => Ok(Self::Source),
+            "sink" => Ok(Self::Sink),
+            other => Err(format!("无效的 cookie 同步角色 `{other}`（可选：source、sink、off）")),
+        }
+    }
+
+    /// 稳定的配置字符串。
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Source => "source",
+            Self::Sink => "sink",
+        }
     }
 }
 
@@ -136,11 +155,15 @@ pub struct NodeConfig {
     pub advertise: Option<String>,
     /// 上游 hub 地址（`abx node` 使用；`abx hub` 忽略）。
     pub hub: Option<String>,
-    /// 节点网络共享令牌（由 hub 审批后自动下发；手工模式也可显式配置）。
-    pub token: String,
+    /// 节点网络共享令牌（由 hub 审批后自动下发并写回，无需手工配置）。
+    pub network_token: String,
     /// 本机节点私钥（首次 `abx init --as node` 自动生成，用于向 hub 申请加入与身份校验）。
     pub node_key: Option<String>,
-    /// 除 `remote.port` 外额外允许经节点网络转发的目标端口（默认仅允许 `remote.port`）。
+    /// 是否参与 cookie 同步（source / sink / off）。
+    pub cookie_sync: CookieSyncMode,
+    /// cookie source 的目标节点 id；`hub` 表示 hub 自身。
+    pub cookie_target: String,
+    /// 除 `remote.port` 与 cookie sink 端口外额外允许经节点网络转发的目标端口。
     pub allowed_ports: Vec<u16>,
 }
 
@@ -151,8 +174,10 @@ impl Default for NodeConfig {
             listen: DEFAULT_NODE_LISTEN.to_string(),
             advertise: None,
             hub: None,
-            token: String::new(),
+            network_token: String::new(),
             node_key: None,
+            cookie_sync: CookieSyncMode::Off,
+            cookie_target: "hub".to_string(),
             allowed_ports: Vec::new(),
         }
     }
@@ -187,9 +212,8 @@ impl Config {
     /// 用环境变量覆盖配置（环境变量优先于配置文件）。
     ///
     /// 支持的变量：`ABX_STATE_PATH`、`ABX_SIDECAR_DB`、`ABX_AGENT_BROWSER`、
-    /// `ABX_REMOTE_HOST`、`ABX_REMOTE_PORT`、`ABX_WATCH_INTERVAL_MS`、
-    /// `ABX_RELAY_LISTEN`、`ABX_RELAY_TARGET`、`ABX_NODE_ID`、`ABX_NODE_LISTEN`、
-    /// `ABX_NODE_ADVERTISE`、`ABX_NODE_HUB`、`ABX_NODE_TOKEN`。
+    /// `ABX_REMOTE_PORT`、`ABX_WATCH_INTERVAL_MS`、`ABX_NODE_ID`、
+    /// `ABX_NODE_LISTEN`、`ABX_NODE_ADVERTISE`、`ABX_NODE_HUB`。
     ///
     /// # Errors
     ///
@@ -208,20 +232,11 @@ impl Config {
         if let Some(v) = lookup("ABX_AGENT_BROWSER") {
             self.agent_browser_path = Some(PathBuf::from(v));
         }
-        if let Some(v) = lookup("ABX_REMOTE_HOST") {
-            self.remote.host = Some(v);
-        }
         if let Some(v) = lookup("ABX_REMOTE_PORT") {
             self.remote.port = parse_env_u16("ABX_REMOTE_PORT", &v)?;
         }
         if let Some(v) = lookup("ABX_WATCH_INTERVAL_MS") {
             self.watch.interval_ms = parse_env_u64("ABX_WATCH_INTERVAL_MS", &v)?;
-        }
-        if let Some(v) = lookup("ABX_RELAY_LISTEN") {
-            self.relay.listen = v;
-        }
-        if let Some(v) = lookup("ABX_RELAY_TARGET") {
-            self.relay.target = v;
         }
         if let Some(v) = lookup("ABX_NODE_ID") {
             self.node.id = Some(v);
@@ -235,12 +250,6 @@ impl Config {
         if let Some(v) = lookup("ABX_NODE_HUB") {
             self.node.hub = Some(v);
         }
-        if let Some(v) = lookup("ABX_NODE_TOKEN") {
-            self.node.token = v;
-        }
-        if let Some(v) = lookup("ABX_NODE_KEY") {
-            self.node.node_key = Some(v);
-        }
         Ok(())
     }
 
@@ -250,6 +259,9 @@ impl Config {
         let remote_port =
             if self.remote.port == 0 { DEFAULT_REMOTE_PORT } else { self.remote.port };
         let mut ports = vec![remote_port];
+        if self.node.cookie_sync == CookieSyncMode::Sink {
+            ports.push(COOKIE_SINK_PORT);
+        }
         ports.extend(self.node.allowed_ports.iter().copied().filter(|port| *port != 0));
         ports.sort_unstable();
         ports.dedup();
@@ -387,11 +399,10 @@ mod tests {
         let cfg = Config::parse("").unwrap();
         assert_eq!(cfg, Config::default());
         assert_eq!(cfg.watch.interval_ms, 5000);
-        assert_eq!(cfg.relay.listen, DEFAULT_RELAY_LISTEN);
-        assert_eq!(cfg.relay.target, DEFAULT_RELAY_TARGET);
         assert_eq!(cfg.remote.port, 9222);
-        assert_eq!(cfg.remote.host, None);
         assert_eq!(cfg.cookie.max, 3000);
+        assert_eq!(cfg.node.cookie_sync, CookieSyncMode::Off);
+        assert_eq!(cfg.node.cookie_target, "hub");
         assert_eq!(cfg.domain_allowlist.len(), 0);
         assert_eq!(cfg.domain_blocklist.len(), 0);
         assert!(cfg.domain_rules().unwrap().allows("example.com"));
@@ -409,16 +420,15 @@ domain_blocklist = ["ads.example.com"]
 [watch]
 interval_ms = 1000
 
-[relay]
-listen = "10.37.52.33:9999"
-target = "127.0.0.1:9999"
-
 [remote]
-host = "n37"
 port = 9333
 
 [cookie]
 max = 100
+
+[node]
+cookie_sync = "sink"
+cookie_target = "mac-1"
 "#;
         let cfg = Config::parse(toml).unwrap();
         assert_eq!(
@@ -430,10 +440,10 @@ max = 100
         assert_eq!(cfg.domain_allowlist.len(), 3);
         assert_eq!(cfg.domain_blocklist, vec!["ads.example.com".to_string()]);
         assert_eq!(cfg.watch.interval_ms, 1000);
-        assert_eq!(cfg.relay.listen, "10.37.52.33:9999");
-        assert_eq!(cfg.remote.host.as_deref(), Some("n37"));
         assert_eq!(cfg.remote.port, 9333);
         assert_eq!(cfg.cookie.max, 100);
+        assert_eq!(cfg.node.cookie_sync, CookieSyncMode::Sink);
+        assert_eq!(cfg.node.cookie_target, "mac-1");
     }
 
     #[test]
@@ -447,18 +457,15 @@ max = 100
 
     #[test]
     fn env_overrides_config_and_defaults() {
-        let mut cfg = Config::parse(
-            "state_path = \"/from/config.json\"\n[relay]\nlisten = \"127.0.0.1:1111\"\n",
-        )
-        .unwrap();
+        let mut cfg =
+            Config::parse("state_path = \"/from/config.json\"\n[remote]\nport = 9223\n").unwrap();
         let env: BTreeMap<String, String> = [
             ("ABX_STATE_PATH", "/from/env.json"),
             ("ABX_SIDECAR_DB", "/tmp/sidecar.db"),
             ("ABX_AGENT_BROWSER", "/opt/agent-browser"),
-            ("ABX_REMOTE_HOST", "n37"),
             ("ABX_REMOTE_PORT", "9444"),
             ("ABX_WATCH_INTERVAL_MS", "1500"),
-            ("ABX_RELAY_LISTEN", "10.0.0.1:9999"),
+            ("ABX_NODE_HUB", "hub:7940"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -470,12 +477,9 @@ max = 100
             cfg.agent_browser_path.as_deref(),
             Some(std::path::Path::new("/opt/agent-browser"))
         );
-        assert_eq!(cfg.remote.host.as_deref(), Some("n37"));
         assert_eq!(cfg.remote.port, 9444);
         assert_eq!(cfg.watch.interval_ms, 1500);
-        assert_eq!(cfg.relay.listen, "10.0.0.1:9999");
-        // 未被环境变量覆盖的字段保持配置文件里的值
-        assert_eq!(cfg.relay.target, DEFAULT_RELAY_TARGET);
+        assert_eq!(cfg.node.hub.as_deref(), Some("hub:7940"));
     }
 
     #[test]
@@ -563,16 +567,18 @@ max = 100
         assert_eq!(default_node.allowed_target_ports(), vec![9222]);
 
         let cfg = Config::parse(
-            "[remote]\nport = 9333\n[node]\nid = \"mac-1\"\nlisten = \"0.0.0.0:7940\"\nadvertise = \"10.0.0.2:7940\"\nhub = \"10.0.0.1:7940\"\ntoken = \"t\"\nallowed_ports = [9223, 9333, 0]\n",
+            "[remote]\nport = 9333\n[node]\nid = \"mac-1\"\nlisten = \"0.0.0.0:7940\"\nadvertise = \"10.0.0.2:7940\"\nhub = \"10.0.0.1:7940\"\nnetwork_token = \"t\"\ncookie_sync = \"sink\"\ncookie_target = \"mac-2\"\nallowed_ports = [9223, 9333, 0]\n",
         )
         .unwrap();
         assert_eq!(cfg.node.id.as_deref(), Some("mac-1"));
         assert_eq!(cfg.node.listen, "0.0.0.0:7940");
         assert_eq!(cfg.node.advertise.as_deref(), Some("10.0.0.2:7940"));
         assert_eq!(cfg.node.hub.as_deref(), Some("10.0.0.1:7940"));
-        assert_eq!(cfg.node.token, "t");
+        assert_eq!(cfg.node.network_token, "t");
+        assert_eq!(cfg.node.cookie_sync, CookieSyncMode::Sink);
+        assert_eq!(cfg.node.cookie_target, "mac-2");
         assert_eq!(cfg.node.allowed_ports, vec![9223, 9333, 0]);
-        assert_eq!(cfg.allowed_target_ports(), vec![9223, 9333]);
+        assert_eq!(cfg.allowed_target_ports(), vec![9223, 9333, 9998]);
 
         let mut cfg = Config::default();
         let env: BTreeMap<String, String> = [
@@ -580,7 +586,6 @@ max = 100
             ("ABX_NODE_LISTEN", "127.0.0.1:8888"),
             ("ABX_NODE_ADVERTISE", "host:8888"),
             ("ABX_NODE_HUB", "hub:7940"),
-            ("ABX_NODE_TOKEN", "secret"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -590,6 +595,13 @@ max = 100
         assert_eq!(cfg.node.listen, "127.0.0.1:8888");
         assert_eq!(cfg.node.advertise.as_deref(), Some("host:8888"));
         assert_eq!(cfg.node.hub.as_deref(), Some("hub:7940"));
-        assert_eq!(cfg.node.token, "secret");
+        // 旧的手工 token 环境变量已被移除
+        let mut cfg = Config::default();
+        cfg.apply_env(|k| {
+            (k == "ABX_NODE_TOKEN" || k == "ABX_NODE_KEY").then(|| "secret".to_string())
+        })
+        .unwrap();
+        assert_eq!(cfg.node.network_token, "");
+        assert!(cfg.node.node_key.is_none());
     }
 }
