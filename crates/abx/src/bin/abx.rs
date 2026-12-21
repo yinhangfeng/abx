@@ -746,10 +746,7 @@ fn cmd_init(cli: InitCli) -> ExitCode {
         token: cli.token,
     };
     match abx::init::run_init(&loaded, &opts, &abx::system::RealSystem) {
-        Ok(summary) => {
-            print_init_summary(&summary);
-            ExitCode::SUCCESS
-        }
+        Ok(_summary) => ExitCode::SUCCESS,
         Err(err) => report_error(false, &err),
     }
 }

@@ -108,15 +108,30 @@ pub struct InitSummary {
     pub actions: Vec<String>,
     /// 警告与手工步骤提示。
     pub warnings: Vec<String>,
+    /// 是否边执行边输出（CLI 的 `init` 使用；摘要仍会完整收集）。
+    #[serde(skip)]
+    live: bool,
 }
 
 impl InitSummary {
     fn action(&mut self, msg: impl Into<String>) {
-        self.actions.push(msg.into());
+        let msg = msg.into();
+        if self.live {
+            use std::io::Write as _;
+            let prefix = if self.dry_run { "[dry-run] " } else { "" };
+            println!("{prefix}{msg}");
+            let _ = std::io::stdout().flush();
+        }
+        self.actions.push(msg);
     }
 
     fn warn(&mut self, msg: impl Into<String>) {
-        self.warnings.push(msg.into());
+        let msg = msg.into();
+        if self.live {
+            let prefix = if self.dry_run { "[dry-run] " } else { "" };
+            eprintln!("{prefix}警告: {msg}");
+        }
+        self.warnings.push(msg);
     }
 }
 
@@ -126,6 +141,8 @@ fn std_env(key: &str) -> Option<String> {
 
 /// 执行 `abx init`（真实环境：系统 `curl` 下载器 + 进程环境）。
 ///
+/// 动作与警告在执行过程中实时输出到 stdout/stderr，同时完整收集到返回的摘要。
+///
 /// # Errors
 ///
 /// 角色非法、agentcookie 下载/校验失败或读写配置/单元文件失败时返回错误。
@@ -134,10 +151,10 @@ pub fn run_init(
     opts: &InitOptions,
     sys: &dyn System,
 ) -> Result<InitSummary> {
-    run_init_with(loaded, opts, sys, &CurlDownloader, &std_env)
+    run_init_impl(loaded, opts, sys, &CurlDownloader, &std_env, true)
 }
 
-/// 可注入下载器与环境变量的 `abx init`（测试用）。
+/// 可注入下载器与环境变量的 `abx init`（测试用，不实时输出）。
 ///
 /// # Errors
 ///
@@ -149,6 +166,17 @@ pub fn run_init_with(
     downloader: &dyn Downloader,
     get_env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<InitSummary> {
+    run_init_impl(loaded, opts, sys, downloader, get_env, false)
+}
+
+fn run_init_impl(
+    loaded: &LoadedConfig,
+    opts: &InitOptions,
+    sys: &dyn System,
+    downloader: &dyn Downloader,
+    get_env: &dyn Fn(&str) -> Option<String>,
+    live: bool,
+) -> Result<InitSummary> {
     let role = match &opts.role {
         Some(raw) => Role::parse(raw)?,
         None => Role::detect(sys.is_macos()),
@@ -158,6 +186,7 @@ pub fn run_init_with(
         dry_run: opts.dry_run,
         actions: Vec::new(),
         warnings: Vec::new(),
+        live,
     };
     let dry_run = opts.dry_run;
     let home = loaded.paths.home.as_path();
@@ -297,6 +326,57 @@ fn init_node_network(
     Ok(())
 }
 
+fn launch_agent_domain(sys: &dyn System) -> String {
+    format!("gui/{}", sys.uid().unwrap_or(501))
+}
+
+fn bootstrap_command_hint(plist_path: &Path, sys: &dyn System) -> String {
+    format!("launchctl bootstrap {} \"{}\"", launch_agent_domain(sys), plist_path.display())
+}
+
+/// 重新加载并启动 macOS `LaunchAgent`。
+///
+/// `launchctl bootout` 异步卸载旧服务，紧接着 `bootstrap` 可能因旧 job 尚未完全退出而返回
+/// `Bootstrap failed: 5: Input/output error`；这里做短暂重试避免该竞态。
+fn activate_launch_agent(
+    label: &str,
+    plist_path: &Path,
+    sys: &dyn System,
+    summary: &mut InitSummary,
+) {
+    let domain = launch_agent_domain(sys);
+    let target = format!("{domain}/{label}");
+    let plist_str = plist_path.to_string_lossy().into_owned();
+    let manual = bootstrap_command_hint(plist_path, sys);
+
+    let _ = sys.run("launchctl", &["bootout", &target]);
+    let _ = sys.run("launchctl", &["enable", &target]);
+
+    let mut last_error: Option<String> = None;
+    for attempt in 0..5 {
+        match sys.run("launchctl", &["bootstrap", &domain, &plist_str]) {
+            Ok(out) if out.success => {
+                summary.action(format!("已启动 {label}（{domain}）"));
+                return;
+            }
+            Ok(out) => {
+                last_error = Some(out.stderr.trim().to_string());
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+            }
+            Err(err) => {
+                summary.warn(format!("无法执行 launchctl（{err:#}）；请手工执行: {manual}"));
+                return;
+            }
+        }
+    }
+    summary.warn(format!(
+        "launchctl bootstrap 失败: {}；请手工执行: {manual}",
+        last_error.as_deref().unwrap_or("未知错误")
+    ));
+}
+
 fn install_node_service(
     is_hub: bool,
     sys: &dyn System,
@@ -335,26 +415,10 @@ fn install_node_service(
                 sys.write_file(&plist_path, &plist, 0o644)?;
             }
         }
-        let label_domain = format!("gui/{}", sys.uid().unwrap_or(501));
-        let manual = format!("launchctl bootstrap {label_domain} \"{}\"", plist_path.display());
         if dry_run {
-            summary.action(format!("将执行: {manual}"));
+            summary.action(format!("将执行: {}", bootstrap_command_hint(&plist_path, sys)));
         } else {
-            let bootout_target = format!("{label_domain}/{label}");
-            let _ = sys.run("launchctl", &["bootout", &bootout_target]);
-            match sys.run("launchctl", &["bootstrap", &label_domain, &plist_path.to_string_lossy()])
-            {
-                Ok(out) if out.success => {
-                    summary.action(format!("已启动 {label}（{label_domain}）"));
-                }
-                Ok(out) => summary.warn(format!(
-                    "launchctl bootstrap 失败: {}；请手工执行: {manual}",
-                    out.stderr.trim()
-                )),
-                Err(err) => {
-                    summary.warn(format!("无法执行 launchctl（{err:#}）；请手工执行: {manual}"));
-                }
-            }
+            activate_launch_agent(label, &plist_path, sys, summary);
         }
     } else {
         let unit =
@@ -421,6 +485,10 @@ fn ensure_agentcookie(
         ));
         return Ok(managed);
     }
+    summary.action(format!(
+        "正在下载并校验 agentcookie v{}（首次安装，请稍候）...",
+        agentcookie::AGENTCOOKIE_VERSION
+    ));
     let installed = agentcookie::ensure_installed(&loaded.paths, sys, downloader, get_env)?;
     summary.action(format!("已下载并校验 agentcookie: {}", installed.display()));
     Ok(installed)
@@ -488,25 +556,11 @@ fn init_source(
             sys.write_file(&plist_path, &plist, 0o644)?;
         }
     }
-    let plist_str = plist_path.to_string_lossy().into_owned();
-    let label_domain = format!("gui/{}", sys.uid().unwrap_or(501));
-    let manual_bootstrap = format!("launchctl bootstrap {label_domain} \"{plist_str}\"");
+    let manual_bootstrap = bootstrap_command_hint(&plist_path, sys);
     if dry_run {
         summary.action(format!("将执行: {manual_bootstrap}"));
     } else {
-        let bootout_target = format!("{label_domain}/{LAUNCH_AGENT_LABEL}");
-        let _ = sys.run("launchctl", &["bootout", &bootout_target]);
-        match sys.run("launchctl", &["bootstrap", &label_domain, &plist_str]) {
-            Ok(out) if out.success => {
-                summary.action(format!("已启动 LaunchAgent（{label_domain}）"));
-            }
-            Ok(out) => summary.warn(format!(
-                "launchctl bootstrap 失败: {}；请手工执行: {manual_bootstrap}",
-                out.stderr.trim()
-            )),
-            Err(err) => summary
-                .warn(format!("无法执行 launchctl（{err:#}）；请手工执行: {manual_bootstrap}")),
-        }
+        activate_launch_agent(LAUNCH_AGENT_LABEL, &plist_path, sys, summary);
     }
 
     ensure_abw_installed(home, sys, dry_run, summary)?;
@@ -711,6 +765,7 @@ pub fn run_uninstall(
         dry_run,
         actions: Vec::new(),
         warnings: Vec::new(),
+        live: false,
     };
     let home = loaded.paths.home.as_path();
     uninstall_systemd_units(home, dry_run, sys, &mut summary)?;
@@ -884,6 +939,7 @@ mod tests {
         commands: RefCell<Vec<String>>,
         is_macos: bool,
         fail_systemctl: Cell<bool>,
+        launchctl_bootstrap_failures: Cell<u32>,
         uid: Option<u32>,
     }
 
@@ -943,16 +999,32 @@ mod tests {
         fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
             let joined = format!("{program} {}", args.join(" "));
             self.commands.borrow_mut().push(joined);
-            let failure = program == "systemctl" && self.fail_systemctl.get();
+            let bootstrap_failure =
+                if program == "launchctl" && args.first().copied() == Some("bootstrap") {
+                    let remaining = self.launchctl_bootstrap_failures.get();
+                    if remaining > 0 {
+                        self.launchctl_bootstrap_failures.set(remaining - 1);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+            let failure =
+                bootstrap_failure || (program == "systemctl" && self.fail_systemctl.get());
+            let stderr = if bootstrap_failure {
+                "Bootstrap failed: 5: Input/output error".to_string()
+            } else if failure {
+                "Failed to connect to bus".to_string()
+            } else {
+                String::new()
+            };
             Ok(CommandOutput {
-                code: Some(i32::from(failure)),
+                code: Some(if bootstrap_failure { 5 } else { i32::from(failure) }),
                 success: !failure,
                 stdout: String::new(),
-                stderr: if failure {
-                    "Failed to connect to bus".to_string()
-                } else {
-                    String::new()
-                },
+                stderr,
             })
         }
         fn is_macos(&self) -> bool {
@@ -1156,6 +1228,32 @@ mod tests {
         assert!(skill_text.contains("Bash(abw:*)"));
         // 提醒 Chrome 远程调试
         assert!(summary.warnings.iter().any(|w| w.contains("chrome://inspect/#remote-debugging")));
+    }
+
+    #[test]
+    fn init_source_retries_launchctl_bootstrap_after_bootout_race() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
+        sys.launchctl_bootstrap_failures.set(1);
+        seed_agentcookie(&loaded, &sys);
+        let summary =
+            run_init_with(&loaded, &InitOptions::default(), &sys, &NoopDownloader, &|_| None)
+                .unwrap();
+        let commands = sys.commands.borrow().clone();
+        let bootstraps =
+            commands.iter().filter(|c| c.starts_with("launchctl bootstrap gui/501 ")).count();
+        assert_eq!(bootstraps, 2, "{commands:?}");
+        assert!(
+            summary.actions.iter().any(|a| a.contains("已启动 com.yinhangfeng.agentcookie-source")),
+            "{:?}",
+            summary.actions
+        );
+        assert!(
+            !summary.warnings.iter().any(|w| w.contains("launchctl bootstrap 失败")),
+            "{:?}",
+            summary.warnings
+        );
     }
 
     #[test]
