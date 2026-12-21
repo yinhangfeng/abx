@@ -17,4 +17,4 @@
 | [0011](0011-node-key-enrollment.md) | 节点本地密钥自动注册与 hub 审批 | 已接受 |
 | [0012](0012-unified-node-network-cookie-remote.md) | 节点网络统一承载 cookie 同步与远程 Chrome，移除旧兼容路径 | 已接受 |
 | [0013](0013-derive-agentcookie-shared-secret.md) | 由节点网络 token 自动派生 agentcookie shared_secret | 已接受 |
-| [0014](0014-embedded-abx-skill.md) | 内置真实 abx skill 并通过 `abx skill show/install` 提供 | 已接受 |
+| [0014](0014-embedded-abx-skill.md) | 内置 abx 自身的 skill 并通过 `abx skill show/install` 提供 | 已接受 |

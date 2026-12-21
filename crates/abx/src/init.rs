@@ -1011,7 +1011,7 @@ fn install_skill_report(
     dry_run: bool,
     summary: &mut InitSummary,
 ) {
-    let opts = SkillInstallOptions { name: None, force: true, dry_run };
+    let opts = SkillInstallOptions { force: true, dry_run };
     match skill::install(loaded, &opts, sys) {
         Ok(out) => {
             let verb = if dry_run { "将安装 skill" } else { "已安装 skill" };
@@ -1173,7 +1173,7 @@ fn uninstall_skill(
     sys: &dyn System,
     summary: &mut InitSummary,
 ) {
-    match skill::uninstall(loaded, None, dry_run, sys) {
+    match skill::uninstall(loaded, dry_run, sys) {
         Ok(out) if out.changed => {
             if let Some(restored) = &out.restored_from {
                 summary.action(format!(
@@ -1426,7 +1426,7 @@ mod tests {
         );
         // abw / skill 也一并安装
         assert!(sys.exists(&home.path().join(".local/bin/abw")));
-        assert!(sys.get(&home.path().join(".agents/skills/agent-browser/SKILL.md")).is_some());
+        assert!(sys.get(&home.path().join(".agents/skills/abx/SKILL.md")).is_some());
 
         // 幂等：再次 init 不重复写配置或单元
         sys.commands.borrow_mut().clear();
@@ -1758,7 +1758,7 @@ mod tests {
         let sys = FakeSys { uid: Some(501), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys);
         seed_abw(&sys);
-        let skill_path = home.path().join(".agents/skills/agent-browser/SKILL.md");
+        let skill_path = home.path().join(".agents/skills/abx/SKILL.md");
         sys.seed(&skill_path.with_file_name("SKILL.md.bak.1"), "OLD OFFICIAL SKILL");
         let user_cfg = home.path().join(".config/agentcookie/custom.yaml");
         sys.seed(&user_cfg, "mine: true\n");

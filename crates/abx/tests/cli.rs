@@ -701,28 +701,26 @@ fn agentcookie_proxy_passes_arguments_and_exit_code() {
 }
 
 #[test]
-fn skill_show_prints_full_content_without_installing() {
+fn skill_show_prints_abx_skill_without_installing() {
     let home = tempfile::tempdir().unwrap();
-    let skill = home.path().join(".agents/skills/agent-browser/SKILL.md");
+    let skill = home.path().join(".agents/skills/abx/SKILL.md");
     let out = abx(home.path()).args(["skill", "show"]).output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.starts_with("---\nname: agent-browser\n"), "{stdout}");
+    assert!(stdout.starts_with("---\nname: abx\n"), "{stdout}");
+    assert!(stdout.contains("description: Set up and operate abx node networks"), "{stdout}");
     assert!(
-        stdout.contains(
-            "description: Browser automation and abx node-network operations through abw."
-        ),
+        stdout.contains("allowed-tools: Bash(abx:*), Bash(abw:*), Bash(npm:*), Bash(ssh:*)"),
         "{stdout}"
     );
-    assert!(stdout.contains("allowed-tools: Bash(abw:*), Bash(abx:*)"), "{stdout}");
-    assert!(stdout.contains("## 工作流 1：执行浏览器任务"), "{stdout}");
-    assert!(stdout.contains("## 工作流 2：连接新机器"), "{stdout}");
+    assert!(stdout.contains("## 接通机器（安装 → hub → node → 审批）"), "{stdout}");
+    assert!(stdout.contains("## 使用已接通的链路"), "{stdout}");
     assert!(stdout.contains("## 诊断"), "{stdout}");
-    assert!(stdout.contains("abw skills get core"), "{stdout}");
     assert!(stdout.contains("abx init --as hub"), "{stdout}");
     assert!(stdout.contains("abx hub approve"), "{stdout}");
+    assert!(stdout.contains("abw --node"), "{stdout}");
     assert!(stdout.contains("<!-- managed by abx -->"), "{stdout}");
-    assert!(!stdout.contains("## abx 扩展"), "{stdout}");
+    assert!(!stdout.contains("name: agent-browser"), "{stdout}");
     assert!(!skill.exists(), "show 不应安装 skill");
 
     let help = abx(home.path()).args(["--help"]).output().unwrap();
@@ -732,32 +730,25 @@ fn skill_show_prints_full_content_without_installing() {
 }
 
 #[test]
-fn skill_show_json_and_custom_name() {
+fn skill_show_json_returns_abx_skill_metadata() {
     let home = tempfile::tempdir().unwrap();
-    let out =
-        abx(home.path()).args(["skill", "show", "--name", "my-abw", "--json"]).output().unwrap();
+    let out = abx(home.path()).args(["skill", "show", "--json"]).output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["ok"], true);
-    assert_eq!(value["data"]["name"], "my-abw");
+    assert_eq!(value["data"]["name"], "abx");
     assert_eq!(value["data"]["source"], "embedded");
     assert_eq!(
         value["data"]["path"],
-        serde_json::json!(home.path().join(".agents/skills/my-abw/SKILL.md"))
+        serde_json::json!(home.path().join(".agents/skills/abx/SKILL.md"))
     );
-    assert!(value["data"]["content"].as_str().unwrap().starts_with("---\nname: my-abw\n"));
-
-    let bad =
-        abx(home.path()).args(["skill", "show", "--name", "../bad", "--json"]).output().unwrap();
-    assert_eq!(bad.status.code(), Some(1));
-    let err: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
-    assert_eq!(err["ok"], false);
+    assert!(value["data"]["content"].as_str().unwrap().starts_with("---\nname: abx\n"));
 }
 
 #[test]
 fn skill_install_dry_run_then_force_backup_and_uninstall_restore() {
     let home = tempfile::tempdir().unwrap();
-    let skill = home.path().join(".agents/skills/agent-browser/SKILL.md");
+    let skill = home.path().join(".agents/skills/abx/SKILL.md");
     let dry = abx(home.path()).args(["skill", "install", "--dry-run"]).output().unwrap();
     assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
     let stdout = String::from_utf8_lossy(&dry.stdout);
@@ -768,14 +759,12 @@ fn skill_install_dry_run_then_force_backup_and_uninstall_restore() {
     let out = abx(home.path()).args(["skill", "install"]).output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let text = fs::read_to_string(&skill).unwrap();
-    assert!(text.starts_with("---\nname: agent-browser\n"), "{text}");
-    assert!(text.contains("allowed-tools: Bash(abw:*), Bash(abx:*)"), "{text}");
-    assert!(text.contains("## 工作流 1：执行浏览器任务"), "{text}");
-    assert!(text.contains("## 工作流 2：连接新机器"), "{text}");
+    assert!(text.starts_with("---\nname: abx\n"), "{text}");
+    assert!(text.contains("abx init --as hub"), "{text}");
+    assert!(text.contains("abx init --as node --hub"), "{text}");
+    assert!(text.contains("abx hub approve"), "{text}");
     assert!(text.contains("abw --session \"$SESSION\" open https://example.com"), "{text}");
-    assert!(text.contains("abw skills get core"), "{text}");
     assert!(text.contains("<!-- managed by abx -->"), "{text}");
-    assert!(!text.contains("## abx 扩展"), "{text}");
     // 安装结果与 `abx skill show` 完全一致
     let shown = abx(home.path()).args(["skill", "show"]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&shown.stdout), text);
@@ -794,16 +783,6 @@ fn skill_install_dry_run_then_force_backup_and_uninstall_restore() {
     let un = abx(home.path()).args(["skill", "uninstall"]).output().unwrap();
     assert!(un.status.success(), "stderr: {}", String::from_utf8_lossy(&un.stderr));
     assert_eq!(fs::read_to_string(&skill).unwrap(), "CUSTOM OLD SKILL");
-}
-
-#[test]
-fn skill_install_custom_name() {
-    let home = tempfile::tempdir().unwrap();
-    let out = abx(home.path()).args(["skill", "install", "--name", "my-abw"]).output().unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let path = home.path().join(".agents/skills/my-abw/SKILL.md");
-    let text = fs::read_to_string(path).unwrap();
-    assert!(text.starts_with("---\nname: my-abw\n"), "{text}");
 }
 
 #[test]
@@ -849,7 +828,7 @@ fn skill_uninstall_dry_run_keeps_file() {
     let home = tempfile::tempdir().unwrap();
     let install = abx(home.path()).args(["skill", "install"]).output().unwrap();
     assert!(install.status.success());
-    let path = home.path().join(".agents/skills/agent-browser/SKILL.md");
+    let path = home.path().join(".agents/skills/abx/SKILL.md");
     assert!(path.exists());
     let dry = abx(home.path()).args(["skill", "uninstall", "--dry-run"]).output().unwrap();
     assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
