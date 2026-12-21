@@ -247,10 +247,26 @@ fn before_double_dash(pass: &[String]) -> impl Iterator<Item = &String> {
     pass.iter().take_while(|arg| arg.as_str() != "--")
 }
 
-/// 是否为纯信息命令（`-h` / `--help` / `-V` / `--version`，只看 `--` 之前）。
+/// 是否为纯信息命令（`-h` / `--help` / `-V` / `--version`，或 `skills ...` / `session id ...`）。
+///
+/// 这些命令只读取当前版本的说明或 session id，不需要刷新 state、注入 `--state`
+/// 或写 session 注册表。
 #[must_use]
 pub fn is_info_command(pass: &[String]) -> bool {
-    before_double_dash(pass).any(|arg| matches!(arg.as_str(), "-h" | "--help" | "-V" | "--version"))
+    let before: Vec<&String> = before_double_dash(pass).collect();
+    let Some(first) = before.first() else {
+        return false;
+    };
+    if matches!(first.as_str(), "-h" | "--help" | "-V" | "--version") {
+        return true;
+    }
+    if before.iter().any(|arg| matches!(arg.as_str(), "-h" | "--help" | "-V" | "--version")) {
+        return true;
+    }
+    if first.as_str() == "skills" {
+        return true;
+    }
+    first.as_str() == "session" && before.get(1).is_some_and(|arg| arg.as_str() == "id")
 }
 
 /// 解析 session 名：`--session <name>`（或 `--session=<name>`）> `AGENT_BROWSER_SESSION`。
@@ -671,6 +687,28 @@ mod tests {
         }
         // `--` 之后的 --help 不算信息命令
         let parsed = parse_args(&args(&["echo", "--", "--help"])).unwrap();
+        assert!(!is_info_command(&parsed.pass));
+    }
+
+    #[test]
+    fn skills_and_session_id_are_pure_passthrough() {
+        for raw in [
+            vec!["skills", "list"],
+            vec!["skills", "get", "core"],
+            vec!["skills", "get", "core", "--full"],
+            vec!["session", "id", "--scope", "worktree"],
+        ] {
+            let parsed = parse_args(&args(&raw)).unwrap();
+            let plan = build_plan(&input(&parsed, "/s.json"));
+            assert!(plan.info_only, "{raw:?}");
+            assert!(plan.argv == args(&raw), "{raw:?} -> {:?}", plan.argv);
+            assert!(!plan.refresh_state, "{raw:?}");
+            assert!(!plan.inject_state, "{raw:?}");
+            assert!(!plan.register, "{raw:?}");
+            assert!(plan.session.is_none(), "{raw:?}");
+        }
+        // 普通 session 操作仍然走正常路径
+        let parsed = parse_args(&args(&["session", "list"])).unwrap();
         assert!(!is_info_command(&parsed.pass));
     }
 

@@ -36,7 +36,8 @@ abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）
   -V, --version             显示 abw 版本
 
 其余参数（包括 --session、--state、--cdp、--auto-connect、--help 等）原样透传给
-agent-browser；`--` 之后的内容一律透传。
+agent-browser；`--` 之后的内容一律透传。信息命令 `abw skills get core` /
+`abw session id --scope worktree` 不刷新 state、不注入 --state。
 ";
 
 fn main() -> ExitCode {

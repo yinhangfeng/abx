@@ -171,19 +171,19 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 - 目标机器 Chrome 需打开 `chrome://inspect/#remote-debugging` 并开启「Allow remote debugging」；`abw --node` 展开为 `--cdp <本地端口> --pin-tab`，记录为 external（不注入 state）。
 - 不提供 `abx remote up/status/down/setup/uninstall`。
 
-### F9 全局 skill 安装（`abx skill`）
+### F9 内置 skill 与安装（`abx skill`）
 
-- `abx skill show [--name <skill-name>] [--json]`：只读输出 `install` 将写入的完整 `SKILL.md`（含「abx 扩展」），不落盘；优先使用已安装 agent-browser 包自带 stub，否则用内置副本。`--json` 输出 `{ ok, data: { name, path, source, content } }`。
+- abx 自带一份真正的、随 CLI 版本发布的 `SKILL.md`（源码 `crates/abx/skills/agent-browser/SKILL.md`，编译时 `include_str!` 进二进制），不再读取或改写第三方 agent-browser stub。
+  - frontmatter：`name: agent-browser`（安装时按目录名改写）、面向模型调用的 `description`（浏览器自动化 / 登录态与 cookie 同步 / 远程 Chrome / abx hub-node 安装连接与诊断的触发分支）、`allowed-tools: Bash(abw:*), Bash(abx:*)`。
+  - 正文按 writing-for-agents 组织：带完成标准的工作流（浏览器任务、hub/node 接入）、按需 `abw skills get core` / `abx --help` 渐进披露参考、诊断与边界；末尾带 `<!-- managed by abx -->` 托管标记。
+- `abx skill show [--name <skill-name>] [--json]`：只读输出内置完整 `SKILL.md`，不落盘；`--json` 输出 `{ ok, data: { name, path, source: "embedded", content } }`。
 - `abx skill install [--name <skill-name>] [--force]`：
-  - 默认 `--name agent-browser`，目标 `~/.agents/skills/<name>/SKILL.md`，**覆盖**已存在的同名官方 skill。
-  - 内容 = 官方 agent-browser skill（discovery stub）改版：
-    - 所有命令示例的 `agent-browser` 替换为 `abw`；
-    - frontmatter `allowed-tools: Bash(agent-browser:*)` → `Bash(abw:*)`；`name` 按 skill 目录名；
-    - 在正文追加「abx 扩展」章节：默认 cookie 同步与 `--no-cookie-sync`；`session id --scope worktree` 规范；什么时候不要同步；`abx watch` 与 `abx inject`；节点网络 `abw --node` / 本机 `abw --remote`；`abx doctor` 排错；局限（仅 cookie、DBSC、localStorage）。
-  - 官方 skill 内容来源：从已安装的 agent-browser 包（`skills/agent-browser/SKILL.md`）读取；找不到时用 abx 内置副本（随 abx 发布更新）。
+  - 默认 `--name agent-browser`，目标 `~/.agents/skills/<name>/SKILL.md`，**覆盖**已存在的同名官方 skill，让浏览器任务自动走 `abw`。
+  - 写入内置 skill（仅改写 frontmatter `name`）；与 `abx skill show` 输出一致。
   - 备份旧文件（`SKILL.md.bak.<timestamp>`）或 `abx skill uninstall` 恢复。
 - `abx skill uninstall [--name ...]`。
 - 支持 `--dry-run` 查看将写入的内容摘要。
+- `abw skills ...` 与 `abw session id ...` 属于纯信息命令：透传给 agent-browser，不刷新 state、不注入 `--state`、不写 session 注册表。
 
 ### F10 诊断与状态
 
@@ -258,7 +258,7 @@ abw [--no-cookie-sync] [--strict-cookie-sync] [--remote [port]] [--node <id[:por
 1. **分发方式**：GitHub Releases 预编译二进制（推荐，配合 cargo-dist）+ 安装脚本 / Homebrew tap / `cargo install`？内网环境是否需要镜像源配置？
 2. **agent-browser 获取**：`abw` 只解析已有的 agent-browser，还是 `abx init` 可以在缺失时引导安装（`npm i -g agent-browser` / `agent-browser install`）？
 3. **agentcookie 版本策略**：固定版本号随 abx 发布更新，还是支持配置任意版本？`abx upgrade` 行为？
-4. **skill 的官方内容来源**：从已安装 agent-browser 包读取（需要能找到包路径），还是由 abx 内置并随 abx 发布？前者更新及时、后者不依赖包结构。
+4. **skill 内容来源**：由 abx 内置并随 abx 发布（详见 ADR 0014）；不依赖 agent-browser 包结构，内容与 CLI 版本一致。
 5. **配置格式**：TOML（Rust 生态常见）还是 JSON？
 6. **watcher 注入策略细化**：sidecar 变化时对 managed session 是「全量重写 3000 条」还是「仅增量变化」？是否需要注入限流/去抖（例如 sidecar 5 秒内多次变化合并一次）？
 7. **Mac 上是否默认安装 agentcookie source**：已决定 macOS node 默认 `cookie_sync=source`，`abx init` 自动写 `source.yaml` 的 `sink.url=http://127.0.0.1:9999` 与由 network token 派生的 `security.shared_secret`；审批后自动补齐并重启服务。
@@ -268,7 +268,7 @@ abw [--no-cookie-sync] [--strict-cookie-sync] [--remote [port]] [--node <id[:por
 1. **分发**：npm 主包 `abx-cli` + 4 个平台子包（`scripts/publish-npm.sh`）；GitHub Release 提供 `abx-<tag>-<platform>.tar.gz` 与 sha256。各机器独立安装 `npm install -g abx-cli` 并执行 `abx init --as node --hub <hub>`，由 hub 审批入网。
 2. **agent-browser 获取**：`abw` 只解析已有的 agent-browser（`ABX_AGENT_BROWSER` / 配置 / PATH）；缺失时提示 `npm i -g agent-browser`，不自动安装。
 3. **agentcookie 版本策略**：固定版本 `v1.11.0` 随 abx 发布更新；托管于 `~/.local/share/abx/bin/agentcookie-v1.11.0`，支持 `ABX_AGENTCOOKIE` / `ABX_AGENTCOOKIE_MIRROR` / `ABX_AGENTCOOKIE_ASSET` 覆盖；未提供 `abx upgrade`。
-4. **skill 来源**：优先读取已安装 agent-browser 包内 `skills/agent-browser/SKILL.md`，找不到时使用内置 stub。
+4. **skill 来源**：abx 内置完整 `SKILL.md`（`crates/abx/skills/agent-browser/SKILL.md`），`show` 与 `install` 共用；不再读取 agent-browser 包内 stub。
 5. **配置格式**：TOML（`~/.config/abx/config.toml`）。
 6. **watcher 注入策略**：sidecar mtime 变化时对活跃 managed session 全量分块 `Storage.setCookies`（每块 500 条）；watch 轮询间隔由 `watch.interval_ms` 控制（最小 500ms），不额外去抖。
 7. **配对**：`security.shared_secret` 由节点网络 token 域分离派生并自动写入 `source.yaml` / `sink.yaml`；hub 审批与 token 轮换后自动刷新对应配置并重启 cookie 服务，无需手工复制或 agentcookie 配对码。

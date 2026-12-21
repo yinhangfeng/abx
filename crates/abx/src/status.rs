@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::LoadedConfig;
 use crate::inject::read_state_cookies;
 use crate::registry::RegistryStore;
-use crate::skill::{DEFAULT_SKILL_NAME, EXTENSION_HEADING, skill_file_path};
+use crate::skill::{DEFAULT_SKILL_NAME, SKILL_MARKER, skill_file_path};
 use crate::sync::{read_sidecar, unix_now, write_atomic};
 use crate::system::System;
 
@@ -167,7 +167,7 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
         .read_to_string(&skill_path)
         .ok()
         .flatten()
-        .is_some_and(|text| text.contains(EXTENSION_HEADING));
+        .is_some_and(|text| text.contains(SKILL_MARKER));
 
     StatusReport {
         state,

@@ -184,7 +184,7 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// 查看/安装/卸载全局 agent-browser 改版 skill（`abx skill show` 输出完整说明）。
+    /// 查看/安装/卸载 abx 内置的 agent-browser + abx skill（`abx skill show` 输出完整说明）。
     Skill {
         #[command(subcommand)]
         command: SkillCommand,
@@ -211,11 +211,11 @@ enum SkillCommand {
         /// skill 目录名（默认 agent-browser）。
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
-        /// 输出 JSON envelope（含 name / path / source / content）。
+        /// 输出 JSON envelope（含 name / path / source / content；source 为 embedded）。
         #[arg(long)]
         json: bool,
     },
-    /// 安装改版 skill（默认覆盖 ~/.agents/skills/agent-browser）。
+    /// 安装内置 skill（默认覆盖 ~/.agents/skills/agent-browser）。
     Install {
         /// skill 目录名（默认 agent-browser）。
         #[arg(long, value_name = "NAME")]
@@ -226,7 +226,7 @@ enum SkillCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// 卸载改版 skill。
+    /// 卸载内置 skill。
     Uninstall {
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
@@ -896,14 +896,10 @@ fn cmd_skill(command: SkillCommand) -> ExitCode {
         },
         SkillCommand::Install { name, force, dry_run } => {
             let opts = abx::skill::SkillInstallOptions { name: name.clone(), force, dry_run };
-            match abx::skill::install(&loaded, &opts, None, &abx::system::RealSystem) {
+            match abx::skill::install(&loaded, &opts, &abx::system::RealSystem) {
                 Ok(outcome) => {
                     if outcome.dry_run {
-                        let skill_name =
-                            name.unwrap_or_else(|| abx::skill::DEFAULT_SKILL_NAME.to_string());
-                        let stub = abx::skill::find_official_stub(&loaded)
-                            .unwrap_or_else(|| abx::skill::BUILTIN_STUB.to_string());
-                        let content = abx::skill::transform_skill(&stub, &skill_name);
+                        let content = abx::skill::render_skill(&outcome.name);
                         let lines = content.lines().count();
                         println!(
                             "[dry-run] 将写入 skill：{}（{} 行，{} 字节）",
@@ -911,10 +907,7 @@ fn cmd_skill(command: SkillCommand) -> ExitCode {
                             lines,
                             content.len()
                         );
-                        println!(
-                            "[dry-run] 内容已改版为 abw 并包含「{}」章节",
-                            abx::skill::EXTENSION_HEADING
-                        );
+                        println!("[dry-run] 内容为 abx 内置 skill（包含托管标记）");
                         if let Some(backup) = &outcome.backup {
                             println!("[dry-run] 覆盖前将备份到：{}", backup.display());
                         }

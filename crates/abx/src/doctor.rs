@@ -7,7 +7,7 @@ use crate::agentcookie::resolve_binary;
 use crate::config::LoadedConfig;
 use crate::inject::read_state_cookies;
 use crate::registry::RegistryStore;
-use crate::skill::{DEFAULT_SKILL_NAME, EXTENSION_HEADING, skill_file_path};
+use crate::skill::{DEFAULT_SKILL_NAME, SKILL_MARKER, skill_file_path};
 use crate::sync::read_sidecar;
 use crate::system::System;
 use crate::templates::{
@@ -347,13 +347,16 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
 fn check_skill(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
     let path = skill_file_path(loaded, DEFAULT_SKILL_NAME);
     match sys.read_to_string(&path) {
-        Ok(Some(text)) if text.contains(EXTENSION_HEADING) => {
+        Ok(Some(text)) if text.contains(SKILL_MARKER) => {
             report.push("skill", CheckStatus::Ok, format!("已安装：{}", path.display()));
         }
         Ok(Some(_)) => report.push(
             "skill",
             CheckStatus::Warn,
-            format!("{} 存在但不是 abw 改版（可运行 abx skill install --force）", path.display()),
+            format!(
+                "{} 存在但不是 abx 内置 skill（可运行 abx skill install --force）",
+                path.display()
+            ),
         ),
         Ok(None) => {
             report.push("skill", CheckStatus::Warn, "未安装（运行 abx skill install）");

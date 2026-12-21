@@ -1012,7 +1012,7 @@ fn install_skill_report(
     summary: &mut InitSummary,
 ) {
     let opts = SkillInstallOptions { name: None, force: true, dry_run };
-    match skill::install(loaded, &opts, None, sys) {
+    match skill::install(loaded, &opts, sys) {
         Ok(out) => {
             let verb = if dry_run { "将安装 skill" } else { "已安装 skill" };
             if let Some(backup) = &out.backup {
