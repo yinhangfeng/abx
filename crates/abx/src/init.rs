@@ -455,13 +455,11 @@ fn init_source(
             ));
         }
         SourceYamlDecision::Write { content, backup_existing } => {
-            if backup_existing {
-                if let Some(old) = &existing {
-                    let backup = backup_path(&source_yaml_path, unix_now());
-                    summary.action(format!("备份已有 source.yaml → {}", backup.display()));
-                    if !dry_run {
-                        sys.write_file(&backup, old, 0o600)?;
-                    }
+            if backup_existing && let Some(old) = &existing {
+                let backup = backup_path(&source_yaml_path, unix_now());
+                summary.action(format!("备份已有 source.yaml → {}", backup.display()));
+                if !dry_run {
+                    sys.write_file(&backup, old, 0o600)?;
                 }
             }
             summary.action(format!("写入 source.yaml: {}", source_yaml_path.display()));

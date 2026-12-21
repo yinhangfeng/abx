@@ -70,18 +70,18 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let loaded = load_config_lenient();
-    if let Some(node) = parsed.node.clone() {
-        if !is_info_command(&parsed.pass) {
-            if let Some(err) = node_arg_conflict(&parsed) {
+    if let Some(node) = parsed.node.clone()
+        && !is_info_command(&parsed.pass)
+    {
+        if let Some(err) = node_arg_conflict(&parsed) {
+            eprintln!("abw: {err}");
+            return ExitCode::from(2);
+        }
+        match prepare_node_forward(&loaded, &node, &mut parsed) {
+            Ok(()) => {}
+            Err(err) => {
                 eprintln!("abw: {err}");
-                return ExitCode::from(2);
-            }
-            match prepare_node_forward(&loaded, &node, &mut parsed) {
-                Ok(()) => {}
-                Err(err) => {
-                    eprintln!("abw: {err}");
-                    return ExitCode::from(1);
-                }
+                return ExitCode::from(1);
             }
         }
     }
@@ -97,14 +97,13 @@ fn main() -> ExitCode {
     };
     let mut plan = make_plan(&loaded, &parsed);
     // 同一 session 已在运行时不要重复传 --state：agent-browser 会重置当前页面。
-    if plan.inject_state {
-        if let Some(session) = plan.session.as_deref() {
-            if browser.list_sessions().is_ok_and(|sessions| sessions.iter().any(|s| s == session)) {
-                let state_path = loaded.state_path().to_string_lossy().into_owned();
-                plan.argv = strip_state_injection(&plan.argv, &state_path);
-                plan.inject_state = false;
-            }
-        }
+    if plan.inject_state
+        && let Some(session) = plan.session.as_deref()
+        && browser.list_sessions().is_ok_and(|sessions| sessions.iter().any(|s| s == session))
+    {
+        let state_path = loaded.state_path().to_string_lossy().into_owned();
+        plan.argv = strip_state_injection(&plan.argv, &state_path);
+        plan.inject_state = false;
     }
     if plan.refresh_state {
         match abx::sync::sync(&abx::sync::SyncOptions::from_loaded(&loaded, false)) {
@@ -128,10 +127,11 @@ fn main() -> ExitCode {
             loaded.state_path().display()
         );
     }
-    if plan.register && !plan.info_only {
-        if let Some(session) = &plan.session {
-            update_registry(&loaded, session, plan.mode);
-        }
+    if plan.register
+        && !plan.info_only
+        && let Some(session) = &plan.session
+    {
+        update_registry(&loaded, session, plan.mode);
     }
     run_browser(&browser, &plan)
 }

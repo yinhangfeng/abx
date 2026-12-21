@@ -94,12 +94,11 @@ pub fn sync(options: &SyncOptions) -> Result<SyncOutcome> {
     let sidecar_mtime = fs::metadata(&options.sidecar_db)
         .and_then(|m| m.modified())
         .with_context(|| format!("读取 sidecar 时间戳失败: {}", options.sidecar_db.display()))?;
-    if !options.force {
-        if let Some(state_mtime) = file_mtime(&options.state_path) {
-            if state_mtime >= sidecar_mtime {
-                return Ok(outcome_base(false, None, true));
-            }
-        }
+    if !options.force
+        && let Some(state_mtime) = file_mtime(&options.state_path)
+        && state_mtime >= sidecar_mtime
+    {
+        return Ok(outcome_base(false, None, true));
     }
     let rows = read_sidecar(&options.sidecar_db)?;
     let build_options =

@@ -174,11 +174,11 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
                 send_error(&mut socket, "node_id 或 listen_port 无效").await;
                 return;
             }
-            if let Some(addr) = advertise.as_deref().filter(|s| !s.trim().is_empty()) {
-                if let Err(err) = validate_advertise(addr) {
-                    send_error(&mut socket, format!("advertise 地址无效: {err}")).await;
-                    return;
-                }
+            if let Some(addr) = advertise.as_deref().filter(|s| !s.trim().is_empty())
+                && let Err(err) = validate_advertise(addr)
+            {
+                send_error(&mut socket, format!("advertise 地址无效: {err}")).await;
+                return;
             }
             handle_register(state, socket, peer, node_id, listen_port, advertise).await;
         }
@@ -261,11 +261,10 @@ async fn handle_register(
                     Ok(Some(NodeMessage::RelayFailed { stream_id, message })) => {
                         last_seen = Instant::now();
                         let mut pending = state.pending_relays.lock().await;
-                        if pending.get(&stream_id).is_some_and(|entry| entry.target_node == node_id) {
-                            if let Some(entry) = pending.remove(&stream_id) {
+                        if pending.get(&stream_id).is_some_and(|entry| entry.target_node == node_id)
+                            && let Some(entry) = pending.remove(&stream_id) {
                                 let _ = entry.tx.send(Err(message));
                             }
-                        }
                     }
                     Ok(Some(NodeMessage::Ping)) => {
                         last_seen = Instant::now();

@@ -91,14 +91,13 @@ pub fn parse_checksums(text: &str, filename: &str) -> Option<String> {
             continue;
         }
         if let Some((_, rest)) = line.split_once('(') {
-            if let Some((name_part, hash_part)) = rest.split_once(')') {
-                if name_part.trim() == filename {
-                    if let Some(hash) = hash_part.trim().strip_prefix('=') {
-                        let hash = hash.trim();
-                        if is_hex_sha256(hash) {
-                            return Some(hash.to_ascii_lowercase());
-                        }
-                    }
+            if let Some((name_part, hash_part)) = rest.split_once(')')
+                && name_part.trim() == filename
+                && let Some(hash) = hash_part.trim().strip_prefix('=')
+            {
+                let hash = hash.trim();
+                if is_hex_sha256(hash) {
+                    return Some(hash.to_ascii_lowercase());
                 }
             }
             continue;

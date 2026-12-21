@@ -171,25 +171,25 @@ async fn http_get(addr: &str, path: &str) -> Result<String> {
         let mut tmp = [0u8; 4096];
         let mut expected_total: Option<usize> = None;
         loop {
-            if let Some(total) = expected_total {
-                if buf.len() >= total {
-                    break;
-                }
+            if let Some(total) = expected_total
+                && buf.len() >= total
+            {
+                break;
             }
             let n = stream.read(&mut tmp).await.context("读取 HTTP 响应失败")?;
             if n == 0 {
                 break;
             }
             buf.extend_from_slice(&tmp[..n]);
-            if expected_total.is_none() {
-                if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
-                    if let Some(len) = headers.lines().find_map(|line| {
-                        line.strip_prefix("content-length:")
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                    }) {
-                        expected_total = Some(pos + 4 + len);
-                    }
+            if expected_total.is_none()
+                && let Some(pos) = find_subslice(&buf, b"\r\n\r\n")
+            {
+                let headers = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                if let Some(len) = headers.lines().find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                }) {
+                    expected_total = Some(pos + 4 + len);
                 }
             }
         }

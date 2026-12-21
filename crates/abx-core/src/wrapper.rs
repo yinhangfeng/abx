@@ -173,12 +173,12 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
         } else if let Some(value) = arg.strip_prefix("--node=") {
             parsed.node = Some(NodeSpec::parse(value)?);
         } else if arg == FLAG_REMOTE {
-            if let Some(next) = argv.get(i + 1) {
-                if looks_like_remote_spec(next) {
-                    parsed.remote = Some(parse_remote(next)?);
-                    i += 2;
-                    continue;
-                }
+            if let Some(next) = argv.get(i + 1)
+                && looks_like_remote_spec(next)
+            {
+                parsed.remote = Some(parse_remote(next)?);
+                i += 2;
+                continue;
             }
             parsed.remote = Some(RemoteSpec::Default);
         } else if let Some(value) = arg.strip_prefix("--remote=") {

@@ -195,10 +195,10 @@ pub fn find_official_stub(loaded: &LoadedConfig) -> Option<String> {
     let ancestors = exe.ancestors().take(5).map(Path::to_path_buf);
     for ancestor in ancestors {
         let candidate = ancestor.join("skills").join("agent-browser").join("SKILL.md");
-        if let Ok(text) = std::fs::read_to_string(&candidate) {
-            if !text.trim().is_empty() {
-                return Some(text);
-            }
+        if let Ok(text) = std::fs::read_to_string(&candidate)
+            && !text.trim().is_empty()
+        {
+            return Some(text);
         }
     }
     None

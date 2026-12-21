@@ -94,7 +94,7 @@ abw --version
 npm install -g abx-cli@alpha
 ```
 
-需要 Rust 1.85+（edition 2024）与 C 编译器（构建 bundled rusqlite），首次安装会在本地编译。
+需要 Rust 1.89+（edition 2024）与 C 编译器（构建 bundled rusqlite），首次安装会在本地编译。
 
 ### 从源码构建
 
