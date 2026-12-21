@@ -623,7 +623,7 @@ fn init_dry_run_plans_without_writing_files() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("[dry-run]"), "{stdout}");
     if cfg!(target_os = "macos") {
-        assert!(stdout.contains("LaunchAgent 已写入但暂不启动"), "{stdout}");
+        assert!(stdout.contains("LaunchAgent 将写入但暂不启动"), "{stdout}");
         assert!(stdout.contains("launchctl bootstrap"), "{stdout}");
     } else {
         assert!(stdout.contains("systemctl --user daemon-reload"), "{stdout}");
