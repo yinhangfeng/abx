@@ -48,8 +48,13 @@ jobs:
         run: |
           mkdir -p "dist/${{ matrix.platform }}"
           cp "target/${{ matrix.target }}/release/abx" "target/${{ matrix.target }}/release/abw" "dist/${{ matrix.platform }}/"
-          tar -C "dist/${{ matrix.platform }}" -czf "dist/abx-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz" abx abw
-          sha256sum "dist/abx-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz" > "dist/abx-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz.sha256"
+          archive="dist/abx-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz"
+          tar -C "dist/${{ matrix.platform }}" -czf "$archive" abx abw
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.platform }}
