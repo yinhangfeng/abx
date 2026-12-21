@@ -54,7 +54,7 @@ docs/adr/             架构决策记录
 
 - 提交信息遵循 Conventional Commits（`feat:`、`fix:`、`docs:`、`chore:`、`refactor:`、`test:`、`ci:`）。
 - 分支保护：`main` 通过 PR 合入。
-- 版本号在根 `Cargo.toml` 的 `[workspace.package].version`；打 tag `vX.Y.Z` 触发 cargo-dist 构建 GitHub Release 并发布 npm 包 `abx-cli`（bins：`abx`、`abw`）；npm 发布需要仓库 Secret `NPM_TOKEN`。
+- 版本号在根 `Cargo.toml` 的 `[workspace.package].version`；打 tag `vX.Y.Z` 触发 GitHub Actions 构建 GitHub Release 并发布 npm 包 `abx-cli`（bins：`abx`、`abw`）。npm 发布使用 GitHub Actions OIDC Trusted Publisher（workflow：`release.yml`），无需仓库 Secret `NPM_TOKEN`。
 - 对外承诺的接口（storageState JSON、`--json` envelope、CLI 参数）变更需要同步更新 `docs/PRD.md` 与 `docs/adr/`。
 
 ## 禁止事项

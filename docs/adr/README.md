@@ -12,3 +12,4 @@
 | [0006](0006-m5-remote-skill-doctor-status.md) | M5：`abx remote` 隧道、skill CLI、`abx doctor` 与 `abx status` | 已接受 |
 | [0007](0007-m6-docs-packaging.md) | M6：文档定稿、已实现契约、npm 打包验证与端到端清单 | 已接受 |
 | [0008](0008-v0.2-node-network-hardening.md) | v0.2 节点网络安全与可靠性加固 | 已接受 |
+| [0009](0009-npm-trusted-publisher.md) | npm Trusted Publisher 与首次占位发布 | 已接受 |

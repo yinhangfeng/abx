@@ -257,4 +257,4 @@ cd npm/abx-cli && npm pack --dry-run
 bash scripts/publish-npm.sh 0.1.0 /path/to/fake-dist --dry-run
 ```
 
-发布流程（`.github/workflows/release.yml`）：打 `vX.Y.Z` tag → 四平台构建 → 上传 GitHub Release 资产 → `scripts/publish-npm.sh` 发布 4 个平台子包与主包 `abx-cli`（需 `NPM_TOKEN`）。
+发布流程（`.github/workflows/release.yml`）：打 `vX.Y.Z` tag → 四平台构建 → 上传 GitHub Release 资产 → `scripts/publish-npm.sh` 发布 4 个平台子包与主包 `abx-cli`。npm 认证使用 GitHub Actions OIDC Trusted Publisher（workflow 文件名 `release.yml`），无需 `NPM_TOKEN`；`0.0.1-alpha` 是最初只用于预留包名和引导 Trusted Publisher 的占位版本，平台包尚未包含真实二进制。

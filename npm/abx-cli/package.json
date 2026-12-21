@@ -1,6 +1,6 @@
 {
   "name": "abx-cli",
-  "version": "0.0.0",
+  "version": "0.0.1-alpha",
   "description": "abx — sync Chrome logins to remote agent browsers (agentcookie + agent-browser kit). Provides abx and abw.",
   "license": "MIT",
   "repository": {
@@ -17,9 +17,9 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "abx-cli-darwin-arm64": "0.0.0",
-    "abx-cli-darwin-x64": "0.0.0",
-    "abx-cli-linux-arm64": "0.0.0",
-    "abx-cli-linux-x64": "0.0.0"
+    "abx-cli-darwin-arm64": "0.0.1-alpha",
+    "abx-cli-darwin-x64": "0.0.1-alpha",
+    "abx-cli-linux-arm64": "0.0.1-alpha",
+    "abx-cli-linux-x64": "0.0.1-alpha"
   }
 }

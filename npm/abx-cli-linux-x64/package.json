@@ -1,0 +1,14 @@
+{
+  "name": "abx-cli-linux-x64",
+  "version": "0.0.1-alpha",
+  "description": "Prebuilt abx and abw binaries for abx-cli on Linux x64.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yinhangfeng/abx.git"
+  },
+  "homepage": "https://github.com/yinhangfeng/abx",
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "files": ["bin"]
+}
