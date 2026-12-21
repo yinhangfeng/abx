@@ -58,12 +58,32 @@ impl RegistryStore {
         }
     }
 
-    /// 原子保存注册表（文件 0600、目录 0700）。
+    /// 在进程间锁保护下原子保存注册表（文件 0600、目录 0700）。
     ///
     /// # Errors
     ///
-    /// 序列化或写入失败时返回错误。
+    /// 获取锁、序列化或写入失败时返回错误。
     pub fn save(&self, registry: &Registry) -> Result<()> {
+        let _guard = crate::lock::acquire_lock(&self.path, "session 注册表")?;
+        self.save_unlocked(registry)
+    }
+
+    /// 在进程间锁保护下读取、修改并原子写回注册表。
+    ///
+    /// 适用于所有读改写场景，避免多个 `abw`/`abx watch`/`abx inject` 进程丢更新。
+    ///
+    /// # Errors
+    ///
+    /// 获取锁、读取、修改回调返回错误或写入失败时返回错误。
+    pub fn update<T>(&self, update: impl FnOnce(&mut Registry) -> Result<T>) -> Result<T> {
+        let _guard = crate::lock::acquire_lock(&self.path, "session 注册表")?;
+        let mut registry = self.load()?;
+        let out = update(&mut registry)?;
+        self.save_unlocked(&registry)?;
+        Ok(out)
+    }
+
+    fn save_unlocked(&self, registry: &Registry) -> Result<()> {
         let json = registry.to_json().map_err(|e| anyhow::anyhow!("{e}"))?;
         write_atomic(&self.path, &json)
     }
@@ -120,5 +140,33 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".bak."))
             .collect();
         assert_eq!(backups.len(), 1);
+    }
+
+    #[test]
+    fn concurrent_registry_updates_preserve_all_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RegistryStore::new(dir.path().join("sessions.json"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let store = store.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                store
+                    .update(|registry| {
+                        registry.set(&format!("s{i}"), SessionKind::Managed, true, 1);
+                        Ok(())
+                    })
+                    .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let registry = store.load().unwrap();
+        for i in 0..8 {
+            assert!(registry.get(&format!("s{i}")).is_some(), "缺少并发写入的 s{i}");
+        }
     }
 }

@@ -204,16 +204,17 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 - 免 token 入网：`abx init --as node` 自动生成 `node_key`，节点通过 `abx node hub add` 连接的一个或多个 hub 分别发送 `Enroll` 申请（每个 hub 从 `node_key` 独立派生申请密钥）；hub 用 `hub-nodes.json`（0600，密钥仅存 SHA-256 摘要）管理 `pending/approved/revoked`，`approve` 后节点自动获取并持久化对应 `[[node.hubs]].network_token`；`revoke` 拒绝注册并轮换共享 token，其他已批准节点自动用 `node_key` 重新获取；仅 approved 登记节点可注册，未登记节点即使持有共享 token 也拒绝（无旧模式兼容）。
 - 模型：固定地址节点作为 `hub`（自身也是节点），其余节点主动连接 hub 注册并保持控制长连接；连接方先向 hub `lookup`，有直连地址先尝试直连（900ms 超时），失败或不可达改走 hub 中继。
 - 默认监听 `127.0.0.1:7940`（仅回环）；跨机直连需显式 `--listen 0.0.0.0:7940`（监听非回环会告警）。`abx connect` 默认 `--local 127.0.0.1:0`（系统分配并打印实际地址）。
-- 安全与限额：控制协议与转发连接都校验共享 token（非空、常量时间比较）；token 只保存在 0600 配置（hub 自身的 `[node].network_token` 与 node 的 `[[node.hubs]].network_token`），不在日志/状态/错误信息中回显；`advertise` 必须是合法 `host:port`；并发连接上限 256（hub/node/本地转发器各自），每节点中继并发上限 256；同一 IP 60s 内鉴权失败 10 次封禁 30s；协议为明文 TCP 无 TLS，仅限可信局域网/WireGuard。
+- 安全与限额：控制协议与转发连接都校验共享 token（非空、常量时间比较）；token 只保存在 0600 配置（hub 自身的 `[node].network_token` 与 node 的 `[[node.hubs]].network_token`），不在日志/状态/错误信息中回显；`advertise` 必须是合法 `host:port`；并发连接上限 256（hub/node/本地转发器各自），每节点中继并发上限 256；同一 IP 60s 内鉴权失败 10 次封禁 30s；按 ADR 0017 审批即信任，已批准节点之间互信、不做逐节点 ACL/隔离，协议为明文 TCP 无 TLS，跨公网/不可信网络需部署层 WireGuard/Tailscale/SSH 加密。
 - 目标端口白名单：默认只允许 `remote.port`（9222），sink 节点自动加入 9998，额外端口需 `[node].allowed_ports`；目标节点与 hub 双侧校验，端口 0 永远拒绝。
-- 中继：`RelayJoin` 必须带 `node_id` 且与 hub 记录的 `target_node` 一致；`stream_id` 为随机 16 字节 hex；目标节点失败/不可达通过 `RelayFailed` 快速回传；`pending_relays` 在失败/超时/取消/节点离线时清理。
+- 中继：`RelayJoin` 必须带 `node_id` 且与 hub 记录的 `target_node` 一致；`stream_id` 由 CSPRNG 生成 16 字节 hex；目标节点失败/不可达通过 `RelayFailed` 快速回传；`pending_relays` 记录过期时间并在失败/超时/取消/新请求/节点离线时清理，晚到 `RelayJoin` 回错误后关闭连接。
+- 协议与连接加固：控制消息使用 `NodeEnvelope` 信封携带 `version`（当前 1，不支持版本断开）与可选 `req_id`（响应原样回显）；所有节点网络 TCP 连接启用 keepalive（30s 空闲 / 10s 间隔 / 3 次重试）；配置、state 与 session 注册表的读改写使用 `.lock` 进程间锁。
 - 可靠：控制连接双向 `Ping`/`Pong`（10s 间隔，35s 超时），node 断线按 2s→30s 指数退避 + 抖动重连；hub 可优雅关闭并通知节点；`--once` 转发中断返回非 0。
 - 初始化：`abx init --as hub|node` 合并 `[node]` 配置、保留 `allowed_ports` 与已有 `[[node.hubs]]`/`[[node.cookie_targets]]`、为旧无标记配置补 `# managed by abx` 标记（`uninstall` 可清理）、`--as hub` 清空上游 hubs 与 cookie_targets 与 node_key；id 缺省取主机名，hub 网络 token 缺省随机生成且不打印，node 缺省自动生成 `node_key` 且不要求 token；默认监听 hub `0.0.0.0:7940` / node `127.0.0.1:7940`；自动配置 cookie source/sink（source 仅准备本机 agentcookie 与 blocklist；sink 仅安装 `abx watch` 服务）；安装 `abx-hub`/`abx-node`（sink 额外 `abx-watch`）；`uninstall` 一并清理带托管标记的文件。
 - 诊断：`abx doctor` 增加 `node` 检查（network_token 或 node_key 任一有效；缺 hub 且未安装 hub 服务时 warn）；`abx status` 输出 `defaultCookieSource`、`cookieSources[{id,default,cookies,modifiedAt,statePath,stateExists}]` 与 `node{id,listen,hubs[{name,address,hasNetworkToken}],hasNetworkToken,hasNodeKey,cookieSync,cookieTargets[{name,hub,nodeId,enabled}]}`（字段名以实际 JSON 为准，不输出 token）。
 
 ## 7. 非功能需求
 
-- **安全**：state/注册表 0600，目录 0700；sidecar 只读打开；日志不打印 cookie 值；下载校验 sha256（macOS 另验签名）；cookie sink 只监听回环 127.0.0.1:9998，快照经节点网络隧道传输时在应用层加密并做 HMAC 认证；source 目录名校验仅允许 `[A-Za-z0-9_.-]` 且拒绝 `default`/`.` 开头；节点网络默认只监听回环、token 常量时间校验、目标端口白名单、连接与鉴权限额。
+- **安全**：state/注册表 0600，目录 0700；sidecar 只读打开；日志不打印 cookie 值；下载校验 sha256（macOS 另验签名）；cookie sink 只监听回环 127.0.0.1:9998，快照经节点网络隧道传输时在应用层加密并做 HMAC 认证；source 目录名校验仅允许 `[A-Za-z0-9_.-]` 且拒绝 `default`/`.` 开头；节点网络默认只监听回环、token 常量时间校验、目标端口白名单、连接与鉴权限额；节点网络信任模型为审批即信任（ADR 0017）；配置/state/注册表读改写由 `.lock` 进程间锁保护。
 - **可靠**：state 原子写；单条转发连接异常隔离；watcher 单 session 失败不影响其他；服务由 systemd/launchd 保活；节点断线指数退避自动重连。
 - **兼容**：macOS arm64、Linux x64（glibc）为首要目标；Linux arm64 / macOS x64 次之；需要 docker/CI 交叉构建。
 - **性能**：state 生成 + 注入在典型 1500~3000 条 cookie 下应在秒级完成；watcher 空轮询开销极低。

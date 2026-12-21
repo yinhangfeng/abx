@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use abx_core::NodeMessage;
+use abx_core::{NodeEnvelope, NodeMessage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener as TokioListener;
 use tokio::net::TcpStream;
@@ -178,11 +178,12 @@ async fn wait_online(hub_addr: SocketAddr, token: &str, node_id: &str) {
 async fn raw_exchange(addr: SocketAddr, msg: &NodeMessage) -> NodeMessage {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     write_message(&mut stream, msg).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), read_message(&mut stream))
+    tokio::time::timeout(Duration::from_secs(2), read_envelope(&mut stream))
         .await
         .unwrap()
         .unwrap()
         .unwrap()
+        .message
 }
 
 async fn echo_roundtrip(mut stream: TcpStream, payload: &[u8]) {
@@ -207,11 +208,14 @@ fn token_matches_is_length_and_value_checked() {
 
 #[test]
 fn random_stream_ids_are_unique_and_hex() {
-    let a = random_stream_id(1);
-    let b = random_stream_id(2);
+    let a = random_stream_id().unwrap();
+    let b = random_stream_id().unwrap();
     assert_eq!(a.len(), 32);
     assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_ne!(a, b);
+    let req = new_req_id().unwrap();
+    assert_eq!(req.len(), 16);
+    assert!(req.bytes().all(|b| b.is_ascii_hexdigit()));
 }
 
 #[test]
@@ -609,11 +613,16 @@ async fn node_responds_to_control_ping_with_pong() {
         start_leaf("leaf", "secret", fake_hub_addr, None, vec![9222]).await;
 
     let (mut control, _) = fake_hub.accept().await.unwrap();
-    let register = read_message(&mut control).await.unwrap().unwrap();
-    assert!(matches!(register, NodeMessage::Register { .. }));
-    write_message(&mut control, &NodeMessage::RegisterOk { node_id: "leaf".to_string() })
-        .await
-        .unwrap();
+    let register = read_envelope(&mut control).await.unwrap().unwrap();
+    assert!(matches!(register.message, NodeMessage::Register { .. }));
+    assert!(register.req_id.is_some(), "Register 请求应携带 req_id");
+    write_reply(
+        &mut control,
+        register.req_id.as_deref(),
+        &NodeMessage::RegisterOk { node_id: "leaf".to_string() },
+    )
+    .await
+    .unwrap();
     write_message(&mut control, &NodeMessage::Ping).await.unwrap();
     let pong = tokio::time::timeout(Duration::from_secs(2), read_message(&mut control))
         .await
@@ -1121,4 +1130,78 @@ async fn native_cookie_sync_pushes_multiple_sources_through_node_network() {
     node_task.abort();
     hub_task.abort();
     sink_task.abort();
+}
+
+#[tokio::test]
+async fn hub_echoes_req_id_and_rejects_unknown_protocol_version() {
+    let (addr, _hub) = start_hub("hub", "tok", vec![]).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = NodeEnvelope::new(NodeMessage::Lookup {
+        token: "tok".to_string(),
+        node_id: "hub".to_string(),
+    })
+    .with_req_id("trace-123");
+    write_envelope(&mut stream, &request).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), read_envelope(&mut stream))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.version, NODE_PROTOCOL_VERSION);
+    assert_eq!(reply.req_id.as_deref(), Some("trace-123"));
+    assert!(matches!(reply.message, NodeMessage::LookupOk { online: true, .. }));
+
+    let mut invalid = b"{\"version\":2,\"type\":\"ping\"}\n".as_slice();
+    let err = read_envelope(&mut invalid).await.unwrap_err();
+    assert!(format!("{err:#}").contains("不支持的节点协议版本"), "{err:#}");
+
+    // 真实连接上 hub 会记录握手失败并直接关闭连接。
+    let mut bad = TcpStream::connect(addr).await.unwrap();
+    bad.write_all(b"{\"version\":2,\"type\":\"ping\"}\n").await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(2), read_envelope(&mut bad))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(closed.is_none(), "不支持的协议版本应被 hub 拒绝并断开");
+}
+
+#[tokio::test]
+async fn late_relay_join_is_rejected_and_socket_closed() {
+    let (addr, _hub) = start_hub("hub", "tok", vec![]).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req_id = write_request(
+        &mut stream,
+        &NodeMessage::RelayJoin {
+            token: "tok".to_string(),
+            stream_id: "missing-stream".to_string(),
+            node_id: "hub".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), read_reply(&mut stream, &req_id))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        reply,
+        NodeMessage::Error { message, .. } if message.contains("不存在或已过期")
+    ));
+    let mut buf = [0_u8; 1];
+    let read =
+        tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(read, 0, "晚到的 RelayJoin 收到错误后连接应被关闭");
+}
+
+#[tokio::test]
+async fn tcp_keepalive_can_be_enabled_on_node_network_streams() {
+    let listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    configure_tcp_keepalive(&client, "test");
+    configure_tcp_keepalive(&server, "test");
+    assert!(socket2::SockRef::from(&client).keepalive().unwrap());
+    assert!(socket2::SockRef::from(&server).keepalive().unwrap());
 }

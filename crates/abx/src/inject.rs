@@ -266,7 +266,10 @@ pub async fn inject_all_managed(
     let result = inject_managed_sessions(&mut registry, &opts, &mut report).await;
     report.would_inject = result.would_inject;
     if !dry_run && !result.pruned.is_empty() {
-        store.save(&registry)?;
+        store.update(|registry| {
+            registry.prune_inactive(&active);
+            Ok(())
+        })?;
     }
     Ok(report)
 }

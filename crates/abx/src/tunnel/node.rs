@@ -15,8 +15,9 @@ use tokio::sync::{Semaphore, mpsc};
 use super::{
     AuthLimiter, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MAX_CONNECTIONS,
     RECONNECT_MAX, RECONNECT_MIN, TCP_CONNECT_TIMEOUT, authenticate_any, bridge_or_log,
-    connect_local, log, port_allowed, read_message, send_error, shutdown_signal,
-    try_acquire_permit, validate_advertise, write_message,
+    configure_tcp_keepalive, connect_local, log, port_allowed, read_envelope, read_message,
+    read_reply, send_error, shutdown_signal, try_acquire_permit, validate_advertise, write_message,
+    write_reply, write_request,
 };
 
 /// hub 以结构化 `invalid_token` 错误拒绝注册时返回的标记错误，避免靠错误文案子串判断。
@@ -86,7 +87,10 @@ struct NodeState {
 /// # Errors
 ///
 /// token / `node_id` 为空、`advertise` 非法、监听绑定失败或 cookie 转发端口绑定失败等返回错误。
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "节点协议握手处理函数参数来自消息字段，拆分结构体反而增加调用噪音"
+)]
 pub async fn run_node(
     listen: SocketAddr,
     node_id: String,
@@ -175,7 +179,10 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "节点协议握手处理函数参数来自消息字段，拆分结构体反而增加调用噪音"
+)]
 pub(super) async fn serve_node_with_identity<F>(
     listener: TcpListener,
     node_id: String,
@@ -210,7 +217,10 @@ where
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "节点协议握手处理函数参数来自消息字段，拆分结构体反而增加调用噪音"
+)]
 async fn serve_node_multi<F>(
     listener: TcpListener,
     node_id: String,
@@ -301,6 +311,7 @@ async fn serve_node_listener(listener: TcpListener, state: Arc<NodeState>) {
     loop {
         match listener.accept().await {
             Ok((socket, peer)) => {
+                configure_tcp_keepalive(&socket, "node");
                 if state.auth.is_blocked(peer.ip()) {
                     log("node", &format!("拒绝 {peer}：鉴权失败次数过多，暂时封禁"));
                     continue;
@@ -321,11 +332,11 @@ async fn serve_node_listener(listener: TcpListener, state: Arc<NodeState>) {
 }
 
 async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: Arc<NodeState>) {
-    let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut socket)).await {
-        Ok(Ok(Some(msg))) => msg,
+    let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_envelope(&mut socket)).await {
+        Ok(Ok(Some(envelope))) => envelope,
         Ok(Ok(None)) => return,
         Ok(Err(err)) => {
-            log("node", &format!("{peer} 握手读取失败: {err:#}"));
+            log("node", &format!("{peer} 握手失败: {err:#}"));
             return;
         }
         Err(_) => {
@@ -333,7 +344,9 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
             return;
         }
     };
-    match first {
+    let req_id = first.req_id;
+    let req_id = req_id.as_deref();
+    match first.message {
         NodeMessage::Connect { token, target_port } => {
             let expected: Vec<String> = state
                 .tokens
@@ -341,16 +354,19 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
                 .filter_map(|slot| slot.read().ok().map(|value| value.clone()))
                 .filter(|value| !value.trim().is_empty())
                 .collect();
-            if !authenticate_any(&state.auth, &expected, peer.ip(), &token, &mut socket).await {
+            if !authenticate_any(&state.auth, &expected, peer.ip(), &token, req_id, &mut socket)
+                .await
+            {
                 return;
             }
             if target_port == 0 {
-                send_error(&mut socket, "target_port 无效").await;
+                send_error(&mut socket, req_id, "target_port 无效").await;
                 return;
             }
             if !port_allowed(&state.allowed_ports, target_port) {
                 send_error(
                     &mut socket,
+                    req_id,
                     format!("目标端口 {target_port} 不在允许转发列表（[node].allowed_ports）"),
                 )
                 .await;
@@ -359,16 +375,18 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
             let mut target = match connect_local(target_port).await {
                 Ok(stream) => stream,
                 Err(err) => {
-                    send_error(&mut socket, err.to_string()).await;
+                    send_error(&mut socket, req_id, err.to_string()).await;
                     return;
                 }
             };
-            if write_message(&mut socket, &NodeMessage::ConnectOk).await.is_err() {
+            if write_reply(&mut socket, req_id, &NodeMessage::ConnectOk).await.is_err() {
                 return;
             }
             bridge_or_log(&mut socket, &mut target, "node 直连").await;
         }
-        _ => send_error(&mut socket, "节点仅接受直连 Connect 握手").await,
+        _ => {
+            let _ = send_error(&mut socket, req_id, "节点仅接受直连 Connect 握手").await;
+        }
     }
 }
 
@@ -492,7 +510,8 @@ async fn enroll_with_hub(
         .await
         .context("连接 hub 超时")?
         .with_context(|| format!("连接 hub {hub_addr} 失败"))?;
-    write_message(
+    configure_tcp_keepalive(&socket, "node->hub");
+    let req_id = write_request(
         &mut socket,
         &NodeMessage::Enroll {
             node_id: node_id.to_string(),
@@ -502,7 +521,7 @@ async fn enroll_with_hub(
         },
     )
     .await?;
-    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut socket))
+    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_reply(&mut socket, &req_id))
         .await
         .context("等待 hub 审批结果超时")?
         .context("读取 hub 审批结果失败")?;
@@ -533,7 +552,8 @@ async fn hub_session(
         .await
         .context("连接 hub 超时")?
         .with_context(|| format!("连接 hub {hub_addr} 失败"))?;
-    write_message(
+    configure_tcp_keepalive(&socket, "node->hub");
+    let req_id = write_request(
         &mut socket,
         &NodeMessage::Register {
             token: token.to_string(),
@@ -543,7 +563,7 @@ async fn hub_session(
         },
     )
     .await?;
-    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut socket))
+    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_reply(&mut socket, &req_id))
         .await
         .context("等待 hub RegisterOk 超时")?
         .context("读取 hub RegisterOk 失败")?;
@@ -661,7 +681,8 @@ async fn handle_relay_request(
             return;
         }
     };
-    if let Err(err) = write_message(
+    configure_tcp_keepalive(&hub, "node relay");
+    let req_id = match write_request(
         &mut hub,
         &NodeMessage::RelayJoin {
             token: token.to_string(),
@@ -671,10 +692,15 @@ async fn handle_relay_request(
     )
     .await
     {
-        send_relay_failed(&control_tx, stream_id, format!("发送 RelayJoin 失败: {err}"));
-        return;
-    }
-    let response = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut hub)).await {
+        Ok(req_id) => req_id,
+        Err(err) => {
+            send_relay_failed(&control_tx, stream_id, format!("发送 RelayJoin 失败: {err}"));
+            return;
+        }
+    };
+    let response = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_reply(&mut hub, &req_id))
+        .await
+    {
         Ok(Ok(Some(msg))) => msg,
         Ok(Ok(None)) => {
             send_relay_failed(&control_tx, stream_id, "hub 在加入中继后关闭了连接".to_string());

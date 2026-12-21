@@ -164,6 +164,7 @@ where
     use crate::system::{RealSystem, System};
     use crate::templates::{default_config_toml, merge_node_config};
 
+    let _guard = crate::lock::acquire_lock(path, "配置文件")?;
     let existing = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => default_config_toml(),
@@ -218,6 +219,7 @@ pub fn rotate_node_token(path: &Path) -> Result<bool> {
     use crate::system::{RealSystem, System};
     use crate::templates::merge_node_config;
 
+    let _guard = crate::lock::acquire_lock(path, "配置文件")?;
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -295,5 +297,33 @@ mod tests {
         let err = load_from(home.path(), &|_| None).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("config.toml"), "{msg}");
+    }
+
+    #[test]
+    fn concurrent_node_config_updates_are_serialized_by_file_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8_u16 {
+            let path = path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                update_node_config(&path, |node| {
+                    node.allowed_ports.push(20000 + i);
+                    Ok(())
+                })
+                .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let config = Config::parse(&text).unwrap();
+        let mut ports = config.node.allowed_ports;
+        ports.sort_unstable();
+        assert_eq!(ports, (0..8).map(|i| 20000 + i).collect::<Vec<_>>());
     }
 }

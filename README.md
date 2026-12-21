@@ -74,9 +74,9 @@ abw --node win11/mac-1 open https://example.com   # 连接多个 hub 时用 <hub
 - 默认值：`--id` 缺省取配置 `[node].id`，再缺省取净化后的主机名；**hub 默认监听 `0.0.0.0:7940`**，**node 默认监听 `127.0.0.1:7940`**（只回环；跨机直连需显式 `--listen 0.0.0.0:7940` 或 `[node].listen`，即使只监听回环仍可通过 hub 中继访问 node）。`--advertise` 可省略，节点注册时缺省由 hub 使用来源 IP + 监听端口推断；监听非回环地址时启动日志会给出明文协议提醒。
 - 直连：连接方先向 hub 查询目标节点公告地址，尝试直接连接目标节点的监听端口（900ms 超时），失败则改为 hub 中继；hub 自身作为目标时同样适用（cookie 目标的 `node_id = "hub"` 即指向 hub 自身）。hub 会校验节点注册时自报的 `advertise` 必须是合法 `host:port`。
 - **目标端口白名单**：默认只允许转发 `remote.port`（默认 9222），以及 cookie sink 节点自动允许的 9998；其他端口需在 `[node].allowed_ports` 显式列出（如 `allowed_ports = [9223]`），目标节点与 hub 都会校验，端口 0 永远拒绝。
-- **心跳与快速失败**：控制连接每 10s 互发 Ping/Pong，35s 无消息即判定离线（节点按 2s→30s 指数退避 + 抖动重连）；目标端口不在白名单或本机不可达会立即回传错误，不等待 15s 中继超时。
+- **心跳、快速失败与小步加固**：控制连接每 10s 互发 Ping/Pong，35s 无消息即判定离线（节点按 2s→30s 指数退避 + 抖动重连）；所有节点网络 TCP 连接启用 keepalive（30s 空闲 / 10s 间隔 / 3 次重试）；控制消息外层带协议 `version`（当前 1）与可选 `req_id`，响应原样回显；`stream_id` 用 CSPRNG 生成，`pending_relays` 过期清理并主动关闭晚到的 `RelayJoin`；目标端口不在白名单或本机不可达会立即回传错误，不等待 15s 中继超时。配置文件、state 与 session 注册表的读改写使用 `.lock` 进程间互斥。
 - **`--node` 参数互斥**：不能与 `--remote` / `--cdp` / `--auto-connect` / `--pin-tab` 同时使用（退出码 2）。
-- 安全：节点控制协议与转发连接都校验审批后下发的共享 token（不可为空、常量时间比较）；`node_key` 与 `network_token` 只保存在 0600 配置文件，不打印到日志/状态/报错；审批注册表只存密钥摘要并加锁原子写；控制/数据协议为**明文 TCP，无 TLS**，仅应在可信局域网或 WireGuard 内使用。并发连接上限 256，同一 IP 60s 内鉴权失败 10 次封禁 30s。不再提供 `--token` 命令行参数或手工 token 环境变量，避免 token 出现在 argv。
+- 安全：节点控制协议与转发连接都校验审批后下发的共享 token（不可为空、常量时间比较）；`node_key` 与 `network_token` 只保存在 0600 配置文件，不打印到日志/状态/报错；审批注册表只存密钥摘要并加锁原子写；控制/数据协议为**明文 TCP，无 TLS**。**信任模型（ADR 0017）**：通过 hub 审批并成功连上的节点全部视为可信，节点之间不做逐节点 ACL 或身份隔离；仅应在可信局域网或 WireGuard / Tailscale / SSH 隧道内使用，不要把 7940 暴露到公网。并发连接上限 256，同一 IP 60s 内鉴权失败 10 次封禁 30s。不再提供 `--token` 命令行参数或手工 token 环境变量，避免 token 出现在 argv。
 - 卸载：`abx uninstall` 只删除带 `# managed by abx` 标记的配置/服务，保留用户自行修改的其他配置；macOS 安装服务前会自动创建 `~/.abx` 日志目录。
 
 ## 安装
@@ -300,7 +300,7 @@ just test         # cargo nextest run --workspace --all-features
 just lint
 ```
 
-当前测试 211 个（`abx-core` 63、`abx` 单元 109、CLI 集成 39）。npm 打包演练（无需登录，仅 dry-run）：
+当前测试 219 个（`abx-core` 64、`abx` 单元 116、CLI 集成 39）。npm 打包演练（无需登录，仅 dry-run）：
 
 ```bash
 cd npm/abx-cli && npm pack --dry-run

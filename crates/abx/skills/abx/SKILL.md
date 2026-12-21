@@ -118,7 +118,7 @@ allowed-tools: Bash(abx:*), Bash(abw:*), Bash(npm:*), Bash(ssh:*)
 
 ## 边界
 
-- 节点控制与数据连接为明文 TCP，仅用于可信局域网或 WireGuard；不要把 7940 暴露到公网。
+- 节点控制与数据连接为明文 TCP，仅用于可信局域网或 WireGuard / Tailscale / SSH 隧道；不要把 7940 暴露到公网。信任模型为“审批即信任”（ADR 0017）：已批准节点互相信任，不做逐节点 ACL；不要将 hub 共享给互不信任的节点。
 - cookie 同步只复制 cookie，不包含 localStorage / IndexedDB / 缓存；DBSC 站点（如 Google）无法仅靠复制 cookie 获得登录态。
 - hub 与 Linux node 默认 cookie sink，macOS node 默认 source；`--cookie-sync` 只在需要改变默认角色时使用。source 节点通过 `abx node cookie ...` 决定同步到哪些目标节点（默认每个已添加的 hub 自身开启）；目标节点需为 `cookie_sync = "sink"`（hub 或 Linux node）且与 source 经同一 hub 接入。快照由 abx 用节点网络 token 在应用层加密并认证，sink 接受自身配置的所有 hub token；不存在 `shared_secret`、`source.yaml` 或 `sink.yaml`。不同 hub 下相同节点 id 在 sink 会共用 source 目录，建议节点 id 全网唯一；非默认 source 的实时注入需单独运行 `abx watch --source <source-id>`。
 - 每台机器的 `abx init` 必须在本机执行；abx 没有远程初始化另一台机器的命令。`abx init` 安装 `abw`，并把改版 agent-browser skill 覆盖安装到 `~/.agents/skills/agent-browser/SKILL.md`；`abx` 自身 skill 只通过 `abx skill show` 读取，不安装到全局。

@@ -452,18 +452,13 @@ fn update_registry(
     cookie_source: Option<&str>,
 ) {
     let store = RegistryStore::new(loaded.paths.registry_path());
-    let mut registry = match store.load() {
-        Ok(registry) => registry,
-        Err(err) => {
-            eprintln!("abw: 警告：读取 session 注册表失败（忽略）: {err:#}");
-            return;
-        }
-    };
     let (kind, cookie_sync) = mode.registry_entry();
     let now = u64::try_from(abx::sync::unix_now()).unwrap_or(0);
-    registry.set_with_source(session, kind, cookie_sync, cookie_source, now);
-    if let Err(err) = store.save(&registry) {
-        eprintln!("abw: 警告：写入 session 注册表失败（忽略）: {err:#}");
+    if let Err(err) = store.update(|registry| {
+        registry.set_with_source(session, kind, cookie_sync, cookie_source, now);
+        Ok(())
+    }) {
+        eprintln!("abw: 警告：更新 session 注册表失败（忽略）: {err:#}");
     }
 }
 

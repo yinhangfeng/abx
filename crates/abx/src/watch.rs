@@ -104,7 +104,10 @@ pub async fn tick_for_source(
     tick_report.would_inject = result.would_inject;
     tick_report.pruned = result.pruned;
     if !dry_run && !tick_report.pruned.is_empty() {
-        store.save(&registry)?;
+        store.update(|registry| {
+            registry.prune_inactive(&active);
+            Ok(())
+        })?;
     }
     if !dry_run && !tick_report.report.injected.is_empty() {
         let sessions = tick_report.report.injected.len();

@@ -16,7 +16,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use abx_core::{ErrorCode, NodeMessage};
+use abx_core::{ErrorCode, NODE_PROTOCOL_VERSION, NodeEnvelope, NodeMessage};
 use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -53,6 +53,12 @@ const AUTH_MAX_FAILURES: u32 = 10;
 const AUTH_WINDOW: Duration = Duration::from_secs(60);
 /// 鉴权失败达到阈值后的封禁时长。
 const AUTH_BLOCK: Duration = Duration::from_secs(30);
+/// 数据连接 TCP keepalive 空闲时间。
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+/// 数据连接 TCP keepalive 探测间隔。
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// 数据连接 TCP keepalive 失败重试次数。
+const TCP_KEEPALIVE_RETRIES: u32 = 3;
 
 /// 解析 `host:port`（支持域名解析）为 `SocketAddr`。
 ///
@@ -93,7 +99,7 @@ where
     String::from_utf8(buf).map(Some).context("节点协议不是 UTF-8")
 }
 
-async fn read_message<R>(reader: &mut R) -> Result<Option<NodeMessage>>
+async fn read_envelope<R>(reader: &mut R) -> Result<Option<NodeEnvelope>>
 where
     R: AsyncRead + Unpin,
 {
@@ -103,23 +109,82 @@ where
                 return Ok(None);
             }
             // 不回显原始行，避免把消息里可能携带的 token 写进错误信息/日志。
-            serde_json::from_str(&line)
-                .map(Some)
-                .map_err(|err| anyhow!("解析节点协议消息失败: {err}"))
+            let envelope: NodeEnvelope = serde_json::from_str(&line)
+                .map_err(|err| anyhow!("解析节点协议消息失败: {err}"))?;
+            if envelope.version != NODE_PROTOCOL_VERSION {
+                return Err(anyhow!(
+                    "不支持的节点协议版本 {}（当前支持 {}）",
+                    envelope.version,
+                    NODE_PROTOCOL_VERSION
+                ));
+            }
+            Ok(Some(envelope))
         }
         None => Ok(None),
     }
+}
+
+async fn read_message<R>(reader: &mut R) -> Result<Option<NodeMessage>>
+where
+    R: AsyncRead + Unpin,
+{
+    Ok(read_envelope(reader).await?.map(|envelope| envelope.message))
+}
+
+async fn write_envelope<W>(writer: &mut W, envelope: &NodeEnvelope) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut line = serde_json::to_string(envelope)?;
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 async fn write_message<W>(writer: &mut W, msg: &NodeMessage) -> Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    let mut line = serde_json::to_string(msg)?;
-    line.push('\n');
-    writer.write_all(line.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
+    write_envelope(writer, &NodeEnvelope::new(msg.clone())).await
+}
+
+/// 发送请求并附带新生成的 `req_id`（响应方应原样回显）。
+async fn write_request<W>(writer: &mut W, msg: &NodeMessage) -> Result<String>
+where
+    W: AsyncWrite + Unpin,
+{
+    let req_id = new_req_id()?;
+    let envelope = NodeEnvelope::new(msg.clone()).with_req_id(req_id.clone());
+    write_envelope(writer, &envelope).await?;
+    Ok(req_id)
+}
+
+/// 读取响应并校验 `req_id` 与请求一致。
+async fn read_reply<R>(reader: &mut R, expected_req_id: &str) -> Result<Option<NodeMessage>>
+where
+    R: AsyncRead + Unpin,
+{
+    let Some(envelope) = read_envelope(reader).await? else {
+        return Ok(None);
+    };
+    match envelope.req_id.as_deref() {
+        Some(got) if got == expected_req_id => Ok(Some(envelope.message)),
+        Some(got) => {
+            Err(anyhow!("节点协议响应 req_id 不匹配：期望 `{expected_req_id}`，实际 `{got}`"))
+        }
+        None => Err(anyhow!("节点协议响应缺少 req_id（期望 `{expected_req_id}`）")),
+    }
+}
+
+/// 发送一条回显请求 `req_id` 的响应。
+async fn write_reply<W>(writer: &mut W, req_id: Option<&str>, msg: &NodeMessage) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut envelope = NodeEnvelope::new(msg.clone());
+    envelope.req_id = req_id.map(str::to_string);
+    write_envelope(writer, &envelope).await
 }
 
 /// 常量时间比较共享 token（先做 SHA-256 再逐字节异或累计，避免长度与时序侧信道）。
@@ -136,22 +201,38 @@ fn token_matches(expected: &str, got: &str) -> bool {
     diff == 0
 }
 
-/// 生成不可预测的中继流 id（时间戳 + 序号 + 进程/栈地址熵经 SHA-256，取前 16 字节 hex）。
-fn random_stream_id(seq: u64) -> String {
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let stack_marker = 0_u8;
-    let stack_addr = std::ptr::addr_of!(stack_marker) as usize;
-    let mut hasher = Sha256::new();
-    hasher.update(ts.to_le_bytes());
-    hasher.update(seq.to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    hasher.update(stack_addr.to_le_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(32);
-    for byte in &digest[..16] {
+/// 把字节编码为小写 hex。
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// 用 CSPRNG 生成 16 字节中继流 id（32 位 hex）。
+fn random_stream_id() -> Result<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).context("生成中继流 id 失败")?;
+    Ok(hex_encode(&bytes))
+}
+
+/// 用 CSPRNG 生成请求关联 id（16 位 hex），用于日志/响应匹配。
+fn new_req_id() -> Result<String> {
+    let mut bytes = [0_u8; 8];
+    getrandom::fill(&mut bytes).context("生成请求 id 失败")?;
+    Ok(hex_encode(&bytes))
+}
+
+/// 为节点网络 TCP 连接启用 keepalive（失败只记日志，不阻断连接）。
+fn configure_tcp_keepalive(stream: &TcpStream, scope: &str) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL)
+        .with_retries(TCP_KEEPALIVE_RETRIES);
+    if let Err(err) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        log(scope, &format!("设置 TCP keepalive 失败: {err}"));
+    }
 }
 
 /// 校验节点自报的 `advertise` 地址（必须是合法的 `host:port`，端口非 0、无 scheme 等异常字符）。
@@ -181,7 +262,10 @@ async fn connect_local(target_port: u16) -> Result<TcpStream> {
     match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(("127.0.0.1", target_port)))
         .await
     {
-        Ok(Ok(stream)) => Ok(stream),
+        Ok(Ok(stream)) => {
+            configure_tcp_keepalive(&stream, "connect-local");
+            Ok(stream)
+        }
         Ok(Err(err)) => Err(anyhow!("连接本地端口 {target_port} 失败: {err}")),
         Err(_) => Err(anyhow!("连接本地端口 {target_port} 超时")),
     }
@@ -194,18 +278,23 @@ async fn bridge_or_log(left: &mut TcpStream, right: &mut TcpStream, scope: &str)
     }
 }
 
-async fn send_error<W>(writer: &mut W, message: impl Into<String>)
+async fn send_error<W>(writer: &mut W, req_id: Option<&str>, message: impl Into<String>) -> bool
 where
     W: AsyncWrite + Unpin,
 {
-    let _ = write_message(writer, &NodeMessage::error(message)).await;
+    write_reply(writer, req_id, &NodeMessage::error(message)).await.is_ok()
 }
 
-async fn send_error_code<W>(writer: &mut W, code: ErrorCode, message: impl Into<String>)
+async fn send_error_code<W>(
+    writer: &mut W,
+    req_id: Option<&str>,
+    code: ErrorCode,
+    message: impl Into<String>,
+) -> bool
 where
     W: AsyncWrite + Unpin,
 {
-    let _ = write_message(writer, &NodeMessage::error_with_code(code, message)).await;
+    write_reply(writer, req_id, &NodeMessage::error_with_code(code, message)).await.is_ok()
 }
 
 pub(crate) fn log(scope: &str, message: &str) {
@@ -295,9 +384,10 @@ async fn authenticate(
     expected: &str,
     peer_ip: IpAddr,
     token: &str,
+    req_id: Option<&str>,
     socket: &mut TcpStream,
 ) -> bool {
-    authenticate_any(auth, &[expected.to_string()], peer_ip, token, socket).await
+    authenticate_any(auth, &[expected.to_string()], peer_ip, token, req_id, socket).await
 }
 
 /// 校验 token 是否匹配任意一个已配置 hub 的网络 token（多 hub 节点共享监听端口）。
@@ -306,6 +396,7 @@ async fn authenticate_any(
     expected: &[String],
     peer_ip: IpAddr,
     token: &str,
+    req_id: Option<&str>,
     socket: &mut TcpStream,
 ) -> bool {
     if expected.iter().any(|candidate| token_matches(candidate, token)) {
@@ -313,7 +404,7 @@ async fn authenticate_any(
         true
     } else {
         auth.record_failure(peer_ip);
-        send_error_code(socket, ErrorCode::InvalidToken, "token 无效").await;
+        let _ = send_error_code(socket, req_id, ErrorCode::InvalidToken, "token 无效").await;
         false
     }
 }

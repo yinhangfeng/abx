@@ -3,9 +3,8 @@
 //! 注册表保存在 `<data_dir>/hub-nodes.json`（0600）。节点密钥只保存 SHA-256 摘要，
 //! 不落盘明文；真实身份校验依赖持有密钥的节点再次发起 `Enroll`。
 
-use std::fs::OpenOptions;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -157,48 +156,6 @@ fn unix_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-struct FileLockGuard {
-    path: PathBuf,
-}
-
-impl Drop for FileLockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// 进程间互斥锁：在注册表旁创建 `.lock` 文件；持有超过 30 秒视为陈旧锁自动清理。
-fn acquire_lock(path: &Path) -> Result<FileLockGuard> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("创建注册表目录失败: {}", parent.display()))?;
-    }
-    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-            Ok(_) => return Ok(FileLockGuard { path: lock_path }),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Ok(meta) = std::fs::metadata(&lock_path)
-                    && let Ok(modified) = meta.modified()
-                    && modified.elapsed().is_ok_and(|elapsed| elapsed > Duration::from_secs(30))
-                {
-                    let _ = std::fs::remove_file(&lock_path);
-                    continue;
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err(anyhow!("等待节点注册表锁超时: {}", path.display()));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("创建注册表锁失败: {}", lock_path.display()));
-            }
-        }
-    }
-}
-
 /// 加载注册表；文件不存在时返回空注册表。
 ///
 /// # Errors
@@ -227,7 +184,7 @@ fn save_locked(path: &Path, registry: &Registry) -> Result<()> {
 
 /// 在文件锁保护下读取并修改注册表，然后原子写回。
 fn mutate<T>(path: &Path, update: impl FnOnce(&mut Registry) -> Result<T>) -> Result<T> {
-    let _guard = acquire_lock(path)?;
+    let _guard = crate::lock::acquire_lock(path, "节点注册表")?;
     let mut registry = load(path)?;
     let out = update(&mut registry)?;
     save_locked(path, &registry)?;

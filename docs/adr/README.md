@@ -20,3 +20,4 @@
 | [0014](0014-embedded-abx-skill.md) | 分离 abx 自身 skill 与 abw 改版 agent-browser skill | 已接受 |
 | [0015](0015-node-multi-hub-cookie-targets.md) | node 本地初始化解耦、多 hub 连接与源节点主导的 cookie 目标 | 已接受（部分由 0016 修订） |
 | [0016](0016-native-cookie-sync.md) | 移除 agentcookie 远程同步，改由 abx 节点网络原生传输 cookie | 已接受 |
+| [0017](0017-trusted-node-network.md) | 节点网络信任模型（审批即信任） | 已接受 |

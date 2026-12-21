@@ -2,6 +2,42 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 当前节点控制协议版本。
+pub const NODE_PROTOCOL_VERSION: u8 = 1;
+
+fn default_protocol_version() -> u8 {
+    NODE_PROTOCOL_VERSION
+}
+
+/// 节点协议信封：给每条控制消息附带协议版本与可选的请求关联 id。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeEnvelope {
+    /// 协议版本；缺省按当前版本解析，便于兼容未携带 version 的旧消息。
+    #[serde(default = "default_protocol_version")]
+    pub version: u8,
+    /// 请求关联 id；请求方生成，响应方原样回显，推送/心跳可为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub req_id: Option<String>,
+    /// 具体控制消息；`type` 字段与消息字段平铺在同一 JSON 对象中。
+    #[serde(flatten)]
+    pub message: NodeMessage,
+}
+
+impl NodeEnvelope {
+    /// 用当前协议版本包装一条消息（不带 `req_id`）。
+    #[must_use]
+    pub fn new(message: NodeMessage) -> Self {
+        Self { version: NODE_PROTOCOL_VERSION, req_id: None, message }
+    }
+
+    /// 附加请求关联 id。
+    #[must_use]
+    pub fn with_req_id(mut self, req_id: impl Into<String>) -> Self {
+        self.req_id = Some(req_id.into());
+        self
+    }
+}
+
 /// 节点协议错误的结构化错误码（用于客户端按语义处理，而非匹配文案）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -190,5 +226,25 @@ mod tests {
             assert!(json.contains(&format!("\"type\":\"{tag}\"")), "{json}");
             assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), msg);
         }
+    }
+
+    #[test]
+    fn envelope_carries_version_and_req_id_flat_on_wire() {
+        let envelope = NodeEnvelope::new(NodeMessage::Lookup {
+            token: "t".to_string(),
+            node_id: "mac-1".to_string(),
+        })
+        .with_req_id("req-1");
+        let json = serde_json::to_string(&envelope).unwrap();
+        assert!(json.contains("\"version\":1"), "{json}");
+        assert!(json.contains("\"req_id\":\"req-1\""), "{json}");
+        assert!(json.contains("\"type\":\"lookup\""), "{json}");
+        assert_eq!(serde_json::from_str::<NodeEnvelope>(&json).unwrap(), envelope);
+
+        // 旧消息缺少 version/req_id 时按 v1 解析。
+        let legacy: NodeEnvelope = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
+        assert_eq!(legacy.version, NODE_PROTOCOL_VERSION);
+        assert_eq!(legacy.req_id, None);
+        assert_eq!(legacy.message, NodeMessage::Ping);
     }
 }

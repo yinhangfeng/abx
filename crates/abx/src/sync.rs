@@ -91,6 +91,7 @@ pub fn sync(options: &SyncOptions) -> Result<SyncOutcome> {
     if !options.sidecar_db.exists() {
         return Ok(outcome_base(false, None, false));
     }
+    let _guard = crate::lock::acquire_lock(&options.state_path, "state")?;
     let sidecar_mtime = fs::metadata(&options.sidecar_db)
         .and_then(|m| m.modified())
         .with_context(|| format!("读取 sidecar 时间戳失败: {}", options.sidecar_db.display()))?;

@@ -11,6 +11,7 @@ pub mod cookie_sync;
 pub mod doctor;
 pub mod init;
 pub mod inject;
+pub mod lock;
 pub mod registry;
 pub mod skill;
 pub mod status;

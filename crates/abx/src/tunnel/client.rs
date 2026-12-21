@@ -11,7 +11,8 @@ use tokio::sync::Semaphore;
 
 use super::{
     DIRECT_CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, MAX_CONNECTIONS, RELAY_JOIN_TIMEOUT,
-    TCP_CONNECT_TIMEOUT, log, read_message, resolve_socket_addr, try_acquire_permit, write_message,
+    TCP_CONNECT_TIMEOUT, configure_tcp_keepalive, log, read_reply, resolve_socket_addr,
+    try_acquire_permit, write_request,
 };
 
 pub(super) async fn lookup_direct(
@@ -23,12 +24,13 @@ pub(super) async fn lookup_direct(
         .await
         .context("连接 hub 超时")?
         .with_context(|| format!("连接 hub {hub_addr} 失败"))?;
-    write_message(
+    configure_tcp_keepalive(&socket, "connect");
+    let req_id = write_request(
         &mut socket,
         &NodeMessage::Lookup { token: token.to_string(), node_id: node_id.to_string() },
     )
     .await?;
-    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut socket))
+    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_reply(&mut socket, &req_id))
         .await
         .context("等待 LookupOk 超时")?
         .context("读取 LookupOk 失败")?;
@@ -50,9 +52,13 @@ async fn try_direct(addr: &str, token: &str, target_port: u16) -> Result<TcpStre
     let connect = async {
         let mut socket =
             TcpStream::connect(addr).await.with_context(|| format!("直连 {addr} 失败"))?;
-        write_message(&mut socket, &NodeMessage::Connect { token: token.to_string(), target_port })
-            .await?;
-        let response = read_message(&mut socket).await?.context("直连节点关闭了连接")?;
+        configure_tcp_keepalive(&socket, "connect");
+        let req_id = write_request(
+            &mut socket,
+            &NodeMessage::Connect { token: token.to_string(), target_port },
+        )
+        .await?;
+        let response = read_reply(&mut socket, &req_id).await?.context("直连节点关闭了连接")?;
         match response {
             NodeMessage::ConnectOk => Ok(socket),
             NodeMessage::Error { message, .. } => Err(anyhow!("直连节点拒绝: {message}")),
@@ -72,7 +78,8 @@ async fn open_relay(
         .await
         .context("连接 hub 超时")?
         .with_context(|| format!("连接 hub {hub_addr} 失败"))?;
-    write_message(
+    configure_tcp_keepalive(&socket, "connect");
+    let req_id = write_request(
         &mut socket,
         &NodeMessage::RelayOpen {
             token: token.to_string(),
@@ -81,7 +88,7 @@ async fn open_relay(
         },
     )
     .await?;
-    let response = tokio::time::timeout(RELAY_JOIN_TIMEOUT, read_message(&mut socket))
+    let response = tokio::time::timeout(RELAY_JOIN_TIMEOUT, read_reply(&mut socket, &req_id))
         .await
         .context("等待 RelayOpenOk 超时")?
         .context("读取 RelayOpenOk 失败")?;
@@ -142,6 +149,7 @@ pub(super) async fn serve_local_forwarder_with_token_state(
     let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let (inbound, peer) = listener.accept().await.context("accept 本地连接失败")?;
+        configure_tcp_keepalive(&inbound, "connect");
         let token = token_state.read().map(|v| v.clone()).unwrap_or_default();
         if token.trim().is_empty() {
             let err = anyhow!("节点尚未加入节点网络（无网络 token）");
