@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use abx_core::NodeMessage;
+use abx_core::{ErrorCode, NodeMessage};
 use anyhow::{Context, Result, anyhow};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
@@ -18,6 +18,76 @@ use super::{
     bridge_or_log, connect_local, log, port_allowed, read_message, send_error, shutdown_signal,
     try_acquire_permit, validate_advertise, write_message,
 };
+
+/// hub 以结构化 `invalid_token` 错误拒绝注册时返回的标记错误，避免靠错误文案子串判断。
+#[derive(Debug)]
+struct TokenRejected(String);
+
+impl std::fmt::Display for TokenRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "hub 拒绝注册: {}", self.0)
+    }
+}
+
+impl std::error::Error for TokenRejected {}
+
+/// 在阻塞线程池中按网络 token 刷新 agentcookie 配置与服务，失败时做短重试。
+async fn refresh_cookie_secret(
+    scope: &str,
+    cookie_home: Option<&std::path::Path>,
+    config_path: Option<&std::path::Path>,
+    token: &str,
+) {
+    let (Some(home), Some(path)) = (cookie_home, config_path) else {
+        return;
+    };
+    for attempt in 1..=3u32 {
+        let home = home.to_path_buf();
+        let path = path.to_path_buf();
+        let token = token.to_string();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::cookie_sync::refresh_cookie_sync_for_token(&home, &path, &token)
+        })
+        .await;
+        match result {
+            Ok(Ok(true)) => {
+                log(
+                    scope,
+                    "已根据网络 token 自动更新 agentcookie shared_secret 并重启 cookie 服务",
+                );
+                return;
+            }
+            Ok(Ok(false)) => return,
+            Ok(Err(err)) => {
+                if attempt == 3 {
+                    log(
+                        scope,
+                        &format!("自动更新 agentcookie shared_secret 失败（已重试 3 次）: {err:#}"),
+                    );
+                } else {
+                    tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt))).await;
+                }
+            }
+            Err(err) => {
+                if attempt == 3 {
+                    log(scope, &format!("自动更新 agentcookie shared_secret 任务失败: {err}"));
+                } else {
+                    tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt))).await;
+                }
+            }
+        }
+    }
+}
+
+/// 在阻塞线程池中持久化节点 token。
+async fn persist_node_token_async(path: Option<PathBuf>, token: String) -> Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    tokio::task::spawn_blocking(move || crate::config::persist_node_token(&path, &token))
+        .await
+        .map_err(|err| anyhow!("保存节点 token 任务失败: {err}"))?
+}
 
 struct NodeState {
     token: Arc<RwLock<String>>,
@@ -65,11 +135,8 @@ pub async fn run_node(
     if !local.ip().is_loopback() {
         log(&scope, "提示：监听非回环地址；协议为明文 TCP，请仅在可信局域网 / WireGuard 使用");
     }
-    if let (Some(home), Some(path)) = (cookie_home.as_deref(), config_path.as_deref())
-        && !token.trim().is_empty()
-        && let Err(err) = crate::cookie_sync::refresh_cookie_sync_for_token(home, path, &token)
-    {
-        log(&scope, &format!("同步 agentcookie shared_secret 失败: {err:#}"));
+    if !token.trim().is_empty() && cookie_home.is_some() && config_path.is_some() {
+        refresh_cookie_secret(&scope, cookie_home.as_deref(), config_path.as_deref(), &token).await;
     }
     let shutdown = shutdown_signal();
     serve_node_with_identity(
@@ -267,24 +334,6 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
     }
 }
 
-fn refresh_cookie_secret_after_enroll(
-    scope: &str,
-    cookie_home: Option<&std::path::Path>,
-    config_path: Option<&std::path::Path>,
-    token: &str,
-) {
-    let (Some(home), Some(path)) = (cookie_home, config_path) else {
-        return;
-    };
-    match crate::cookie_sync::refresh_cookie_sync_for_token(home, path, token) {
-        Ok(true) => {
-            log(scope, "已根据网络 token 自动更新 agentcookie shared_secret 并重启 cookie 服务");
-        }
-        Ok(false) => {}
-        Err(err) => log(scope, &format!("自动更新 agentcookie shared_secret 失败: {err:#}")),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn maintain_hub_connection(
     hub_addr: SocketAddr,
@@ -314,31 +363,37 @@ async fn maintain_hub_connection(
             .await
             {
                 Ok(token) => {
-                    if let Some(path) = config_path.as_deref()
-                        && let Err(err) = crate::config::persist_node_token(path, &token)
+                    if let Err(err) =
+                        persist_node_token_async(config_path.clone(), token.clone()).await
                     {
-                        log(&scope, &format!("保存节点 token 失败: {err:#}"));
+                        log(&scope, &format!("保存节点 token 失败，本轮不继续上线: {err:#}"));
+                        Err(err)
+                    } else {
+                        if let Ok(mut guard) = token_state.write() {
+                            (*guard).clone_from(&token);
+                        }
+                        refresh_cookie_secret(
+                            &scope,
+                            cookie_home.as_deref(),
+                            config_path.as_deref(),
+                            &token,
+                        )
+                        .await;
+                        log(
+                            &scope,
+                            &format!("hub 已批准加入，已获取节点网络 token（节点 {node_id}）"),
+                        );
+                        hub_session(
+                            hub_addr,
+                            &node_id,
+                            &token,
+                            listen_port,
+                            advertise.clone(),
+                            allowed_ports.clone(),
+                            Arc::clone(&relay_limit),
+                        )
+                        .await
                     }
-                    if let Ok(mut guard) = token_state.write() {
-                        (*guard).clone_from(&token);
-                    }
-                    refresh_cookie_secret_after_enroll(
-                        &scope,
-                        cookie_home.as_deref(),
-                        config_path.as_deref(),
-                        &token,
-                    );
-                    log(&scope, &format!("hub 已批准加入，已获取节点网络 token（节点 {node_id}）"));
-                    hub_session(
-                        hub_addr,
-                        &node_id,
-                        &token,
-                        listen_port,
-                        advertise.clone(),
-                        allowed_ports.clone(),
-                        Arc::clone(&relay_limit),
-                    )
-                    .await
                 }
                 Err(err) => Err(err),
             }
@@ -358,12 +413,11 @@ async fn maintain_hub_connection(
         match outcome {
             Ok(()) => log(&scope, "hub 控制连接已结束，准备重连"),
             Err(err) => {
-                let message = format!("{err:#}");
-                log(&scope, &format!("hub 连接失败: {message}"));
+                log(&scope, &format!("hub 连接失败: {err:#}"));
                 // 网络 token 被轮换（例如 hub 吊销了其他节点）时，已批准节点用 node_key 自动重新获取。
-                if node_key.is_some() && message.contains("token 无效") {
-                    if let Some(path) = config_path.as_deref()
-                        && let Err(persist_err) = crate::config::persist_node_token(path, "")
+                if node_key.is_some() && err.downcast_ref::<TokenRejected>().is_some() {
+                    if let Err(persist_err) =
+                        persist_node_token_async(config_path.clone(), String::new()).await
                     {
                         log(&scope, &format!("清空旧节点 token 失败: {persist_err:#}"));
                     }
@@ -424,7 +478,7 @@ async fn enroll_with_hub(
         Some(NodeMessage::EnrollRejected { message }) => {
             Err(anyhow!("hub 拒绝节点加入: {message}"))
         }
-        Some(NodeMessage::Error { message }) => Err(anyhow!("hub 拒绝节点加入: {message}")),
+        Some(NodeMessage::Error { message, .. }) => Err(anyhow!("hub 拒绝节点加入: {message}")),
         Some(other) => Err(anyhow!("hub 返回了意外消息: {other:?}")),
         None => Err(anyhow!("hub 在审批后关闭了连接")),
     }
@@ -459,7 +513,10 @@ async fn hub_session(
         .context("读取 hub RegisterOk 失败")?;
     match response {
         Some(NodeMessage::RegisterOk { .. }) => {}
-        Some(NodeMessage::Error { message }) => return Err(anyhow!("hub 拒绝注册: {message}")),
+        Some(NodeMessage::Error { code: Some(ErrorCode::InvalidToken), message }) => {
+            return Err(anyhow::Error::new(TokenRejected(message)));
+        }
+        Some(NodeMessage::Error { message, .. }) => return Err(anyhow!("hub 拒绝注册: {message}")),
         Some(other) => return Err(anyhow!("hub 返回了意外消息: {other:?}")),
         None => return Err(anyhow!("hub 在注册后关闭了连接")),
     }
@@ -598,7 +655,7 @@ async fn handle_relay_request(
     };
     match response {
         NodeMessage::RelayJoinOk { .. } => {}
-        NodeMessage::Error { message } => {
+        NodeMessage::Error { message, .. } => {
             send_relay_failed(&control_tx, stream_id, format!("hub 拒绝中继: {message}"));
             return;
         }

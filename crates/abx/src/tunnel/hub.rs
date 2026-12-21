@@ -111,6 +111,7 @@ pub async fn run_hub(
     allowed_ports: Vec<u16>,
     nodes_path: PathBuf,
     token_path: Option<PathBuf>,
+    cookie_home: Option<PathBuf>,
 ) -> Result<()> {
     if token.trim().is_empty() {
         return Err(anyhow!("节点网络尚未初始化 token，请先执行 `abx init --as hub`"));
@@ -134,6 +135,7 @@ pub async fn run_hub(
         allowed_ports,
         nodes_path,
         token_path,
+        cookie_home,
         shutdown_signal(),
     )
     .await
@@ -163,6 +165,7 @@ where
         allowed_ports,
         nodes_path,
         token_path,
+        None,
         shutdown,
     )
     .await
@@ -177,6 +180,7 @@ async fn serve_hub_inner<F>(
     allowed_ports: Vec<u16>,
     nodes_path: PathBuf,
     token_path: Option<PathBuf>,
+    cookie_home: Option<PathBuf>,
     shutdown: F,
 ) -> Result<()>
 where
@@ -184,9 +188,36 @@ where
 {
     let state =
         Arc::new(HubState::new(hub_id, token, self_direct, allowed_ports, nodes_path, token_path));
+    let mut last_token = state.current_token();
+    let mut token_tick = tokio::time::interval(Duration::from_secs(2));
+    token_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    token_tick.tick().await;
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
+            _ = token_tick.tick() => {
+                let current = state.current_token();
+                if current != last_token {
+                    last_token.clone_from(&current);
+                    if let (Some(home), Some(path)) =
+                        (cookie_home.clone(), state.token_path.clone())
+                    {
+                        let token = current.clone();
+                        tokio::spawn(async move {
+                            let result = tokio::task::spawn_blocking(move || {
+                                crate::cookie_sync::refresh_cookie_sync_for_token(&home, &path, &token)
+                            })
+                            .await;
+                            match result {
+                                Ok(Ok(true)) => log("hub", "检测到网络 token 轮换，已刷新 agentcookie shared_secret 并重启 cookie 服务"),
+                                Ok(Ok(false)) => {}
+                                Ok(Err(err)) => log("hub", &format!("网络 token 轮换后刷新 cookie 服务失败: {err:#}")),
+                                Err(err) => log("hub", &format!("网络 token 轮换后刷新 cookie 服务任务失败: {err}")),
+                            }
+                        });
+                    }
+                }
+            }
             () = &mut shutdown => {
                 log("hub", "收到退出信号，停止监听");
                 break;

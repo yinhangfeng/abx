@@ -42,9 +42,15 @@ pub(crate) fn refresh_with_system(
     let config =
         Config::parse(&text).map_err(|err| anyhow!("{err}（文件: {}）", config_path.display()))?;
     let mode = config.node.cookie_sync;
+    if mode == CookieSyncMode::Source && !sys.is_macos() {
+        return Err(anyhow!("cookie source 仅支持 macOS（Google Chrome 所在机器）"));
+    }
     let secret = templates::agentcookie_shared_secret(token);
     let changed = match mode {
-        CookieSyncMode::Off => return Ok(false),
+        CookieSyncMode::Off => {
+            cleanup_cookie_services_off(home, sys)?;
+            return Ok(false);
+        }
         CookieSyncMode::Source => {
             let sink_url = format!("http://{}", abx_core::config::COOKIE_FORWARD_LISTEN);
             let path = home.join(".config/agentcookie/source.yaml");
@@ -82,10 +88,7 @@ fn write_cookie_yaml(
     content: &str,
 ) -> Result<()> {
     if let Some(old) = existing {
-        let name = path
-            .file_name()
-            .map_or_else(|| "backup".to_string(), |n| n.to_string_lossy().into_owned());
-        let backup = path.with_file_name(format!("{name}.bak.{}", unix_now()));
+        let backup = unique_cookie_backup_path(sys, path);
         sys.write_file(&backup, old, 0o600)?;
     }
     if let Some(parent) = path.parent()
@@ -94,6 +97,63 @@ fn write_cookie_yaml(
         sys.create_dir_all(parent)?;
     }
     sys.write_file(path, content, 0o600)
+}
+
+fn unique_cookie_backup_path(sys: &dyn System, path: &Path) -> std::path::PathBuf {
+    let ts = unix_now();
+    let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let name =
+        path.file_name().map_or_else(|| "backup".into(), |n| n.to_string_lossy().into_owned());
+    let mut candidate = dir.join(format!("{name}.bak.{ts}"));
+    let mut counter = 2u64;
+    while sys.exists(&candidate) {
+        candidate = dir.join(format!("{name}.bak.{ts}.{counter}"));
+        counter += 1;
+    }
+    candidate
+}
+
+/// `cookie_sync=off` 时停止并移除 abx 托管的旧 cookie 服务，避免同机残留仍在运行。
+fn cleanup_cookie_services_off(home: &Path, sys: &dyn System) -> Result<()> {
+    if sys.is_macos() {
+        let domain = format!("gui/{}", sys.uid().unwrap_or(501));
+        for (label, file) in [
+            (templates::LAUNCH_AGENT_LABEL, templates::LAUNCH_AGENT_FILE),
+            (templates::LAUNCH_AGENT_SINK_LABEL, templates::LAUNCH_AGENT_SINK_FILE),
+            (templates::LAUNCH_AGENT_WATCH_LABEL, templates::LAUNCH_AGENT_WATCH_FILE),
+        ] {
+            let path = home.join("Library/LaunchAgents").join(file);
+            let Some(text) = sys.read_to_string(&path)? else {
+                continue;
+            };
+            if !text.contains(templates::PLIST_MARKER) {
+                continue;
+            }
+            let target = format!("{domain}/{label}");
+            let _ = sys.run("launchctl", &["bootout", &target]);
+            let _ = sys.run("launchctl", &["disable", &target]);
+            sys.remove_file(&path)?;
+        }
+    } else {
+        let mut removed_any = false;
+        for unit in [templates::UNIT_AGENTCOOKIE_SINK, templates::UNIT_ABX_WATCH] {
+            let path = home.join(".config/systemd/user").join(unit);
+            let Some(text) = sys.read_to_string(&path)? else {
+                continue;
+            };
+            if !text.contains(templates::MANAGED_MARKER) {
+                continue;
+            }
+            let _ = sys.run("systemctl", &["--user", "stop", unit]);
+            let _ = sys.run("systemctl", &["--user", "disable", unit]);
+            sys.remove_file(&path)?;
+            removed_any = true;
+        }
+        if removed_any {
+            let _ = sys.run("systemctl", &["--user", "daemon-reload"]);
+        }
+    }
+    Ok(())
 }
 
 fn restart_cookie_service(sys: &dyn System, home: &Path, mode: CookieSyncMode) -> Result<()> {

@@ -70,6 +70,8 @@ pub struct SkillOutcome {
     pub restored_from: Option<PathBuf>,
     /// 是否 dry-run。
     pub dry_run: bool,
+    /// uninstall 时因文件不属于 abx 管理而保留，未删除。
+    pub preserved_unmanaged: bool,
 }
 
 /// 查看 abx 自身 skill 内容的结果（不写文件、不安装）。
@@ -249,6 +251,23 @@ pub fn preview_abw_skill(loaded: &LoadedConfig) -> AbwSkillPreview {
     AbwSkillPreview { name: DEFAULT_SKILL_NAME.to_string(), source: source.to_string(), content }
 }
 
+fn validate_skill_content(content: &str) -> Result<()> {
+    let Some(rest) = content.strip_prefix("---\n") else {
+        return Err(anyhow!("skill 缺少 YAML frontmatter（应以 --- 开头）"));
+    };
+    let Some(end) = rest.find("\n---") else {
+        return Err(anyhow!("skill 的 YAML frontmatter 缺少结束分隔线 ---"));
+    };
+    let front = &rest[..end];
+    let has_name = front.lines().any(|line| {
+        line.trim_start().strip_prefix("name:").is_some_and(|value| !value.trim().is_empty())
+    });
+    if !has_name {
+        return Err(anyhow!("skill frontmatter 缺少非空 name 字段"));
+    }
+    Ok(())
+}
+
 /// 从已安装的 agent-browser 包读取官方 `skills/agent-browser/SKILL.md`。
 ///
 /// 同时检查 PATH 解析出的符号链接路径与其 canonicalize 后的真实路径，兼容 nvm 布局。
@@ -288,10 +307,22 @@ pub fn install(
         .or_else(|| find_official_stub(loaded))
         .unwrap_or_else(|| BUILTIN_STUB.to_string());
     let content = transform_skill(&stub, &name);
+    validate_skill_content(&content)?;
     let path = skill_file_path(loaded, &name);
     let existing = sys.read_to_string(&path)?;
     if existing.is_some() && !opts.force {
         return Err(anyhow!("skill 已存在：{}（使用 --force 覆盖并备份旧文件）", path.display()));
+    }
+    if existing.as_deref() == Some(content.as_str()) {
+        return Ok(SkillOutcome {
+            name,
+            path,
+            changed: false,
+            backup: None,
+            restored_from: None,
+            dry_run: opts.dry_run,
+            preserved_unmanaged: false,
+        });
     }
     let backup = existing.as_ref().map(|_| unique_backup_path(sys, &path));
     if !opts.dry_run {
@@ -303,10 +334,11 @@ pub fn install(
     Ok(SkillOutcome {
         name,
         path,
-        changed: existing.as_deref() != Some(content.as_str()),
+        changed: true,
         backup,
         restored_from: None,
         dry_run: opts.dry_run,
+        preserved_unmanaged: false,
     })
 }
 
@@ -326,6 +358,7 @@ pub fn uninstall(loaded: &LoadedConfig, dry_run: bool, sys: &dyn System) -> Resu
             backup: None,
             restored_from: None,
             dry_run,
+            preserved_unmanaged: false,
         });
     }
     let dir = path.parent().map(Path::to_path_buf);
@@ -353,13 +386,33 @@ pub fn uninstall(loaded: &LoadedConfig, dry_run: bool, sys: &dyn System) -> Resu
                 backup: None,
                 restored_from: Some(backup_path),
                 dry_run,
+                preserved_unmanaged: false,
             });
         }
+    }
+    if sys.read_to_string(&path)?.is_some_and(|text| !text.contains(SKILL_MARKER)) {
+        return Ok(SkillOutcome {
+            name,
+            path,
+            changed: false,
+            backup: None,
+            restored_from: None,
+            dry_run,
+            preserved_unmanaged: true,
+        });
     }
     if !dry_run {
         sys.remove_file(&path)?;
     }
-    Ok(SkillOutcome { name, path, changed: true, backup: None, restored_from: None, dry_run })
+    Ok(SkillOutcome {
+        name,
+        path,
+        changed: true,
+        backup: None,
+        restored_from: None,
+        dry_run,
+        preserved_unmanaged: false,
+    })
 }
 
 fn unique_backup_path(sys: &dyn System, path: &Path) -> PathBuf {
@@ -611,16 +664,59 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_without_backup_removes_file() {
+    fn uninstall_without_backup_removes_managed_file() {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
         let sys = FakeSys::new();
         let target = skill_file_path(&loaded, "agent-browser");
-        sys.write_file(&target, "ABW SKILL", 0o644).unwrap();
+        sys.write_file(&target, &format!("ABW SKILL\n{SKILL_MARKER}\n"), 0o644).unwrap();
         let out = uninstall(&loaded, false, &sys).unwrap();
         assert!(out.changed);
+        assert!(!out.preserved_unmanaged);
         assert!(!sys.exists(&target));
         let again = uninstall(&loaded, false, &sys).unwrap();
         assert!(!again.changed);
+    }
+
+    #[test]
+    fn uninstall_without_backup_preserves_unmanaged_file() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys::new();
+        let target = skill_file_path(&loaded, "agent-browser");
+        sys.write_file(&target, "USER OWN SKILL", 0o644).unwrap();
+        let dry = uninstall(&loaded, true, &sys).unwrap();
+        assert!(!dry.changed);
+        assert!(dry.preserved_unmanaged);
+        let out = uninstall(&loaded, false, &sys).unwrap();
+        assert!(!out.changed);
+        assert!(out.preserved_unmanaged);
+        assert_eq!(sys.read_to_string(&target).unwrap().as_deref(), Some("USER OWN SKILL"));
+    }
+
+    #[test]
+    fn install_same_content_with_force_skips_backup_and_rewrite() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys::new();
+        let stub =
+            "---\nname: agent-browser\ndescription: d\n---\n\nagent-browser open https://x\n";
+        let opts = SkillInstallOptions { force: true, dry_run: false };
+        let first = install(&loaded, &opts, Some(stub), &sys).unwrap();
+        assert!(first.changed);
+        let again = install(&loaded, &opts, Some(stub), &sys).unwrap();
+        assert!(!again.changed);
+        assert!(again.backup.is_none());
+        let dir = skill_file_path(&loaded, "agent-browser");
+        let entries = sys.list_dir(dir.parent().unwrap()).unwrap();
+        assert_eq!(entries, vec!["SKILL.md".to_string()], "{entries:?}");
+    }
+
+    #[test]
+    fn validate_skill_content_requires_frontmatter_and_name() {
+        assert!(validate_skill_content("---\nname: demo\ndescription: d\n---\nbody").is_ok());
+        assert!(validate_skill_content("plain text").is_err());
+        assert!(validate_skill_content("---\ndescription: d\n---\nbody").is_err());
+        assert!(validate_skill_content("---\nname:   \n---\nbody").is_err());
     }
 }

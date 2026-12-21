@@ -337,26 +337,54 @@ fn cmd_hub(
         Ok(runtime) => runtime,
         Err(code) => return code,
     };
-    if let Ok(home) = abx::config::home_dir()
-        && let Err(err) = abx::cookie_sync::refresh_cookie_sync_for_token(
-            &home,
-            &loaded.paths.config_path,
-            &token,
-        )
-    {
+    if let Err(err) = abx::cookie_sync::refresh_cookie_sync_for_token(
+        &loaded.paths.home,
+        &loaded.paths.config_path,
+        &token,
+    ) {
         eprintln!("abx hub: 同步 agentcookie shared_secret 失败（继续启动 hub）: {err:#}");
     }
     let allowed_ports = loaded.config.allowed_target_ports();
     let nodes_path = loaded.paths.hub_nodes_path();
     let token_path = Some(loaded.paths.config_path.clone());
+    let cookie_home = Some(loaded.paths.home.clone());
     let result = runtime.block_on(async move {
         let addr = abx::tunnel::resolve_socket_addr(&listen_hp.to_string()).await?;
-        abx::tunnel::run_hub(addr, node_id, token, advertise, allowed_ports, nodes_path, token_path)
-            .await
+        abx::tunnel::run_hub(
+            addr,
+            node_id,
+            token,
+            advertise,
+            allowed_ports,
+            nodes_path,
+            token_path,
+            cookie_home,
+        )
+        .await
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => report_error(false, &err),
+    }
+}
+
+fn refresh_hub_cookie_after_rotation(loaded: &LoadedConfig) {
+    println!("已轮换网络 token；其他已批准节点会在重连后自动重新获取 token");
+    let new_token = std::fs::read_to_string(&loaded.paths.config_path)
+        .ok()
+        .and_then(|text| abx_core::config::Config::parse(&text).ok())
+        .map(|cfg| cfg.node.network_token.trim().to_string())
+        .unwrap_or_default();
+    if new_token.is_empty() {
+        eprintln!(
+            "警告: token 已轮换，但读取新配置中的 network_token 失败；hub 的运行中进程会在检测到配置变化后刷新 cookie 服务，也可重启 abx hub 或重新执行 abx init"
+        );
+    } else if let Err(err) = abx::cookie_sync::refresh_cookie_sync_for_token(
+        &loaded.paths.home,
+        &loaded.paths.config_path,
+        &new_token,
+    ) {
+        eprintln!("警告: 已轮换 token，但更新 hub 的 agentcookie shared_secret 失败: {err:#}");
     }
 }
 
@@ -428,25 +456,7 @@ fn cmd_hub_action(loaded: &LoadedConfig, action: HubAction) -> ExitCode {
             Ok(previous) => {
                 println!("已吊销节点 {node_id}（原状态 {}）", previous.as_str());
                 match abx::config::rotate_node_token(&loaded.paths.config_path) {
-                    Ok(true) => {
-                        println!("已轮换网络 token；其他已批准节点会在重连后自动重新获取 token");
-                        if let Ok(home) = abx::config::home_dir() {
-                            let new_token = std::fs::read_to_string(&loaded.paths.config_path)
-                                .ok()
-                                .and_then(|text| abx_core::config::Config::parse(&text).ok())
-                                .map(|cfg| cfg.node.network_token)
-                                .unwrap_or_default();
-                            if let Err(err) = abx::cookie_sync::refresh_cookie_sync_for_token(
-                                &home,
-                                &loaded.paths.config_path,
-                                &new_token,
-                            ) {
-                                eprintln!(
-                                    "警告: 已轮换 token，但更新 hub 的 agentcookie shared_secret 失败: {err:#}"
-                                );
-                            }
-                        }
-                    }
+                    Ok(true) => refresh_hub_cookie_after_rotation(loaded),
                     Ok(false) => {
                         println!(
                             "未找到可轮换的 hub token（配置文件未初始化？）；仅拒绝该节点重新注册"
@@ -864,6 +874,9 @@ fn cmd_skill(command: SkillCommand) -> ExitCode {
                 println!("{envelope}");
             } else {
                 print!("{}", outcome.content);
+                if !outcome.content.ends_with('\n') {
+                    println!();
+                }
             }
             ExitCode::SUCCESS
         }
@@ -917,11 +930,15 @@ fn cmd_status(json: bool) -> ExitCode {
             ),
             None => println!("lastInject: -"),
         }
-        println!(
-            "skill: {}（{}）",
-            if report.skill.installed { "已安装" } else { "未安装" },
-            report.skill.path.display()
-        );
+        if let Some(err) = &report.skill.read_error {
+            println!("skill: 读取失败（{}）：{err}", report.skill.path.display());
+        } else {
+            println!(
+                "skill: {}（{}）",
+                if report.skill.installed { "已安装" } else { "未安装" },
+                report.skill.path.display()
+            );
+        }
         println!(
             "node: id={} listen={} hub={} token={} node_key={} cookie_sync={} cookie_target={}",
             report.node.id.as_deref().unwrap_or("-"),

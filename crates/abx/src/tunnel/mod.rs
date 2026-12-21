@@ -16,7 +16,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use abx_core::NodeMessage;
+use abx_core::{ErrorCode, NodeMessage};
 use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -212,6 +212,13 @@ where
     let _ = write_message(writer, &NodeMessage::error(message)).await;
 }
 
+async fn send_error_code<W>(writer: &mut W, code: ErrorCode, message: impl Into<String>)
+where
+    W: AsyncWrite + Unpin,
+{
+    let _ = write_message(writer, &NodeMessage::error_with_code(code, message)).await;
+}
+
 fn log(scope: &str, message: &str) {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     eprintln!("[{scope} {secs}] {message}");
@@ -306,7 +313,7 @@ async fn authenticate(
         true
     } else {
         auth.record_failure(peer_ip);
-        send_error(socket, "token 无效").await;
+        send_error_code(socket, ErrorCode::InvalidToken, "token 无效").await;
         false
     }
 }

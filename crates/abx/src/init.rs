@@ -10,7 +10,7 @@ use crate::agentcookie::{self, CurlDownloader, Downloader};
 use crate::config::LoadedConfig;
 use crate::skill::{self, SkillInstallOptions};
 use crate::sync::unix_now;
-use crate::system::System;
+use crate::system::{CommandOutput, System};
 use crate::templates::{
     self, DEFAULT_CHROME_DB_REL, LAUNCH_AGENT_FILE, LAUNCH_AGENT_HUB_FILE, LAUNCH_AGENT_HUB_LABEL,
     LAUNCH_AGENT_LABEL, LAUNCH_AGENT_NODE_FILE, LAUNCH_AGENT_NODE_LABEL, LAUNCH_AGENT_SINK_FILE,
@@ -387,7 +387,10 @@ fn init_node_network(
     // 2) 安装常驻服务：节点网络 daemon
     install_node_service(is_hub, sys, dry_run, home, summary)?;
 
-    // 3) cookie 同步服务（与节点网络共用同一套身份/隧道）
+    // 3) 清理切换角色后不再使用的旧 cookie 服务（例如 source↔sink 或 cookie_sync=off）
+    cleanup_obsolete_cookie_services(sys, dry_run, home, cookie_sync, summary)?;
+
+    // 4) cookie 同步服务（与节点网络共用同一套身份/隧道）
     let shared_secret = templates::agentcookie_shared_secret(&node_cfg.network_token);
     match cookie_sync {
         abx_core::config::CookieSyncMode::Off => {}
@@ -457,6 +460,9 @@ fn build_node_config(
         .or_else(|| Some(current.cookie_target.clone()).filter(|v| !v.trim().is_empty()))
         .unwrap_or_else(|| "hub".to_string());
     if cookie_sync == abx_core::config::CookieSyncMode::Source {
+        if !sys.is_macos() {
+            return Err(anyhow!("cookie source 仅支持 macOS（Google Chrome 所在机器）"));
+        }
         crate::tunnel::enroll::validate_node_id(&cookie_target)?;
     }
     Ok(abx_core::config::NodeConfig {
@@ -523,14 +529,238 @@ fn activate_launch_agent(
     ));
 }
 
-/// 停止并卸载可能残留的旧 macOS `LaunchAgent`（未加载时忽略失败）。
-fn deactivate_launch_agent(label: &str, sys: &dyn System, summary: &mut InitSummary) {
-    let target = format!("{}/{}", launch_agent_domain(sys), label);
-    if let Ok(out) = sys.run("launchctl", &["bootout", &target])
-        && out.success
-    {
-        summary.action(format!("已停止旧 {label}"));
+/// 停止旧服务的执行结果（用于区分“未加载”和真实失败）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServiceStopOutcome {
+    /// 已停止（macOS 还会持久化禁用）。
+    Stopped,
+    /// 服务本来就没有加载 / 不存在。
+    NotLoaded,
+    /// 检测到非 abx 管理的同名服务，跳过操作。
+    SkippedUnmanaged,
+    /// dry-run：只输出计划。
+    Planned,
+    /// 停止或禁用失败，内部为告警详情。
+    Failed(String),
+}
+
+impl ServiceStopOutcome {
+    fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
     }
+}
+
+fn command_error_text(out: &CommandOutput) -> String {
+    let stderr = out.stderr.trim();
+    if stderr.is_empty() {
+        match out.code {
+            Some(code) => format!("退出码 {code}"),
+            None => "进程被信号终止".to_string(),
+        }
+    } else {
+        stderr.to_string()
+    }
+}
+
+/// 识别 `launchctl bootout` / `systemctl stop` 在服务本来不存在时返回的常见文案。
+fn looks_not_loaded(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "no such process",
+        "could not find",
+        "couldn't find",
+        "not loaded",
+        "not found",
+        "does not exist",
+        "no such file",
+        "could not find specified service",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+/// 停止并卸载可能残留的旧 macOS `LaunchAgent`，同时持久化禁用（跨登录/重启不自动加载）。
+///
+/// `existed` / `managed` 来自写入前读取到的 plist 内容：只有 abx 管理的旧 plist 才会被 bootout，
+/// 避免误停用户自己创建的同名服务。
+fn deactivate_launch_agent(
+    label: &str,
+    sys: &dyn System,
+    dry_run: bool,
+    existed: bool,
+    managed: bool,
+    summary: &mut InitSummary,
+) -> ServiceStopOutcome {
+    let domain = launch_agent_domain(sys);
+    let target = format!("{domain}/{label}");
+    if !existed {
+        return ServiceStopOutcome::NotLoaded;
+    }
+    if !managed {
+        if dry_run {
+            summary.action(format!("检测到非 abx 管理的 {label}，将跳过停止"));
+        } else {
+            summary.warn(format!(
+                "检测到非 abx 管理的 {label}，跳过停止；如需停用请手工执行: launchctl bootout {target}"
+            ));
+        }
+        return ServiceStopOutcome::SkippedUnmanaged;
+    }
+    if dry_run {
+        summary.action(format!("将停止并禁用可能残留的旧 {label}"));
+        return ServiceStopOutcome::Planned;
+    }
+
+    let bootout = match sys.run("launchctl", &["bootout", &target]) {
+        Ok(out) if out.success => ServiceStopOutcome::Stopped,
+        Ok(out) if looks_not_loaded(&out.stderr) => ServiceStopOutcome::NotLoaded,
+        Ok(out) => ServiceStopOutcome::Failed(format!(
+            "launchctl bootout {target} 失败: {}",
+            command_error_text(&out)
+        )),
+        Err(err) => ServiceStopOutcome::Failed(format!("无法执行 launchctl（{err:#}）")),
+    };
+
+    // 仅 bootout 在下次登录/重启时 launchd 仍可能自动加载 plist，因此必须持久化 disable；
+    // 审批通过后的 activate_launch_agent 会重新 enable。
+    let disable_error = match sys.run("launchctl", &["disable", &target]) {
+        Ok(out) if out.success => None,
+        Ok(out) => Some(command_error_text(&out)),
+        Err(err) => Some(format!("{err:#}")),
+    };
+    if let Some(err) = &disable_error {
+        summary.warn(format!(
+            "launchctl disable {target} 失败: {err}；重启/重新登录后该服务可能被自动拉起，请手工执行: launchctl disable {target}"
+        ));
+    }
+
+    match &bootout {
+        ServiceStopOutcome::Stopped => {
+            if disable_error.is_none() {
+                summary.action(format!("已停止并禁用旧 {label}（{domain}）"));
+            } else {
+                summary.action(format!("已停止旧 {label}（{domain}）"));
+            }
+        }
+        ServiceStopOutcome::NotLoaded => {
+            if disable_error.is_none() {
+                summary.action(format!("未发现已加载的旧 {label}（已禁用自动加载）"));
+            } else {
+                summary.action(format!("未发现已加载的旧 {label}"));
+            }
+        }
+        ServiceStopOutcome::Failed(err) => {
+            summary.warn(format!(
+                "停止旧 {label} 失败: {err}；请手工执行: launchctl bootout {target} && launchctl disable {target}"
+            ));
+        }
+        ServiceStopOutcome::SkippedUnmanaged | ServiceStopOutcome::Planned => {}
+    }
+    bootout
+}
+
+/// 停止并禁用 abx 管理的旧 systemd 用户单元（不触碰非托管同名服务）。
+fn deactivate_systemd_unit(
+    unit: &str,
+    sys: &dyn System,
+    dry_run: bool,
+    existed: bool,
+    managed: bool,
+    summary: &mut InitSummary,
+) -> ServiceStopOutcome {
+    if !existed {
+        if dry_run {
+            summary.action(format!("将不启动 {unit}（当前未安装旧单元）"));
+        }
+        return ServiceStopOutcome::NotLoaded;
+    }
+    if !managed {
+        if dry_run {
+            summary.action(format!("检测到非 abx 管理的 {unit}，将跳过停止"));
+        } else {
+            summary.warn(format!(
+                "检测到非 abx 管理的 {unit}，跳过停止；如需停用请手工执行: systemctl --user disable --now {unit}"
+            ));
+        }
+        return ServiceStopOutcome::SkippedUnmanaged;
+    }
+    if dry_run {
+        summary.action(format!("将停止并禁用可能残留的旧 {unit}"));
+        return ServiceStopOutcome::Planned;
+    }
+    let mut errors: Vec<String> = Vec::new();
+    for verb in ["stop", "disable"] {
+        match sys.run("systemctl", &["--user", verb, unit]) {
+            Ok(out) if out.success || looks_not_loaded(&out.stderr) => {}
+            Ok(out) => errors
+                .push(format!("systemctl --user {verb} {unit} 失败: {}", command_error_text(&out))),
+            Err(err) => errors.push(format!("无法执行 systemctl（{err:#}）")),
+        }
+    }
+    if errors.is_empty() {
+        summary.action(format!("已停止并禁用旧 {unit}"));
+        ServiceStopOutcome::Stopped
+    } else {
+        let detail = errors.join("；");
+        summary.warn(format!("{detail}；请手工执行: systemctl --user disable --now {unit}"));
+        ServiceStopOutcome::Failed(detail)
+    }
+}
+
+fn cleanup_obsolete_node_launch_agent(
+    is_hub: bool,
+    sys: &dyn System,
+    dry_run: bool,
+    home: &Path,
+    summary: &mut InitSummary,
+) -> Result<()> {
+    let (label, file) = if is_hub {
+        (LAUNCH_AGENT_NODE_LABEL, LAUNCH_AGENT_NODE_FILE)
+    } else {
+        (LAUNCH_AGENT_HUB_LABEL, LAUNCH_AGENT_HUB_FILE)
+    };
+    let path = home.join("Library/LaunchAgents").join(file);
+    let Some(text) = sys.read_to_string(&path)? else {
+        return Ok(());
+    };
+    if !text.contains(PLIST_MARKER) {
+        summary.action(format!("保留非 abx 管理的 LaunchAgent: {}", path.display()));
+        return Ok(());
+    }
+    deactivate_launch_agent(label, sys, dry_run, true, true, summary);
+    if dry_run {
+        summary.action(format!("将删除不再需要的 LaunchAgent: {}", path.display()));
+    } else {
+        sys.remove_file(&path)?;
+        summary.action(format!("删除不再需要的 LaunchAgent: {}", path.display()));
+    }
+    Ok(())
+}
+
+fn cleanup_obsolete_node_systemd_unit(
+    is_hub: bool,
+    sys: &dyn System,
+    dry_run: bool,
+    home: &Path,
+    summary: &mut InitSummary,
+) -> Result<()> {
+    let unit = if is_hub { UNIT_ABX_NODE } else { UNIT_ABX_HUB };
+    let path = home.join(".config/systemd/user").join(unit);
+    let Some(text) = sys.read_to_string(&path)? else {
+        return Ok(());
+    };
+    if !text.contains(MANAGED_MARKER) {
+        summary.action(format!("保留非 abx 管理的单元: {}", path.display()));
+        return Ok(());
+    }
+    deactivate_systemd_unit(unit, sys, dry_run, true, true, summary);
+    if dry_run {
+        summary.action(format!("将删除不再需要的 systemd 单元: {}", path.display()));
+    } else {
+        sys.remove_file(&path)?;
+        summary.action(format!("删除不再需要的 systemd 单元: {}", path.display()));
+    }
+    Ok(())
 }
 
 fn install_node_service(
@@ -542,6 +772,8 @@ fn install_node_service(
 ) -> Result<()> {
     let abx_exe = sys.current_exe()?;
     if sys.is_macos() {
+        // 先清理切换角色后不再需要的旧 LaunchAgent（hub ↔ node）。
+        cleanup_obsolete_node_launch_agent(is_hub, sys, dry_run, home, summary)?;
         let (label, file, log_file) = if is_hub {
             (LAUNCH_AGENT_HUB_LABEL, LAUNCH_AGENT_HUB_FILE, "abx-hub.log")
         } else {
@@ -577,6 +809,8 @@ fn install_node_service(
             activate_launch_agent(label, &plist_path, sys, summary);
         }
     } else {
+        // 先清理切换角色后不再需要的旧 systemd 单元（hub ↔ node）。
+        cleanup_obsolete_node_systemd_unit(is_hub, sys, dry_run, home, summary)?;
         let unit =
             templates::node_systemd_unit(is_hub, &abx_exe, &templates::default_path_env(home));
         let unit_path = home.join(".config/systemd/user").join(unit.name);
@@ -700,20 +934,33 @@ fn install_cookie_source(
         &templates::default_path_env(home),
     );
     let plist_existing = sys.read_to_string(&plist_path)?;
+    let plist_was_managed =
+        plist_existing.as_deref().is_some_and(|text| text.contains(PLIST_MARKER));
     if plist_existing.as_deref() == Some(plist.as_str()) {
         summary.action(format!("LaunchAgent 已是最新: {}", plist_path.display()));
     } else {
-        summary.action(format!("写入 LaunchAgent: {}", plist_path.display()));
+        let verb = if dry_run { "将写入 LaunchAgent" } else { "写入 LaunchAgent" };
+        summary.action(format!("{verb}: {}", plist_path.display()));
         if !dry_run {
             sys.write_file(&plist_path, &plist, 0o644)?;
         }
     }
     if shared_secret.is_empty() {
-        deactivate_launch_agent(LAUNCH_AGENT_LABEL, sys, summary);
-        summary.action(format!(
-            "LaunchAgent 已写入但暂不启动（等待 hub 批准加入后由 abx node 自动启用）: {}",
-            plist_path.display()
-        ));
+        let stop = deactivate_launch_agent(
+            LAUNCH_AGENT_LABEL,
+            sys,
+            dry_run,
+            plist_existing.is_some(),
+            plist_was_managed,
+            summary,
+        );
+        let written = if dry_run { "将写入" } else { "已写入" };
+        let tail = if stop.is_failed() {
+            "，但旧服务停止失败，可能仍在运行；本次不启动新服务，等待 hub 批准加入后由 abx node 自动启用"
+        } else {
+            "但暂不启动（等待 hub 批准加入后由 abx node 自动启用）"
+        };
+        summary.action(format!("LaunchAgent {written}{tail}: {}", plist_path.display()));
         return Ok(());
     }
     let manual_bootstrap = bootstrap_command_hint(&plist_path, sys);
@@ -826,20 +1073,34 @@ fn install_cookie_sink_services(
         ];
         for (label, file, plist) in services {
             let plist_path = home.join("Library/LaunchAgents").join(file);
-            if sys.read_to_string(&plist_path)?.as_deref() == Some(plist.as_str()) {
+            let plist_existing = sys.read_to_string(&plist_path)?;
+            let plist_was_managed =
+                plist_existing.as_deref().is_some_and(|text| text.contains(PLIST_MARKER));
+            if plist_existing.as_deref() == Some(plist.as_str()) {
                 summary.action(format!("LaunchAgent 已是最新: {}", plist_path.display()));
             } else {
-                summary.action(format!("写入 LaunchAgent: {}", plist_path.display()));
+                let verb = if dry_run { "将写入 LaunchAgent" } else { "写入 LaunchAgent" };
+                summary.action(format!("{verb}: {}", plist_path.display()));
                 if !dry_run {
                     sys.write_file(&plist_path, &plist, 0o644)?;
                 }
             }
             if pending_approval && label == LAUNCH_AGENT_SINK_LABEL {
-                deactivate_launch_agent(label, sys, summary);
-                summary.action(format!(
-                    "LaunchAgent 已写入但暂不启动（等待 hub 批准加入后由 abx node 自动启用）: {}",
-                    plist_path.display()
-                ));
+                let stop = deactivate_launch_agent(
+                    label,
+                    sys,
+                    dry_run,
+                    plist_existing.is_some(),
+                    plist_was_managed,
+                    summary,
+                );
+                let written = if dry_run { "将写入" } else { "已写入" };
+                let tail = if stop.is_failed() {
+                    "，但旧服务停止失败，可能仍在运行；本次不启动新服务，等待 hub 批准加入后由 abx node 自动启用"
+                } else {
+                    "但暂不启动（等待 hub 批准加入后由 abx node 自动启用）"
+                };
+                summary.action(format!("LaunchAgent {written}{tail}: {}", plist_path.display()));
                 continue;
             }
             if dry_run {
@@ -879,14 +1140,23 @@ fn install_cookie_sink_systemd_units(
     );
     let units_dir = home.join(".config/systemd/user");
     let mut unit_names: Vec<&str> = Vec::new();
+    let mut sink_unit_existed = false;
+    let mut sink_unit_managed = false;
     for unit in &units {
         unit_names.push(unit.name);
         let path = units_dir.join(unit.name);
-        if sys.read_to_string(&path)?.as_deref() == Some(unit.content.as_str()) {
+        let existing = sys.read_to_string(&path)?;
+        if unit.name == UNIT_AGENTCOOKIE_SINK {
+            sink_unit_existed = existing.is_some();
+            sink_unit_managed =
+                existing.as_deref().is_some_and(|text| text.contains(MANAGED_MARKER));
+        }
+        if existing.as_deref() == Some(unit.content.as_str()) {
             summary.action(format!("systemd 单元已是最新: {}", path.display()));
             continue;
         }
-        summary.action(format!("写入 systemd 单元: {}", path.display()));
+        let verb = if dry_run { "将写入 systemd 单元" } else { "写入 systemd 单元" };
+        summary.action(format!("{verb}: {}", path.display()));
         if !dry_run {
             sys.write_file(&path, &unit.content, 0o644)?;
         }
@@ -896,10 +1166,18 @@ fn install_cookie_sink_systemd_units(
         .copied()
         .filter(|name| !(pending_approval && *name == UNIT_AGENTCOOKIE_SINK))
         .collect();
-    if pending_approval && !dry_run {
-        let _ = sys.run("systemctl", &["--user", "stop", UNIT_AGENTCOOKIE_SINK]);
-        let _ = sys.run("systemctl", &["--user", "disable", UNIT_AGENTCOOKIE_SINK]);
-    }
+    let sink_stop = if pending_approval {
+        deactivate_systemd_unit(
+            UNIT_AGENTCOOKIE_SINK,
+            sys,
+            dry_run,
+            sink_unit_existed,
+            sink_unit_managed,
+            summary,
+        )
+    } else {
+        ServiceStopOutcome::NotLoaded
+    };
     let manual = format!(
         "systemctl --user daemon-reload && systemctl --user enable --now {}",
         start_units.join(" ")
@@ -918,11 +1196,115 @@ fn install_cookie_sink_systemd_units(
     }
     activate_systemd_units(&start_units, sys, &manual, summary);
     if pending_approval {
-        summary.action(format!(
-            "{UNIT_AGENTCOOKIE_SINK} 已安装但暂不启动（等待 hub 批准加入后由 abx node 自动启用）"
-        ));
+        if sink_stop.is_failed() {
+            summary.action(format!(
+                "{UNIT_AGENTCOOKIE_SINK} 已安装，但旧服务停止失败，可能仍在运行；本次未启动，等待 hub 批准加入后由 abx node 自动启用"
+            ));
+        } else {
+            summary.action(format!(
+                "{UNIT_AGENTCOOKIE_SINK} 已安装但暂不启动（等待 hub 批准加入后由 abx node 自动启用）"
+            ));
+        }
     }
     summary.warn("systemd user 单元里的 PATH 为通用默认值；如 agent-browser / node 安装在其他目录，请编辑单元中的 Environment=PATH=...");
+    Ok(())
+}
+
+/// 清理切换 cookie 同步角色后不再需要的旧服务单元 / LaunchAgent（只处理带 abx 托管标记的文件）。
+fn cleanup_obsolete_cookie_services(
+    sys: &dyn System,
+    dry_run: bool,
+    home: &Path,
+    mode: abx_core::config::CookieSyncMode,
+    summary: &mut InitSummary,
+) -> Result<()> {
+    use abx_core::config::CookieSyncMode;
+
+    if sys.is_macos() {
+        let keep_source = mode == CookieSyncMode::Source;
+        let keep_sink = mode == CookieSyncMode::Sink;
+        for (file, label, keep) in [
+            (LAUNCH_AGENT_FILE, LAUNCH_AGENT_LABEL, keep_source),
+            (LAUNCH_AGENT_SINK_FILE, LAUNCH_AGENT_SINK_LABEL, keep_sink),
+            (LAUNCH_AGENT_WATCH_FILE, LAUNCH_AGENT_WATCH_LABEL, keep_sink),
+        ] {
+            if keep {
+                continue;
+            }
+            let path = home.join("Library/LaunchAgents").join(file);
+            let Some(text) = sys.read_to_string(&path)? else {
+                continue;
+            };
+            if !text.contains(PLIST_MARKER) {
+                summary.action(format!("保留非 abx 管理的 LaunchAgent: {}", path.display()));
+                continue;
+            }
+            if dry_run {
+                summary.action(format!("将停止并删除不再需要的 LaunchAgent: {}", path.display()));
+                continue;
+            }
+            let domain = launch_agent_domain(sys);
+            let target = format!("{domain}/{label}");
+            match sys.run("launchctl", &["bootout", &target]) {
+                Ok(out) if out.success => {
+                    summary.action(format!("已停止旧 LaunchAgent（{target}）"));
+                }
+                Ok(out) if looks_not_loaded(&out.stderr) => {}
+                Ok(out) => summary.warn(format!(
+                    "停止旧 LaunchAgent（{target}）失败: {}；请手工执行: launchctl bootout {target}",
+                    command_error_text(&out)
+                )),
+                Err(err) => summary.warn(format!("无法执行 launchctl（{err:#}）")),
+            }
+            match sys.run("launchctl", &["disable", &target]) {
+                Ok(out) if out.success || looks_not_loaded(&out.stderr) => {}
+                Ok(out) => summary.warn(format!(
+                    "launchctl disable {target} 失败: {}；请手工执行: launchctl disable {target}",
+                    command_error_text(&out)
+                )),
+                Err(err) => summary.warn(format!("无法执行 launchctl（{err:#}）")),
+            }
+            summary.action(format!("删除不再需要的 LaunchAgent: {}", path.display()));
+            sys.remove_file(&path)?;
+        }
+        return Ok(());
+    }
+
+    let keep_sink = mode == CookieSyncMode::Sink;
+    let mut removed_any = false;
+    for (unit, keep) in [(UNIT_AGENTCOOKIE_SINK, keep_sink), (UNIT_ABX_WATCH, keep_sink)] {
+        if keep {
+            continue;
+        }
+        let path = home.join(".config/systemd/user").join(unit);
+        let Some(text) = sys.read_to_string(&path)? else {
+            continue;
+        };
+        if !text.contains(MANAGED_MARKER) {
+            summary.action(format!("保留非 abx 管理的单元: {}", path.display()));
+            continue;
+        }
+        if dry_run {
+            summary.action(format!("将停止并删除不再需要的 systemd 单元: {}", path.display()));
+            continue;
+        }
+        deactivate_systemd_unit(unit, sys, false, true, true, summary);
+        summary.action(format!("删除不再需要的 systemd 单元: {}", path.display()));
+        sys.remove_file(&path)?;
+        removed_any = true;
+    }
+    if removed_any {
+        match sys.run("systemctl", &["--user", "daemon-reload"]) {
+            Ok(out) if out.success => summary.action("已执行: systemctl --user daemon-reload"),
+            Ok(out) => summary.warn(format!(
+                "systemctl --user daemon-reload 失败: {}；请手工执行: systemctl --user daemon-reload",
+                command_error_text(&out)
+            )),
+            Err(err) => summary.warn(format!(
+                "无法执行 systemctl（{err:#}）；请手工执行: systemctl --user daemon-reload"
+            )),
+        }
+    }
     Ok(())
 }
 
@@ -1014,6 +1396,10 @@ fn install_skill_report(
     let opts = SkillInstallOptions { force: true, dry_run };
     match skill::install(loaded, &opts, None, sys) {
         Ok(out) => {
+            if !out.changed {
+                summary.action(format!("skill 已是最新: {}", out.path.display()));
+                return;
+            }
             let verb = if dry_run { "将安装 skill" } else { "已安装 skill" };
             if let Some(backup) = &out.backup {
                 summary.action(format!("备份旧 skill → {}", backup.display()));
@@ -1174,6 +1560,9 @@ fn uninstall_skill(
     summary: &mut InitSummary,
 ) {
     match skill::uninstall(loaded, dry_run, sys) {
+        Ok(out) if out.preserved_unmanaged => {
+            summary.action(format!("保留非 abx 管理的 skill: {}", out.path.display()));
+        }
         Ok(out) if out.changed => {
             if let Some(restored) = &out.restored_from {
                 summary.action(format!(
@@ -1215,6 +1604,8 @@ mod tests {
         is_macos: bool,
         fail_systemctl: Cell<bool>,
         launchctl_bootstrap_failures: Cell<u32>,
+        launchctl_bootout_fail: Cell<bool>,
+        launchctl_bootout_not_loaded: Cell<bool>,
         uid: Option<u32>,
         hostname: Option<String>,
     }
@@ -1287,18 +1678,35 @@ mod tests {
                 } else {
                     false
                 };
-            let failure =
-                bootstrap_failure || (program == "systemctl" && self.fail_systemctl.get());
+            let bootout = program == "launchctl" && args.first().copied() == Some("bootout");
+            let bootout_failure = bootout && self.launchctl_bootout_fail.get();
+            let bootout_not_loaded = bootout && self.launchctl_bootout_not_loaded.get();
+            let failure = bootstrap_failure
+                || bootout_failure
+                || (program == "systemctl" && self.fail_systemctl.get());
             let stderr = if bootstrap_failure {
                 "Bootstrap failed: 5: Input/output error".to_string()
+            } else if bootout_failure {
+                "Operation not permitted".to_string()
+            } else if bootout_not_loaded {
+                "3: No such process".to_string()
             } else if failure {
                 "Failed to connect to bus".to_string()
             } else {
                 String::new()
             };
+            let code = if bootstrap_failure {
+                5
+            } else if bootout_failure {
+                1
+            } else if bootout_not_loaded {
+                3
+            } else {
+                i32::from(failure)
+            };
             Ok(CommandOutput {
-                code: Some(if bootstrap_failure { 5 } else { i32::from(failure) }),
-                success: !failure,
+                code: Some(code),
+                success: !failure && !bootout_not_loaded,
                 stdout: String::new(),
                 stderr,
             })
@@ -1415,8 +1823,14 @@ mod tests {
             !commands.iter().any(|c| c.contains("enable --now agentcookie-sink.service")),
             "未审批前不应启动 agentcookie-sink: {commands:?}"
         );
-        assert!(commands.iter().any(|c| c == "systemctl --user stop agentcookie-sink.service"));
-        assert!(commands.iter().any(|c| c == "systemctl --user disable agentcookie-sink.service"));
+        assert!(
+            !commands.iter().any(|c| c.contains("stop agentcookie-sink.service")),
+            "首次安装且没有旧托管单元时不应操作宿主服务: {commands:?}"
+        );
+        assert!(
+            !commands.iter().any(|c| c.contains("disable agentcookie-sink.service")),
+            "首次安装且没有旧托管单元时不应操作宿主服务: {commands:?}"
+        );
         assert!(commands.iter().any(|c| c.contains("enable --now abx-watch.service")));
         assert!(commands.iter().any(|c| c.contains("enable --now abx-node.service")));
         assert!(
@@ -1449,6 +1863,9 @@ mod tests {
             &source_path,
             "sink:\n  url: \"http://10.37.52.33:9999\"\nsecurity:\n  shared_secret: \"keep-me\"\n",
         );
+        // 模拟 alpha.5 已安装的旧 LaunchAgent（带 abx 托管标记），升级时应被停止并禁用。
+        let old_plist_path = home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE);
+        sys.seed(&old_plist_path, &format!("{PLIST_MARKER}\n<plist>old</plist>\n"));
 
         let mut opts = node_opts();
         opts.node_id = Some("mac-1".into());
@@ -1500,6 +1917,12 @@ mod tests {
             "未审批前应卸载可能残留的旧 agentcookie-source: {commands:?}"
         );
         assert!(
+            commands
+                .iter()
+                .any(|c| c == "launchctl disable gui/501/com.yinhangfeng.agentcookie-source"),
+            "未审批前应持久化禁用旧 agentcookie-source，避免重启后自动拉起: {commands:?}"
+        );
+        assert!(
             !commands
                 .iter()
                 .any(|c| c.starts_with("launchctl bootstrap gui/501 ")
@@ -1524,6 +1947,8 @@ mod tests {
         let mut opts = node_opts();
         opts.node_id = Some("mac-sink".into());
         opts.cookie_sync = Some("sink".into());
+        let old_sink_plist = home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_SINK_FILE);
+        sys.seed(&old_sink_plist, &format!("{PLIST_MARKER}\n<plist>old</plist>\n"));
         let summary = run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
         let sink_plist = home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_SINK_FILE);
         assert!(sys.get(&sink_plist).is_some());
@@ -1533,12 +1958,256 @@ mod tests {
             "{commands:?}"
         );
         assert!(
+            commands.iter().any(|c| c == "launchctl disable gui/501/com.yinhangfeng.abx-sink"),
+            "{commands:?}"
+        );
+        assert!(
             !commands.iter().any(|c| c.starts_with("launchctl bootstrap gui/501 ")
                 && c.contains(LAUNCH_AGENT_SINK_FILE)),
             "未审批前不应启动 cookie sink: {commands:?}"
         );
         assert!(
             summary.actions.iter().any(|a| a.contains("暂不启动") && a.contains("hub 批准加入后")),
+            "{:?}",
+            summary.actions
+        );
+    }
+
+    #[test]
+    fn init_macos_dry_run_pending_does_not_bootout_or_disable() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        let old_plist = home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE);
+        sys.seed(&old_plist, &format!("{PLIST_MARKER}\n<plist>old</plist>\n"));
+        let mut opts = node_opts();
+        opts.dry_run = true;
+        let before = sys.files.borrow().clone();
+        let summary = run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
+        assert!(
+            sys.commands.borrow().is_empty(),
+            "dry-run 不应执行 launchctl: {:?}",
+            sys.commands.borrow()
+        );
+        assert_eq!(*sys.files.borrow(), before, "dry-run 不应写任何文件");
+        assert!(
+            summary.actions.iter().any(|a| a.contains("将停止并禁用可能残留的旧")),
+            "{:?}",
+            summary.actions
+        );
+    }
+
+    #[test]
+    fn init_macos_pending_stop_failure_is_reported() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys {
+            is_macos: true,
+            uid: Some(501),
+            launchctl_bootout_fail: Cell::new(true),
+            ..FakeSys::default()
+        };
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        let old_plist = home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE);
+        sys.seed(&old_plist, &format!("{PLIST_MARKER}\n<plist>old</plist>\n"));
+        let summary =
+            run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("停止旧 com.yinhangfeng.agentcookie-source 失败")
+                    && w.contains("launchctl bootout")),
+            "{:?}",
+            summary.warnings
+        );
+        assert!(
+            summary.actions.iter().any(|a| a.contains("旧服务停止失败")),
+            "{:?}",
+            summary.actions
+        );
+        assert!(
+            !summary.actions.iter().any(|a| a.contains("已停止并禁用旧")),
+            "{:?}",
+            summary.actions
+        );
+    }
+
+    #[test]
+    fn init_macos_pending_skips_unmanaged_launch_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        let old_plist = home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE);
+        sys.seed(&old_plist, "<plist>user-owned</plist>\n");
+        let summary =
+            run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
+        let commands = sys.commands.borrow().clone();
+        assert!(
+            !commands
+                .iter()
+                .any(|c| c == "launchctl bootout gui/501/com.yinhangfeng.agentcookie-source"),
+            "不应停止非 abx 管理的同名服务: {commands:?}"
+        );
+        assert!(
+            summary.warnings.iter().any(|w| w.contains("非 abx 管理")),
+            "{:?}",
+            summary.warnings
+        );
+    }
+
+    #[test]
+    fn init_linux_pending_stops_existing_managed_sink_and_handles_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys::default();
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        let sink_unit = home.path().join(".config/systemd/user").join(UNIT_AGENTCOOKIE_SINK);
+        sys.seed(&sink_unit, &format!("{MANAGED_MARKER}\n[Unit]\nDescription=old\n"));
+        let summary =
+            run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
+        let commands = sys.commands.borrow().clone();
+        assert!(
+            commands.iter().any(|c| c == "systemctl --user stop agentcookie-sink.service"),
+            "{commands:?}"
+        );
+        assert!(
+            commands.iter().any(|c| c == "systemctl --user disable agentcookie-sink.service"),
+            "{commands:?}"
+        );
+        assert!(
+            summary.actions.iter().any(|a| a.contains("已停止并禁用旧 agentcookie-sink.service")),
+            "{:?}",
+            summary.actions
+        );
+
+        let home2 = tempfile::tempdir().unwrap();
+        let loaded2 = loaded_in(home2.path());
+        let sys2 = FakeSys { fail_systemctl: Cell::new(true), ..FakeSys::default() };
+        seed_agentcookie(&loaded2, &sys2);
+        seed_abw(&sys2);
+        let sink_unit2 = home2.path().join(".config/systemd/user").join(UNIT_AGENTCOOKIE_SINK);
+        sys2.seed(&sink_unit2, &format!("{MANAGED_MARKER}\n[Unit]\nDescription=old\n"));
+        let summary2 =
+            run_init_with(&loaded2, &node_opts(), &sys2, &NoopDownloader, &|_| None).unwrap();
+        assert!(
+            summary2
+                .warnings
+                .iter()
+                .any(|w| w.contains("agentcookie-sink.service 失败") && w.contains("请手工执行")),
+            "{:?}",
+            summary2.warnings
+        );
+        assert!(
+            summary2.actions.iter().any(|a| a.contains("旧服务停止失败")),
+            "{:?}",
+            summary2.actions
+        );
+    }
+
+    #[test]
+    fn init_linux_pending_skips_unmanaged_sink_unit() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys::default();
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        let sink_unit = home.path().join(".config/systemd/user").join(UNIT_AGENTCOOKIE_SINK);
+        sys.seed(&sink_unit, "[Unit]\nDescription=user-owned\n");
+        let summary =
+            run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
+        let commands = sys.commands.borrow().clone();
+        assert!(
+            !commands.iter().any(|c| c == "systemctl --user stop agentcookie-sink.service"),
+            "不应停止非 abx 管理的同名服务: {commands:?}"
+        );
+        assert!(
+            summary.warnings.iter().any(|w| w.contains("非 abx 管理")),
+            "{:?}",
+            summary.warnings
+        );
+    }
+
+    #[test]
+    fn init_cookie_off_removes_obsolete_managed_services() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys::default();
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
+        let mut off_opts = node_opts();
+        off_opts.cookie_sync = Some("off".into());
+        let summary = run_init_with(&loaded, &off_opts, &sys, &NoopDownloader, &|_| None).unwrap();
+        assert!(!home.path().join(".config/systemd/user/agentcookie-sink.service").is_file());
+        assert!(!home.path().join(".config/systemd/user/abx-watch.service").exists());
+        assert!(
+            summary.actions.iter().any(|a| a.contains("删除不再需要的 systemd 单元")),
+            "{:?}",
+            summary.actions
+        );
+    }
+
+    #[test]
+    fn init_macos_switching_source_to_sink_cleans_old_plist() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        let mut source_opts = node_opts();
+        source_opts.node_id = Some("mac-1".into());
+        run_init_with(&loaded, &source_opts, &sys, &NoopDownloader, &|_| None).unwrap();
+        let source_plist = home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE);
+        assert!(sys.exists(&source_plist));
+        let mut sink_opts = node_opts();
+        sink_opts.node_id = Some("mac-1".into());
+        sink_opts.cookie_sync = Some("sink".into());
+        let summary = run_init_with(&loaded, &sink_opts, &sys, &NoopDownloader, &|_| None).unwrap();
+        assert!(!sys.exists(&source_plist));
+        assert!(sys.exists(&home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_SINK_FILE)));
+        let commands = sys.commands.borrow().clone();
+        assert!(
+            commands
+                .iter()
+                .any(|c| c == "launchctl bootout gui/501/com.yinhangfeng.agentcookie-source"),
+            "{commands:?}"
+        );
+        assert!(
+            summary.actions.iter().any(|a| a.contains("删除不再需要的 LaunchAgent")),
+            "{:?}",
+            summary.actions
+        );
+    }
+
+    #[test]
+    fn init_switching_hub_to_node_removes_obsolete_managed_unit() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys { hostname: Some("box".into()), ..FakeSys::default() };
+        seed_agentcookie(&loaded, &sys);
+        seed_abw(&sys);
+        let hub_opts = InitOptions {
+            role: Some("hub".into()),
+            node_id: Some("hub-box".into()),
+            ..InitOptions::default()
+        };
+        run_init_with(&loaded, &hub_opts, &sys, &NoopDownloader, &|_| None).unwrap();
+        let hub_unit = home.path().join(".config/systemd/user/abx-hub.service");
+        let node_unit = home.path().join(".config/systemd/user/abx-node.service");
+        assert!(sys.exists(&hub_unit));
+        let summary =
+            run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
+        assert!(!sys.exists(&hub_unit));
+        assert!(sys.exists(&node_unit));
+        assert!(
+            summary.actions.iter().any(|a| a.contains("删除不再需要的 systemd 单元")),
             "{:?}",
             summary.actions
         );
@@ -1875,6 +2544,59 @@ mod tests {
             commands.iter().any(|c| c.starts_with("launchctl bootstrap gui/501 ")),
             "{commands:?}"
         );
+    }
+
+    #[test]
+    fn refresh_rejects_source_mode_on_non_macos() {
+        let home = tempfile::tempdir().unwrap();
+        let sys = FakeSys::default();
+        let config_path = home.path().join(".config/abx/config.toml");
+        sys.seed(&config_path, "[node]\nnetwork_token = \"tok\"\ncookie_sync = \"source\"\n");
+        let err = crate::cookie_sync::refresh_with_system(home.path(), &config_path, "tok", &sys)
+            .unwrap_err();
+        assert!(err.to_string().contains("仅支持 macOS"), "{err:#}");
+        assert!(sys.commands.borrow().is_empty());
+    }
+
+    #[test]
+    fn refresh_cookie_off_cleans_managed_services() {
+        let home = tempfile::tempdir().unwrap();
+        let sys = FakeSys::default();
+        let config_path = home.path().join(".config/abx/config.toml");
+        sys.seed(&config_path, "[node]\nnetwork_token = \"tok\"\ncookie_sync = \"off\"\n");
+        let sink_unit = home.path().join(".config/systemd/user").join(UNIT_AGENTCOOKIE_SINK);
+        sys.seed(&sink_unit, &format!("{MANAGED_MARKER}\n[Unit]\nDescription=old\n"));
+        let changed =
+            crate::cookie_sync::refresh_with_system(home.path(), &config_path, "tok", &sys)
+                .unwrap();
+        assert!(!changed);
+        assert!(!sys.exists(&sink_unit));
+        let commands = sys.commands.borrow().clone();
+        assert!(commands.iter().any(|c| c == "systemctl --user stop agentcookie-sink.service"));
+        assert!(commands.iter().any(|c| c == "systemctl --user disable agentcookie-sink.service"));
+    }
+
+    #[test]
+    fn refresh_cookie_backups_do_not_overwrite_within_same_second() {
+        let home = tempfile::tempdir().unwrap();
+        let sys = FakeSys::default();
+        let config_path = home.path().join(".config/abx/config.toml");
+        let sink_path = home.path().join(".config/agentcookie/sink.yaml");
+        sys.seed(&config_path, "[node]\nnetwork_token = \"tok1\"\ncookie_sync = \"sink\"\n");
+        sys.seed(
+            &sink_path,
+            "listen:\n  addr: \"127.0.0.1:9998\"\nsecurity:\n  shared_secret: \"old\"\n",
+        );
+        crate::cookie_sync::refresh_with_system(home.path(), &config_path, "tok1", &sys).unwrap();
+        sys.seed(&config_path, "[node]\nnetwork_token = \"tok2\"\ncookie_sync = \"sink\"\n");
+        crate::cookie_sync::refresh_with_system(home.path(), &config_path, "tok2", &sys).unwrap();
+        let backups: Vec<String> = sys
+            .list_dir(&home.path().join(".config/agentcookie"))
+            .unwrap()
+            .into_iter()
+            .filter(|name| name.starts_with("sink.yaml.bak."))
+            .collect();
+        assert!(backups.len() >= 2, "同一秒内的备份不应互相覆盖: {backups:?}");
     }
 
     #[test]

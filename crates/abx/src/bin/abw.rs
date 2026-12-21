@@ -249,7 +249,9 @@ fn run_skill_uninstall(args: &[String]) -> ExitCode {
     match abx::skill::uninstall(&loaded, dry_run, &abx::system::RealSystem) {
         Ok(outcome) => {
             let prefix = if outcome.dry_run { "[dry-run] " } else { "" };
-            if !outcome.changed {
+            if outcome.preserved_unmanaged {
+                println!("{prefix}保留非 abx 管理的 skill：{}（未删除）", outcome.path.display());
+            } else if !outcome.changed {
                 println!("{prefix}未发现已安装的 skill：{}", outcome.path.display());
             } else if let Some(restored) = &outcome.restored_from {
                 println!(

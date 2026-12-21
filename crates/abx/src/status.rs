@@ -87,6 +87,8 @@ pub struct SkillStatus {
     pub path: PathBuf,
     /// 是否已安装 abw 改版 skill。
     pub installed: bool,
+    /// 读取 `SKILL.md` 失败时的错误信息（区分“未安装”与“无法读取”）。
+    pub read_error: Option<String>,
 }
 
 /// 节点网络配置摘要。
@@ -163,11 +165,11 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
     );
 
     let skill_path = skill_file_path(loaded, DEFAULT_SKILL_NAME);
-    let skill_installed = sys
-        .read_to_string(&skill_path)
-        .ok()
-        .flatten()
-        .is_some_and(|text| text.contains(SKILL_MARKER));
+    let (skill_installed, skill_read_error) = match sys.read_to_string(&skill_path) {
+        Ok(Some(text)) => (text.contains(SKILL_MARKER), None),
+        Ok(None) => (false, None),
+        Err(err) => (false, Some(format!("{err:#}"))),
+    };
 
     StatusReport {
         state,
@@ -178,6 +180,7 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
             name: DEFAULT_SKILL_NAME.to_string(),
             path: skill_path,
             installed: skill_installed,
+            read_error: skill_read_error,
         },
         node: NodeStatus {
             id: loaded.config.node.id.clone(),
