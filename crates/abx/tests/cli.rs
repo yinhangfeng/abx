@@ -617,16 +617,31 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let config_text = fs::read_to_string(home.path().join(".config/abx/config.toml")).unwrap();
     assert!(config_text.contains("# managed by abx"));
-    let sink_yaml = fs::read_to_string(home.path().join(".config/agentcookie/sink.yaml")).unwrap();
-    assert!(sink_yaml.contains("live_cdp:"));
-    assert!(sink_yaml.contains("skip_chrome_sqlite: true"));
-    for unit in ["agentcookie-sink.service", "abx-watch.service", "abx-node.service"] {
-        let path = home.path().join(".config/systemd/user").join(unit);
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# managed by abx"), "{unit}");
+
+    if cfg!(target_os = "macos") {
+        let source_yaml =
+            fs::read_to_string(home.path().join(".config/agentcookie/source.yaml")).unwrap();
+        assert!(source_yaml.contains("url: \"http://127.0.0.1:9999\""), "{source_yaml}");
+        for file in [
+            "com.yinhangfeng.agentcookie-source.plist",
+            "com.yinhangfeng.abx-sink.plist",
+            "com.yinhangfeng.abx-watch.plist",
+        ] {
+            assert!(home.path().join("Library/LaunchAgents").join(file).exists(), "{file}");
+        }
+    } else {
+        let sink_yaml =
+            fs::read_to_string(home.path().join(".config/agentcookie/sink.yaml")).unwrap();
+        assert!(sink_yaml.contains("live_cdp:"));
+        assert!(sink_yaml.contains("skip_chrome_sqlite: true"));
+        for unit in ["agentcookie-sink.service", "abx-watch.service", "abx-node.service"] {
+            let path = home.path().join(".config/systemd/user").join(unit);
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains("# managed by abx"), "{unit}");
+        }
     }
 
-    // 再次 init：幂等，不生成 sink.yaml 备份
+    // 再次 init：幂等，不生成配置备份
     let second = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
         .args(["init", "--as", "node", "--hub", "10.66.0.5:7940"])
@@ -634,26 +649,37 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
         .unwrap();
     assert!(second.status.success());
     let stdout = String::from_utf8_lossy(&second.stdout);
-    assert!(stdout.contains("sink.yaml 已包含所需配置"), "{stdout}");
-    let sink_dir_entries: Vec<String> = fs::read_dir(home.path().join(".config/agentcookie"))
+    if cfg!(target_os = "macos") {
+        assert!(stdout.contains("source.yaml 已指向节点网络转发入口"), "{stdout}");
+    } else {
+        assert!(stdout.contains("sink.yaml 已包含所需配置"), "{stdout}");
+    }
+    let config_dir_entries: Vec<String> = fs::read_dir(home.path().join(".config/agentcookie"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert!(
-        !sink_dir_entries.iter().any(|n| n.starts_with("sink.yaml.bak.")),
-        "{sink_dir_entries:?}"
-    );
+    assert!(!config_dir_entries.iter().any(|n| n.contains(".bak.")), "{config_dir_entries:?}");
 
     // uninstall 清理 abx 生成的文件
     let un = abx(home.path()).arg("uninstall").output().unwrap();
     assert!(un.status.success(), "stderr: {}", String::from_utf8_lossy(&un.stderr));
     assert!(!home.path().join(".config/abx/config.toml").exists());
-    assert!(!home.path().join(".config/agentcookie/sink.yaml").exists());
-    assert!(!home.path().join(".config/systemd/user/agentcookie-sink.service").exists());
-    assert!(!home.path().join(".config/systemd/user/abx-watch.service").exists());
-    assert!(!home.path().join(".config/systemd/user/abx-node.service").exists());
+    if cfg!(target_os = "macos") {
+        assert!(!home.path().join(".config/agentcookie/source.yaml").exists());
+        for file in [
+            "com.yinhangfeng.agentcookie-source.plist",
+            "com.yinhangfeng.abx-sink.plist",
+            "com.yinhangfeng.abx-watch.plist",
+        ] {
+            assert!(!home.path().join("Library/LaunchAgents").join(file).exists(), "{file}");
+        }
+    } else {
+        assert!(!home.path().join(".config/agentcookie/sink.yaml").exists());
+        assert!(!home.path().join(".config/systemd/user/agentcookie-sink.service").exists());
+        assert!(!home.path().join(".config/systemd/user/abx-watch.service").exists());
+        assert!(!home.path().join(".config/systemd/user/abx-node.service").exists());
+    }
 }
-
 #[test]
 fn agentcookie_missing_binary_exits_127_with_hint() {
     let home = tempfile::tempdir().unwrap();
