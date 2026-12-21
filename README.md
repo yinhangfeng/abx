@@ -88,6 +88,12 @@ abx --version
 abw --version
 ```
 
+预发布版本通过 npm dist-tag 安装，例如 alpha：
+
+```bash
+npm install -g abx-cli@alpha
+```
+
 需要 Rust 1.85+（edition 2024）与 C 编译器（构建 bundled rusqlite），首次安装会在本地编译。
 
 ### 从源码构建
@@ -271,4 +277,4 @@ bash scripts/publish-npm.sh 0.2.0 /path/to/fake-dist --dry-run
 bash scripts/publish-cargo.sh --dry-run
 ```
 
-发布流程（`.github/workflows/release.yml`）：打 `vX.Y.Z` tag → 四平台构建 → 上传 GitHub Release 资产 → `scripts/publish-npm.sh` 发布 4 个平台子包与主包 `abx-cli`（npm 认证使用 GitHub Actions OIDC Trusted Publisher，workflow 文件名 `release.yml`，无需 `NPM_TOKEN`；`0.0.1-alpha` 是最初只用于预留包名和引导 Trusted Publisher 的占位版本，平台包尚未包含真实二进制）→ `scripts/publish-cargo.sh` 按依赖顺序发布 `abx-core` 与 `abx` 到 crates.io（配置了 `CARGO_REGISTRY_TOKEN` 时执行）。
+发布流程（`.github/workflows/release.yml`）：打 `vX.Y.Z` tag → 四平台构建 → 上传 GitHub Release 资产 → `scripts/publish-npm.sh` 发布 4 个平台子包与主包 `abx-cli`（npm 认证使用 GitHub Actions OIDC Trusted Publisher，workflow 文件名 `release.yml`，无需 `NPM_TOKEN`；`0.0.1-alpha` 是最初只用于预留包名和引导 Trusted Publisher 的占位版本，平台包尚未包含真实二进制；预发布版本自动使用 `alpha`/`beta`/`rc` 等 dist-tag，不覆盖 `latest`）→ `scripts/publish-cargo.sh` 按依赖顺序发布 `abx-core` 与 `abx` 到 crates.io（配置了 `CARGO_REGISTRY_TOKEN` 时执行）。

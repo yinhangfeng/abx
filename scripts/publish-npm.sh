@@ -3,6 +3,8 @@
 #
 # 用法: scripts/publish-npm.sh <version> <dist-dir> [--dry-run]
 #   dist-dir 结构：<platform>/{abx,abw}，platform 取 darwin-arm64/darwin-x64/linux-arm64/linux-x64。
+#   dist-tag：稳定版默认为 latest；预发布版本（如 0.2.0-alpha.1）自动取首个 prerelease 标识（alpha）。
+#             可用环境变量 NPM_DIST_TAG 覆盖。
 # 认证：GitHub Actions 的 Trusted Publisher（OIDC，见 .github/workflows/release.yml）；
 #       首次本地占位发布由维护者的 npm 登录态认证。
 set -euo pipefail
@@ -14,7 +16,16 @@ fi
 VERSION="$1"
 DIST_DIR="$2"
 DRY_RUN="${3:-}"
-PUBLISH_FLAGS=(--access public)
+DIST_TAG="${NPM_DIST_TAG:-}"
+if [[ -z "$DIST_TAG" ]]; then
+  if [[ "$VERSION" == *-* ]]; then
+    prerelease="${VERSION#*-}"
+    DIST_TAG="${prerelease%%.*}"
+  else
+    DIST_TAG="latest"
+  fi
+fi
+PUBLISH_FLAGS=(--access public --tag "$DIST_TAG")
 if [[ "$DRY_RUN" == "--dry-run" ]]; then
   PUBLISH_FLAGS+=(--dry-run)
 fi
@@ -59,7 +70,7 @@ for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
   cp "$src/abx" "$src/abw" "$pkgdir/bin/"
   chmod +x "$pkgdir/bin/abx" "$pkgdir/bin/abw"
   set_package_version "$pkgdir/package.json" "$VERSION"
-  echo "== publish abx-cli-$platform@$VERSION =="
+  echo "== publish abx-cli-$platform@$VERSION (dist-tag: $DIST_TAG) =="
   publish_dir "$pkgdir"
 done
 
@@ -67,5 +78,5 @@ done
 pkgdir="$WORK/abx-cli"
 cp -R "$ROOT/npm/abx-cli" "$pkgdir"
 set_package_version "$pkgdir/package.json" "$VERSION"
-echo "== publish abx-cli@$VERSION =="
+echo "== publish abx-cli@$VERSION (dist-tag: $DIST_TAG) =="
 publish_dir "$pkgdir"
