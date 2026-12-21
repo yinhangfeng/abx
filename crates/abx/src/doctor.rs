@@ -344,6 +344,32 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
     );
 }
 
+fn check_cookie_refresh(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
+    match crate::cookie_sync::read_cookie_refresh_status(&loaded.paths.cache_dir, sys) {
+        Some(status) if status.ok => {
+            let changed =
+                if status.changed { "已更新配置并重启服务" } else { "配置无变化" };
+            report.push(
+                "cookieRefresh",
+                CheckStatus::Ok,
+                format!("上次刷新成功（时间 {}，{changed}）", status.at),
+            );
+        }
+        Some(status) => report.push(
+            "cookieRefresh",
+            CheckStatus::Warn,
+            format!(
+                "上次刷新失败（时间 {}）：{}",
+                status.at,
+                status.error.as_deref().unwrap_or("未知错误")
+            ),
+        ),
+        None => {
+            report.push("cookieRefresh", CheckStatus::Ok, "暂无运行期刷新记录（尚未审批或未启动）");
+        }
+    }
+}
+
 fn check_skill(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
     let path = skill_file_path(loaded, DEFAULT_SKILL_NAME);
     match sys.read_to_string(&path) {
@@ -386,6 +412,7 @@ pub fn run_doctor_with(
     }
     check_node(loaded, sys, &mut report);
     check_skill(loaded, sys, &mut report);
+    check_cookie_refresh(loaded, sys, &mut report);
     report
 }
 

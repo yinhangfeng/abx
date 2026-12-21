@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::LoadedConfig;
+use crate::cookie_sync::{CookieRefreshStatus, read_cookie_refresh_status};
 use crate::inject::read_state_cookies;
 use crate::registry::RegistryStore;
 use crate::skill::{DEFAULT_SKILL_NAME, SKILL_MARKER, skill_file_path};
@@ -125,6 +126,8 @@ pub struct StatusReport {
     pub last_inject: Option<WatchState>,
     /// skill 状态。
     pub skill: SkillStatus,
+    /// 最近一次运行期 cookie 刷新状态。
+    pub cookie_refresh: Option<CookieRefreshStatus>,
     /// 节点网络配置。
     pub node: NodeStatus,
 }
@@ -182,6 +185,7 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
             installed: skill_installed,
             read_error: skill_read_error,
         },
+        cookie_refresh: read_cookie_refresh_status(&loaded.paths.cache_dir, sys),
         node: NodeStatus {
             id: loaded.config.node.id.clone(),
             listen: loaded.config.node.listen.clone(),

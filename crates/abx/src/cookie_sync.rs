@@ -8,6 +8,7 @@ use std::path::Path;
 
 use abx_core::config::{Config, CookieSyncMode};
 use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
 
 use crate::sync::unix_now;
 use crate::system::System;
@@ -23,7 +24,57 @@ pub fn refresh_cookie_sync_for_token(
     config_path: &Path,
     network_token: &str,
 ) -> Result<bool> {
-    refresh_with_system(home, config_path, network_token, &crate::system::RealSystem)
+    let sys = crate::system::RealSystem;
+    let result = refresh_with_system(home, config_path, network_token, &sys);
+    record_refresh_status(home, &sys, &result);
+    result
+}
+
+/// 最近一次运行期 cookie 刷新结果（供 `abx status` / `abx doctor` 展示）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieRefreshStatus {
+    /// 刷新完成时间（Unix 秒）。
+    pub at: i64,
+    /// 刷新是否成功。
+    pub ok: bool,
+    /// 配置是否发生变化（false 表示幂等跳过重启）。
+    pub changed: bool,
+    /// 失败原因（成功时为 None）。
+    pub error: Option<String>,
+}
+
+fn refresh_status_path(home: &Path) -> std::path::PathBuf {
+    home.join(".cache/abx/cookie-refresh.json")
+}
+
+fn record_refresh_status(home: &Path, sys: &dyn System, result: &Result<bool>) {
+    let (ok, changed, error) = match result {
+        Ok(changed) => (true, *changed, None),
+        Err(err) => (false, false, Some(format!("{err:#}"))),
+    };
+    let status = CookieRefreshStatus { at: unix_now(), ok, changed, error };
+    let Ok(json) = serde_json::to_string(&status) else {
+        return;
+    };
+    let path = refresh_status_path(home);
+    if let Some(parent) = path.parent()
+        && !sys.exists(parent)
+    {
+        let _ = sys.create_dir_all(parent);
+    }
+    let _ = sys.write_file(&path, &json, 0o600);
+}
+
+/// 读取最近一次运行期 cookie 刷新状态；不存在或损坏时返回 None。
+#[must_use]
+pub fn read_cookie_refresh_status(
+    cache_dir: &Path,
+    sys: &dyn System,
+) -> Option<CookieRefreshStatus> {
+    let path = cache_dir.join("cookie-refresh.json");
+    let text = sys.read_to_string(&path).ok().flatten()?;
+    serde_json::from_str(&text).ok()
 }
 
 pub(crate) fn refresh_with_system(
@@ -217,4 +268,33 @@ fn reload_launch_agent(sys: &dyn System, label: &str, plist: &Path) -> Result<()
         "重启 {label} 失败: {last_error}；请手工执行: launchctl bootstrap {domain} \"{}\"",
         plist.display()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_records_status_for_success_and_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let config_path = home.path().join("config.toml");
+        std::fs::write(&config_path, "[node]\ncookie_sync = \"off\"\n").unwrap();
+        let changed =
+            refresh_cookie_sync_for_token(home.path(), &config_path, "token-123").unwrap();
+        assert!(!changed);
+        let status =
+            read_cookie_refresh_status(&home.path().join(".cache/abx"), &crate::system::RealSystem)
+                .unwrap();
+        assert!(status.ok);
+        assert!(!status.changed);
+        assert!(status.error.is_none());
+
+        let missing = home.path().join("missing.toml");
+        assert!(refresh_cookie_sync_for_token(home.path(), &missing, "token-123").is_err());
+        let failed =
+            read_cookie_refresh_status(&home.path().join(".cache/abx"), &crate::system::RealSystem)
+                .unwrap();
+        assert!(!failed.ok);
+        assert!(failed.error.is_some());
+    }
 }

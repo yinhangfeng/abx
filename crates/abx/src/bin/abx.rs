@@ -939,6 +939,17 @@ fn cmd_status(json: bool) -> ExitCode {
                 report.skill.path.display()
             );
         }
+        if let Some(status) = &report.cookie_refresh {
+            println!(
+                "cookieRefresh: {} at={} changed={}{}",
+                if status.ok { "成功" } else { "失败" },
+                status.at,
+                status.changed,
+                status.error.as_deref().map(|err| format!(" error={err}")).unwrap_or_default()
+            );
+        } else {
+            println!("cookieRefresh: -");
+        }
         println!(
             "node: id={} listen={} hub={} token={} node_key={} cookie_sync={} cookie_target={}",
             report.node.id.as_deref().unwrap_or("-"),
