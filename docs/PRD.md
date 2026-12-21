@@ -173,14 +173,15 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 ### F9 内置 skill 与安装（`abx skill`）
 
-- abx 自带一份真正的、随 CLI 版本发布的 `abx` skill（源码 `crates/abx/skills/abx/SKILL.md`，编译时 `include_str!` 进二进制），描述 abx 自身的安装、hub/node 接入、cookie 同步、远程 Chrome 与诊断，不改写也不覆盖官方 agent-browser skill。
-  - frontmatter：`name: abx`、面向模型调用的 `description`（安装 abx / hub-node 接入与审批 / cookie 同步 / 远程 Chrome / 诊断的触发分支）、`allowed-tools: Bash(abx:*), Bash(abw:*), Bash(npm:*), Bash(ssh:*)`。
-  - 正文按 writing-for-agents 组织：带完成标准的接通机器工作流（安装 → hub → node → 审批 → 验证）、使用已接通链路（登录态复用、远端 Chrome）、诊断与边界；长参考通过 `abx --help` / `abx <command> --help` / `abw skills get core` 等环境指针渐进披露；末尾带 `<!-- managed by abx -->` 托管标记。
-- `abx skill show [--json]`：只读输出内置 abx skill 的完整 `SKILL.md`，不落盘；`--json` 输出 `{ ok, data: { name, path, source: "embedded", content } }`。
-- `abx skill install [--force]`：
-  - 目标固定为 `~/.agents/skills/abx/SKILL.md`；与 `abx skill show` 输出一致，不改动官方 agent-browser skill。
+- abx 自带一份真正的、随 CLI 版本发布的 `SKILL.md`（源码 `crates/abx/skills/agent-browser/SKILL.md`，编译时 `include_str!` 进二进制），不再读取或改写第三方 agent-browser stub。
+  - frontmatter：`name: agent-browser`（安装时按目录名改写）、面向模型调用的 `description`（浏览器动作 / 登录态与 cookie 同步 / 远程 Chrome / abx 安装与 hub-node 接入及诊断的触发分支）、`allowed-tools: Bash(abx:*), Bash(abw:*), Bash(npm:*), Bash(ssh:*)`。
+  - 正文按 writing-for-agents 组织：带完成标准的接通机器工作流（安装 → hub → node → 审批 → 验证）、使用链路（登录态复用、远端 Chrome）、按需 `abw skills get core` / `abx --help` 渐进披露参考、诊断与边界；末尾带 `<!-- managed by abx -->` 托管标记。
+- `abx skill show [--name <skill-name>] [--json]`：只读输出内置完整 `SKILL.md`，不落盘；`--json` 输出 `{ ok, data: { name, path, source: "embedded", content } }`。
+- `abx skill install [--name <skill-name>] [--force]`：
+  - 默认 `--name agent-browser`，目标 `~/.agents/skills/<name>/SKILL.md`，**覆盖**已存在的同名官方 skill，让浏览器任务自动走 `abw`。
+  - 写入内置 skill（仅改写 frontmatter `name`）；与 `abx skill show` 输出一致。
   - 备份旧文件（`SKILL.md.bak.<timestamp>`）或 `abx skill uninstall` 恢复。
-- `abx skill uninstall`：恢复最新备份或删除 `~/.agents/skills/abx/SKILL.md`。
+- `abx skill uninstall [--name ...]`。
 - 支持 `--dry-run` 查看将写入的内容摘要。
 - `abw skills ...` 与 `abw session id ...` 属于纯信息命令：透传给 agent-browser，不刷新 state、不注入 `--state`、不写 session 注册表。
 
@@ -226,9 +227,9 @@ abx sync [--force] [--json]
 abx watch [--interval <ms>] [--dry-run] [--json]
 abx inject --session <name> | --cdp <url> | --all-managed [--no-sync] [--dry-run] [--json]
 abx agentcookie <args...>
-abx skill show [--json]
-abx skill install [--force] [--dry-run]
-abx skill uninstall [--dry-run]
+abx skill show [--name <name>] [--json]
+abx skill install [--name <name>] [--force] [--dry-run]
+abx skill uninstall [--name <name>] [--dry-run]
 abx hub [--id <id>] [--listen <host:port>] [--advertise <host:port>]
 abx hub pending | approve <node-id> | revoke <node-id> | nodes
 abx node [--id <id>] [--listen <host:port>] [--advertise <host:port>] [--hub <host:port>]
@@ -267,7 +268,7 @@ abw [--no-cookie-sync] [--strict-cookie-sync] [--remote [port]] [--node <id[:por
 1. **分发**：npm 主包 `abx-cli` + 4 个平台子包（`scripts/publish-npm.sh`）；GitHub Release 提供 `abx-<tag>-<platform>.tar.gz` 与 sha256。各机器独立安装 `npm install -g abx-cli` 并执行 `abx init --as node --hub <hub>`，由 hub 审批入网。
 2. **agent-browser 获取**：`abw` 只解析已有的 agent-browser（`ABX_AGENT_BROWSER` / 配置 / PATH）；缺失时提示 `npm i -g agent-browser`，不自动安装。
 3. **agentcookie 版本策略**：固定版本 `v1.11.0` 随 abx 发布更新；托管于 `~/.local/share/abx/bin/agentcookie-v1.11.0`，支持 `ABX_AGENTCOOKIE` / `ABX_AGENTCOOKIE_MIRROR` / `ABX_AGENTCOOKIE_ASSET` 覆盖；未提供 `abx upgrade`。
-4. **skill 来源**：abx 内置自身 skill 的完整 `SKILL.md`（`crates/abx/skills/abx/SKILL.md`），`show` 与 `install` 共用；不依赖也不覆盖 agent-browser 包内的官方 skill。
+4. **skill 来源**：abx 内置完整 `SKILL.md`（`crates/abx/skills/agent-browser/SKILL.md`），`show` 与 `install` 共用；不再读取 agent-browser 包内 stub。
 5. **配置格式**：TOML（`~/.config/abx/config.toml`）。
 6. **watcher 注入策略**：sidecar mtime 变化时对活跃 managed session 全量分块 `Storage.setCookies`（每块 500 条）；watch 轮询间隔由 `watch.interval_ms` 控制（最小 500ms），不额外去抖。
 7. **配对**：`security.shared_secret` 由节点网络 token 域分离派生并自动写入 `source.yaml` / `sink.yaml`；hub 审批与 token 轮换后自动刷新对应配置并重启 cookie 服务，无需手工复制或 agentcookie 配对码。

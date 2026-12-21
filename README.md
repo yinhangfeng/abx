@@ -183,9 +183,9 @@ abw --remote open https://example.com            # 只连本机 9222（缺省 [r
 ```bash
 abx doctor [--json]      # config / agent-browser / agentcookie / sidecar / state / registry / service / node / skill
 abx status [--json]      # state/sidecar 时间与数量、managed session 数、最后注入时间、node、skill
-abx skill show [--json]      # 只读输出内置 abx skill 的完整 SKILL.md（供 agent 获取最新 skill）
-abx skill install [--force] [--dry-run]   # 写入 ~/.agents/skills/abx/SKILL.md
-abx skill uninstall [--dry-run]
+abx skill show [--name <name>] [--json]      # 只读输出内置完整 SKILL.md（供 agent 获取最新 skill）
+abx skill install [--name <name>] [--force] [--dry-run]
+abx skill uninstall [--name <name>] [--dry-run]
 abx uninstall [--dry-run]   # 仅删除带 # managed by abx 标记的文件/服务单元；技能有备份则恢复
 ```
 
@@ -213,9 +213,9 @@ abx sync [--force] [--json]
 abx watch [--interval <ms>] [--dry-run] [--json]
 abx inject --session <name> | --cdp <url> | --all-managed [--no-sync] [--dry-run] [--json]
 abx agentcookie <args...>
-abx skill show [--json]      # 只读输出内置 abx skill 的完整 SKILL.md（供 agent 获取最新 skill）
-abx skill install [--force] [--dry-run]
-abx skill uninstall [--dry-run]
+abx skill show [--name <name>] [--json]      # 只读输出内置完整 SKILL.md（供 agent 获取最新 skill）
+abx skill install [--name <name>] [--force] [--dry-run]
+abx skill uninstall [--name <name>] [--dry-run]
 abx doctor [--json]
 abx status [--json]
 
@@ -262,7 +262,7 @@ cookie_target = "hub"
 - `abx agentcookie` 退出 127：未找到托管二进制，运行 `abx init` 下载，或设置 `ABX_AGENTCOOKIE`。
 - 下载 agentcookie 失败（GitHub https 被拦）：设置 `ABX_AGENTCOOKIE_MIRROR` / `ABX_AGENTCOOKIE_ASSET`，或手动把二进制放到 `~/.local/share/abx/bin/agentcookie-v1.11.0`。
 - 登录态没同步：确认 Mac 上 `com.yinhangfeng.agentcookie-source` 与 `com.yinhangfeng.abx-node` 两个 LaunchAgent 已加载（`launchctl print gui/$(id -u)/...`）；确认目标节点 `cookie_sync = "sink"` 且 `agentcookie-sink` / `abx-watch` / `abx-node` 为 `active`；`abx status` 中查看 `node` 行的 `token` / `cookie_sync` / `cookie_target`，并确认 source 的 `source.yaml` 中 `sink.url` 为 `http://127.0.0.1:9999`，且 source/sink 的 `security.shared_secret` 一致（均由各自 `[node].network_token` 派生；若刚审批完，可重启 `abx-node`/`abx-hub` 或确认日志中已自动更新）；`abx sync --force` 与 `abx inject --all-managed --dry-run` 可手动验证链路。
-- 哪些站点无法同步：只同步 cookie，不含 localStorage / IndexedDB；DBSC 绑定会话的站点（如 Google）复制 cookie 无效；`abx skill show` 只读输出内置 abx skill 的完整 `SKILL.md`（安装接入、cookie 同步、远程 Chrome、诊断与边界；源码见 `crates/abx/skills/abx/SKILL.md`），无需先安装 skill；`abx skill install` 才会写入 `~/.agents/skills/abx/SKILL.md`，不改动官方 agent-browser skill。
+- 哪些站点无法同步：只同步 cookie，不含 localStorage / IndexedDB；DBSC 绑定会话的站点（如 Google）复制 cookie 无效；`abx skill show` 只读输出内置的完整 `SKILL.md`（接通机器、使用链路、诊断与边界；源码见 `crates/abx/skills/agent-browser/SKILL.md`），无需先安装 skill；`abx skill install` 才会写入 `~/.agents/skills/<name>/SKILL.md`（默认覆盖 `agent-browser`，旧文件备份为 `SKILL.md.bak.<ts>`）。
 - 跳过注入的 session：`abx inject --all-managed --dry-run` / `abx watch --dry-run` 的 `skipped` 会显示 `disabled`（`--no-cookie-sync`）、`external`（`--cdp` / `--remote` / `--node`）、`unregistered`。
 - `abw --node` 连不上：先确认节点是否还在等待审批（hub 上 `abx hub pending`，批准 `abx hub approve <id>`；节点日志应提示等待批准）、`abx status` 看 `node` 行 token 是否已配置、目标节点已运行 `abx node` 且与本机网络可达；临时用 `abx connect --node <id> --once` 验证隧道，再检查目标 Chrome 是否打开 `chrome://inspect/#remote-debugging` 并开启「Allow remote debugging」。若报「目标端口不在允许转发列表」，在目标节点 `[node].allowed_ports` 中加入该端口；若日志提示心跳超时/节点离线，检查 hub 与节点间的网络与 `abx-hub` / `abx-node` 服务状态。
 - cookie source 转发失败：确认 `cookie_target` 指向的节点存在且已批准、其 `cookie_sync` 为 `sink`（hub 默认是 sink），并查看 source 机器上 `abx-node` 日志与 `agentcookie-source.log`。

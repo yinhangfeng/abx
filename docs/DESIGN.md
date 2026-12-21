@@ -108,7 +108,7 @@ abx 生成的文件带 `# managed by abx`（plist 用 `<!-- managed by abx -->`�
 
 ### 3.10 skill
 
-`abx` 自带自身 skill 的文档 `crates/abx/skills/abx/SKILL.md`（frontmatter `name: abx`），通过 `include_str!` 编译进二进制（`skill::EMBEDDED_SKILL`），遵循 writing-for-agents：模型可调用的 frontmatter description 覆盖 abx 安装、hub/node 接入与审批、cookie 同步、远程 Chrome、诊断等触发分支；`allowed-tools` 授权 `Bash(abx:*)`、`Bash(abw:*)`、`Bash(npm:*)`、`Bash(ssh:*)`；正文提供带完成标准的接通机器工作流（安装 → hub → node → 审批 → 验证）、使用链路（登录态复用、远端 Chrome）、诊断与边界，并通过 `abx --help`、`abx <command> --help`、`abw skills get core` 等环境指针渐进披露长参考；末尾 `<!-- managed by abx -->` 作为托管标记（`doctor` / `status` 以此判断已安装 abx skill）。**show 只输出不落盘**（`--json` 附 `name/path/source/content`，`source` 固定 `"embedded"`）；install 写入固定路径 `~/.agents/skills/abx/SKILL.md`（不改动官方 agent-browser skill），`--force` 覆盖前备份，`--dry-run` 不落盘；`uninstall` 恢复最新备份或删除。`abw` 的纯信息命令判定同时覆盖 `skills ...` 与 `session id ...`，保证 `abw skills get core` / `abw session id --scope worktree` 不触发 sync 与 `--state` 注入。
+`abx` 自带一份真实 skill 文档 `crates/abx/skills/agent-browser/SKILL.md`，通过 `include_str!` 编译进二进制（`skill::EMBEDDED_SKILL`），遵循 writing-for-agents：模型可调用的 frontmatter description 覆盖浏览器、cookie 同步、远程 Chrome、abx 安装与 hub/node 接入触发分支；`allowed-tools` 授权 `Bash(abx:*)`、`Bash(abw:*)`、`Bash(npm:*)`、`Bash(ssh:*)`；正文提供带完成标准的接通机器工作流（安装 → hub → node → 审批 → 验证）、使用链路（登录态复用、远端 Chrome）、诊断与边界，并通过 `abw skills get core`、`abx --help` 等环境指针渐进披露长参考；末尾 `<!-- managed by abx -->` 作为托管标记（`doctor` / `status` 以此判断已安装 skill）。`show` 与 `install` 共用 `render_skill`（仅按目录名改写 frontmatter `name`）：**show 只输出不落盘**（`--json` 附 `name/path/source/content`，`source` 固定 `"embedded"`）；install 才写入文件，默认覆盖 `~/.agents/skills/agent-browser/SKILL.md`，`--force` 覆盖前备份，`--dry-run` 不落盘；`uninstall` 恢复最新备份或删除。`abw` 的纯信息命令判定同时覆盖 `skills ...` 与 `session id ...`，保证 `abw skills get core` / `abw session id --scope worktree` 不触发 sync 与 `--state` 注入。
 
 ### 3.11 诊断与状态
 
@@ -150,7 +150,7 @@ abx 生成的文件带 `# managed by abx`（plist 用 `<!-- managed by abx -->`�
 | `abx init` | `abx init [--as <role>] [--dry-run]` | `--as hub\|node`，按平台自动配置 cookie source/sink，支持 `--cookie-sync` / `--cookie-target` |
 | agentcookie 下载 | 需要核实 release asset | 固定 `v1.11.0`，`checksums.txt` + sha256 + macOS codesign；支持 mirror/asset/本地路径覆盖 |
 | 远端初始化 | `abx remote setup` | 已移除；各机器独立 `abx init --as node --hub <hub>` + hub 审批 |
-| skill 来源 | 官方包或内置 | abx 内置自身 skill（`crates/abx/skills/abx/SKILL.md`），随 CLI 发布；不改动官方 agent-browser skill |
+| skill 来源 | 官方包或内置 | abx 内置完整 skill（`crates/abx/skills/agent-browser/SKILL.md`），随 CLI 发布 |
 | watcher 注入 | 全量或增量待定 | sidecar 变化时对活跃 managed session 全量 `Storage.setCookies`（分块 500） |
 | 配对 | 已定 | 由节点网络 token 自动派生 `security.shared_secret` 并写入 source/sink，审批与 token 轮换后自动刷新并重启 cookie 服务 |
 | 配置加载 | — | `abx doctor` 使用宽松加载，配置损坏不崩溃 |
@@ -165,7 +165,7 @@ abx 生成的文件带 `# managed by abx`（plist 用 `<!-- managed by abx -->`�
 4. 同步与注入：sink 节点 `abx sync` 生成 `state.json`；`abw --session test open https://example.com` 后页面已登录；更新 Mac Chrome 登录态，`abx watch` 注入活跃 session；`abx status` 的 `lastInject` 更新；`abx inject --all-managed --dry-run` 仅列出 managed session。
 5. 隔离：`abw --no-cookie-sync --session test-public open ...` 与 `abw --remote` / `abw --node` 不出现在注入列表。
 6. 远程 Chrome：目标机器开启 `chrome://inspect/#remote-debugging` 的 Allow remote debugging；任意节点执行 `abw --node <target> open https://example.com` 可用；`abx connect --node <target> --once` 可验证隧道；节点离线/恢复后自动重连。
-7. skill：`abx skill show` 与 `abx skill install` 内容一致，`~/.agents/skills/abx/SKILL.md` 含 frontmatter `name: abx`、触发分支、接通机器/使用/诊断工作流、完成标准与 `<!-- managed by abx -->`；官方 `~/.agents/skills/agent-browser/SKILL.md` 保持不变；`abx skill uninstall` 恢复安装前备份。
+7. skill：`abx skill show` 与 `abx skill install` 内容一致，`~/.agents/skills/agent-browser/SKILL.md` 含 frontmatter triggers、工作流、完成标准与 `<!-- managed by abx -->`；`abx skill uninstall` 恢复安装前备份。
 8. 卸载：`abx uninstall` 仅移除带 managed 标记的单元/plist/配置，保留用户自写配置与数据目录；`abx agentcookie version` 仍可用（未删数据目录）。
 
 ## 6. 已知限制

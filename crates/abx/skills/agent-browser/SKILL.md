@@ -1,12 +1,12 @@
 ---
-name: abx
-description: Set up and operate abx node networks (hub/node), Chrome cookie sync, and remote Chrome through abw. Use when installing abx on local or remote machines, initializing or approving hub/node membership, syncing Chrome login cookies to another machine, driving another node's Chrome, or diagnosing abx services, node, or cookie failures. 触发词：安装 abx、abx init、hub/node 接入、节点审批、cookie 同步、远程 Chrome、abx doctor。
+name: agent-browser
+description: Operate abx node networks (hub/node), Chrome cookie sync, browser automation, and remote Chrome through abw. Use for web tasks (navigate, interact, fill, screenshot, extract, test), reusing Chrome login cookies, driving another node's Chrome, or installing, connecting, approving, and diagnosing abx hub/node machines. 触发词：浏览器自动化、网页操作、登录态/cookie 同步、远程 Chrome、安装 abx、abx init、hub/node 接入、节点审批、abx doctor。
 allowed-tools: Bash(abx:*), Bash(abw:*), Bash(npm:*), Bash(ssh:*)
 ---
 
-# abx
+# abw + abx
 
-`abx` 把多台机器组成 hub/node 节点网络：Chrome 登录态经 agentcookie 同步到 cookie sink 节点，`abw`（agent-browser 的 wrapper）复用这些登录态，或经节点网络驱动另一台机器的 Chrome。本说明随 CLI 发布，可随时用 `abx skill show` 重新获取；命令全貌看 `abx --help` 与 `abx <command> --help`。浏览器动作本身的命令参考属于 agent-browser skill（`abw skills get core` / `abw skills list`），本 skill 只负责 abx 节点网络的安装、接入、使用与诊断。
+`abx` 把多台机器组成 hub/node 节点网络：Chrome 登录态经 agentcookie 同步到 cookie sink 节点，`abw`（agent-browser 的 wrapper）复用这些登录态，或经节点网络驱动另一台机器的 Chrome。本说明随 CLI 发布，可随时用 `abx skill show` / `abx skill install` 重新获取或覆盖安装；命令全貌看 `abx --help` 与 `abx <command> --help`。执行浏览器动作前先取当前版本的命令参考：`abw skills get core`（更多流程用 `abw skills list`），参考里的 `agent-browser` 命令替换为 `abw`，参数保持不变。
 
 ## 接通机器（安装 → hub → node → 审批）
 
@@ -98,6 +98,6 @@ allowed-tools: Bash(abx:*), Bash(abw:*), Bash(npm:*), Bash(ssh:*)
 - 节点控制与数据连接为明文 TCP，仅用于可信局域网或 WireGuard；不要把 7940 暴露到公网。
 - cookie 同步只复制 cookie，不包含 localStorage / IndexedDB / 缓存；DBSC 站点（如 Google）无法仅靠复制 cookie 获得登录态。
 - hub 与 Linux node 默认 cookie sink，macOS node 默认 source；`--cookie-sync` / `--cookie-target` 只在需要改变默认拓扑时使用。`shared_secret` 由节点网络 token 自动派生，无需手写 `source.yaml` / `sink.yaml`。
-- 每台机器的 `abx init` 必须在本机执行；abx 没有远程初始化另一台机器的命令。`abx init` 会把 `abx` 内置 skill 安装到 `~/.agents/skills/abx/SKILL.md`，不改动官方 agent-browser skill。
+- 每台机器的 `abx init` 必须在本机执行；abx 没有远程初始化另一台机器的命令。`abx init` 安装 `abw` 并把本 skill 覆盖安装到 `~/.agents/skills/<name>/SKILL.md`（默认 `agent-browser`，旧文件备份为 `SKILL.md.bak.<ts>`）。
 
 <!-- managed by abx -->

@@ -204,24 +204,32 @@ enum Command {
 }
 
 /// `abx skill` 子命令。
-#[derive(Debug, Subcommand, Clone, Copy)]
+#[derive(Debug, Subcommand)]
 enum SkillCommand {
-    /// 输出 abx skill 的完整 SKILL.md 内容（不写文件，供 agent 直接读取）。
+    /// 输出将安装的完整 SKILL.md 内容（不写文件，供 agent 直接读取）。
     Show {
+        /// skill 目录名（默认 agent-browser）。
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
         /// 输出 JSON envelope（含 name / path / source / content；source 为 embedded）。
         #[arg(long)]
         json: bool,
     },
-    /// 安装 abx skill 到 ~/.agents/skills/abx。
+    /// 安装内置 skill（默认覆盖 ~/.agents/skills/agent-browser）。
     Install {
+        /// skill 目录名（默认 agent-browser）。
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
         /// 覆盖已有 skill。
         #[arg(long)]
         force: bool,
         #[arg(long)]
         dry_run: bool,
     },
-    /// 卸载 abx skill（恢复安装前备份或删除）。
+    /// 卸载内置 skill。
     Uninstall {
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -874,22 +882,24 @@ fn cmd_skill(command: SkillCommand) -> ExitCode {
         Err(err) => return report_error(false, &err),
     };
     match command {
-        SkillCommand::Show { json } => {
-            let outcome = abx::skill::show(&loaded);
-            if json {
-                let envelope = serde_json::json!({ "ok": true, "data": outcome });
-                println!("{envelope}");
-            } else {
-                print!("{}", outcome.content);
+        SkillCommand::Show { name, json } => match abx::skill::show(&loaded, name.as_deref()) {
+            Ok(outcome) => {
+                if json {
+                    let envelope = serde_json::json!({ "ok": true, "data": outcome });
+                    println!("{envelope}");
+                } else {
+                    print!("{}", outcome.content);
+                }
+                ExitCode::SUCCESS
             }
-            ExitCode::SUCCESS
-        }
-        SkillCommand::Install { force, dry_run } => {
-            let opts = abx::skill::SkillInstallOptions { force, dry_run };
+            Err(err) => report_error(json, &err),
+        },
+        SkillCommand::Install { name, force, dry_run } => {
+            let opts = abx::skill::SkillInstallOptions { name: name.clone(), force, dry_run };
             match abx::skill::install(&loaded, &opts, &abx::system::RealSystem) {
                 Ok(outcome) => {
                     if outcome.dry_run {
-                        let content = abx::skill::EMBEDDED_SKILL;
+                        let content = abx::skill::render_skill(&outcome.name);
                         let lines = content.lines().count();
                         println!(
                             "[dry-run] 将写入 skill：{}（{} 行，{} 字节）",
@@ -914,8 +924,9 @@ fn cmd_skill(command: SkillCommand) -> ExitCode {
                 Err(err) => report_error(false, &err),
             }
         }
-        SkillCommand::Uninstall { dry_run } => {
-            match abx::skill::uninstall(&loaded, dry_run, &abx::system::RealSystem) {
+        SkillCommand::Uninstall { name, dry_run } => {
+            match abx::skill::uninstall(&loaded, name.as_deref(), dry_run, &abx::system::RealSystem)
+            {
                 Ok(outcome) => {
                     let prefix = if outcome.dry_run { "[dry-run] " } else { "" };
                     if !outcome.changed {

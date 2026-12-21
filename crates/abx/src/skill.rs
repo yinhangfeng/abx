@@ -1,7 +1,7 @@
-//! `abx skill show|install|uninstall`：查看/安装/卸载 abx 内置的 `abx` skill。
+//! `abx skill show|install|uninstall`：查看/安装/卸载 abx 内置的 `abw` + `abx` skill（默认覆盖 agent-browser）。
 //!
-//! skill 正文是随 CLI 版本发布的真实 `SKILL.md`（`crates/abx/skills/abx/SKILL.md`）；
-//! `abx skill show` 只读输出同一份内容，`install` 写入 `~/.agents/skills/abx/SKILL.md`。
+//! skill 正文是版本随 CLI 发布的真实 `SKILL.md`（`crates/abx/skills/agent-browser/SKILL.md`），
+//! 不再改写第三方 agent-browser stub；`abx skill show` 只读输出同一份内容。
 
 use std::path::{Path, PathBuf};
 
@@ -12,16 +12,18 @@ use crate::config::LoadedConfig;
 use crate::sync::unix_now;
 use crate::system::System;
 
-/// 内置 skill 的目录名。
-pub const SKILL_NAME: &str = "abx";
+/// 默认安装的 skill 目录名（覆盖官方 agent-browser skill，让浏览器任务走 `abw`）。
+pub const DEFAULT_SKILL_NAME: &str = "agent-browser";
 /// 内置 skill 的托管标记；`doctor` / `status` 用它判断安装的是 abx 版本。
 pub const SKILL_MARKER: &str = "<!-- managed by abx -->";
 /// 随 CLI 编译进二进制的完整 skill 正文。
-pub const EMBEDDED_SKILL: &str = include_str!("../skills/abx/SKILL.md");
+pub const EMBEDDED_SKILL: &str = include_str!("../skills/agent-browser/SKILL.md");
 
 /// 一次 skill 安装/卸载的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillOutcome {
+    /// skill 名（目录名）。
+    pub name: String,
     /// `SKILL.md` 路径。
     pub path: PathBuf,
     /// 是否实际改动（写入/删除/恢复）。
@@ -38,9 +40,9 @@ pub struct SkillOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillShowOutcome {
-    /// skill 名（固定为 `"abx"`）。
+    /// skill 名（目录名）。
     pub name: String,
-    /// 安装路径（`~/.agents/skills/abx/SKILL.md`）。
+    /// 安装路径（`~/.agents/skills/<name>/SKILL.md`）。
     pub path: PathBuf,
     /// 内容来源（固定为 `"embedded"`，随 CLI 版本发布）。
     pub source: String,
@@ -49,42 +51,99 @@ pub struct SkillShowOutcome {
 }
 
 /// skill 安装选项。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SkillInstallOptions {
-    /// 覆盖已有 skill（先备份）。
+    /// 目录名（默认 `agent-browser`）。
+    pub name: Option<String>,
+    /// 覆盖已有同名 skill（先备份）。
     pub force: bool,
     /// 只展示动作，不写文件。
     pub dry_run: bool,
 }
 
-/// `~/.agents/skills/abx/SKILL.md` 路径。
+/// 按目标 skill 名渲染内置 skill：只改写 frontmatter 的 `name`。
 #[must_use]
-pub fn skill_file_path(loaded: &LoadedConfig) -> PathBuf {
-    loaded.paths.home.join(".agents").join("skills").join(SKILL_NAME).join("SKILL.md")
+pub fn render_skill(skill_name: &str) -> String {
+    rewrite_frontmatter_name(EMBEDDED_SKILL, skill_name)
+}
+
+fn rewrite_frontmatter_name(text: &str, skill_name: &str) -> String {
+    let Some(rest) = text.strip_prefix("---\n") else {
+        return format!("---\nname: {skill_name}\n---\n\n{text}");
+    };
+    let Some(end) = rest.find("\n---") else {
+        return format!("---\nname: {skill_name}\n---\n\n{text}");
+    };
+    let (front, after) = rest.split_at(end);
+    let body = after.strip_prefix("\n---").unwrap_or(after);
+    let mut lines: Vec<String> = front.lines().map(str::to_string).collect();
+    let mut replaced = false;
+    for line in &mut lines {
+        if line.trim_start().starts_with("name:") {
+            *line = format!("name: {skill_name}");
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        lines.insert(0, format!("name: {skill_name}"));
+    }
+    format!("---\n{}\n---{}", lines.join("\n"), body)
+}
+
+/// 校验 skill 目录名（仅允许字母数字、`-`、`_`）。
+///
+/// # Errors
+///
+/// 名称为空、含路径分隔符或非法字符时返回错误。
+pub fn validate_skill_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(anyhow!("无效的 skill 名 `{name}`（只允许字母、数字、- 与 _）"))
+    }
+}
+
+/// `~/.agents/skills/<name>/SKILL.md` 路径。
+#[must_use]
+pub fn skill_file_path(loaded: &LoadedConfig, name: &str) -> PathBuf {
+    loaded.paths.home.join(".agents").join("skills").join(name).join("SKILL.md")
 }
 
 /// 返回 `abx skill install` 将写入的完整 skill 内容（只读，不创建/修改文件）。
-#[must_use]
-pub fn show(loaded: &LoadedConfig) -> SkillShowOutcome {
-    SkillShowOutcome {
-        name: SKILL_NAME.to_string(),
-        path: skill_file_path(loaded),
+///
+/// # Errors
+///
+/// skill 名非法时返回错误。
+pub fn show(loaded: &LoadedConfig, name: Option<&str>) -> Result<SkillShowOutcome> {
+    let name = name.unwrap_or(DEFAULT_SKILL_NAME).to_string();
+    validate_skill_name(&name)?;
+    Ok(SkillShowOutcome {
+        path: skill_file_path(loaded, &name),
+        content: render_skill(&name),
+        name,
         source: "embedded".to_string(),
-        content: EMBEDDED_SKILL.to_string(),
-    }
+    })
 }
 
 /// 安装 skill：写入内置 skill → 备份旧文件（若有）→ 覆盖。
 ///
 /// # Errors
 ///
-/// 已存在且未 `--force`、读写文件失败时返回错误。
+/// skill 名非法、已存在且未 `--force`、读写文件失败时返回错误。
 pub fn install(
     loaded: &LoadedConfig,
     opts: &SkillInstallOptions,
     sys: &dyn System,
 ) -> Result<SkillOutcome> {
-    let path = skill_file_path(loaded);
+    let name = opts.name.clone().unwrap_or_else(|| DEFAULT_SKILL_NAME.to_string());
+    validate_skill_name(&name)?;
+    let content = render_skill(&name);
+    let path = skill_file_path(loaded, &name);
     let existing = sys.read_to_string(&path)?;
     if existing.is_some() && !opts.force {
         return Err(anyhow!("skill 已存在：{}（使用 --force 覆盖并备份旧文件）", path.display()));
@@ -94,11 +153,12 @@ pub fn install(
         if let (Some(backup_path), Some(old_text)) = (&backup, &existing) {
             sys.write_file(backup_path, old_text, 0o600)?;
         }
-        sys.write_file(&path, EMBEDDED_SKILL, 0o644)?;
+        sys.write_file(&path, &content, 0o644)?;
     }
     Ok(SkillOutcome {
+        name,
         path,
-        changed: existing.as_deref() != Some(EMBEDDED_SKILL),
+        changed: existing.as_deref() != Some(content.as_str()),
         backup,
         restored_from: None,
         dry_run: opts.dry_run,
@@ -110,10 +170,18 @@ pub fn install(
 /// # Errors
 ///
 /// 读目录、读备份或写删文件失败时返回错误。
-pub fn uninstall(loaded: &LoadedConfig, dry_run: bool, sys: &dyn System) -> Result<SkillOutcome> {
-    let path = skill_file_path(loaded);
+pub fn uninstall(
+    loaded: &LoadedConfig,
+    name: Option<&str>,
+    dry_run: bool,
+    sys: &dyn System,
+) -> Result<SkillOutcome> {
+    let name = name.unwrap_or(DEFAULT_SKILL_NAME).to_string();
+    validate_skill_name(&name)?;
+    let path = skill_file_path(loaded, &name);
     if !sys.exists(&path) {
         return Ok(SkillOutcome {
+            name,
             path,
             changed: false,
             backup: None,
@@ -140,6 +208,7 @@ pub fn uninstall(loaded: &LoadedConfig, dry_run: bool, sys: &dyn System) -> Resu
                 sys.remove_file(&backup_path)?;
             }
             return Ok(SkillOutcome {
+                name,
                 path,
                 changed: true,
                 backup: None,
@@ -151,7 +220,7 @@ pub fn uninstall(loaded: &LoadedConfig, dry_run: bool, sys: &dyn System) -> Resu
     if !dry_run {
         sys.remove_file(&path)?;
     }
-    Ok(SkillOutcome { path, changed: true, backup: None, restored_from: None, dry_run })
+    Ok(SkillOutcome { name, path, changed: true, backup: None, restored_from: None, dry_run })
 }
 
 fn unique_backup_path(sys: &dyn System, path: &Path) -> PathBuf {
@@ -171,10 +240,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_skill_is_the_abx_skill() {
-        assert!(EMBEDDED_SKILL.starts_with("---\nname: abx\n"));
+    fn embedded_skill_is_a_complete_agent_skill() {
+        assert!(EMBEDDED_SKILL.starts_with("---\nname: agent-browser\n"));
         assert!(!EMBEDDED_SKILL.contains("---\n---"), "frontmatter 不应有重复结束线");
-        assert!(EMBEDDED_SKILL.contains("description: Set up and operate abx node networks"));
+        assert!(EMBEDDED_SKILL.contains(
+            "description: Operate abx node networks (hub/node), Chrome cookie sync, browser automation, and remote Chrome through abw."
+        ));
         assert!(
             EMBEDDED_SKILL
                 .contains("allowed-tools: Bash(abx:*), Bash(abw:*), Bash(npm:*), Bash(ssh:*)")
@@ -186,7 +257,8 @@ mod tests {
             "## 诊断",
             "## 边界",
             "完成标准：",
-            "npm install -g abx-cli",
+            "abw skills get core",
+            "SESSION=\"$(abw session id --scope worktree)\"",
             "abx init --as hub",
             "abx init --as node --hub",
             "abx hub approve",
@@ -198,8 +270,30 @@ mod tests {
         ] {
             assert!(EMBEDDED_SKILL.contains(kw), "内置 skill 缺少 {kw}");
         }
-        assert!(!EMBEDDED_SKILL.contains("name: agent-browser"));
-        assert!(!EMBEDDED_SKILL.contains("## abx 扩展"), "不应是附加说明式扩展章节");
+        assert!(!EMBEDDED_SKILL.contains("## abx 扩展"), "不应再是附加说明式扩展章节");
+    }
+
+    #[test]
+    fn custom_skill_name_rewrites_frontmatter_only() {
+        let out = render_skill("my-abw");
+        assert!(out.starts_with("---\nname: my-abw\n"), "{out}");
+        assert!(!out.starts_with("---\nname: agent-browser\n"));
+        assert!(out.contains(
+            "description: Operate abx node networks (hub/node), Chrome cookie sync, browser automation, and remote Chrome through abw."
+        ));
+        assert!(out.contains("allowed-tools: Bash(abx:*), Bash(abw:*), Bash(npm:*), Bash(ssh:*)"));
+        assert!(out.contains(SKILL_MARKER));
+        assert!(out.contains("abw --session \"$SESSION\" open https://example.com"));
+    }
+
+    #[test]
+    fn skill_name_validation() {
+        for ok in ["agent-browser", "my_skill", "abc123"] {
+            assert!(validate_skill_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "../x", "a/b", "a b", "."] {
+            assert!(validate_skill_name(bad).is_err(), "{bad}");
+        }
     }
 
     struct FakeSys {
@@ -287,16 +381,22 @@ mod tests {
     fn show_returns_embedded_content_without_writing() {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
-        let out = show(&loaded);
-        assert_eq!(out.name, "abx");
+        let out = show(&loaded, None).unwrap();
+        assert_eq!(out.name, "agent-browser");
         assert_eq!(out.source, "embedded");
-        assert_eq!(out.path, skill_file_path(&loaded));
-        assert_eq!(out.path, home.path().join(".agents/skills/abx/SKILL.md"));
-        assert!(out.content.starts_with("---\nname: abx\n"));
+        assert_eq!(out.path, skill_file_path(&loaded, "agent-browser"));
+        assert!(out.content.starts_with("---\nname: agent-browser\n"));
+        assert!(out.content.contains("abw skills get core"));
         assert!(out.content.contains("abx init --as hub"));
         assert!(out.content.contains("abx hub approve"));
         assert!(out.content.contains(SKILL_MARKER));
         assert!(!out.path.exists(), "show 不应写文件");
+
+        let custom = show(&loaded, Some("my-abw")).unwrap();
+        assert_eq!(custom.name, "my-abw");
+        assert_eq!(custom.source, "embedded");
+        assert!(custom.content.starts_with("---\nname: my-abw\n"));
+        assert!(show(&loaded, Some("../bad")).is_err());
     }
 
     #[test]
@@ -304,24 +404,32 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
         let sys = FakeSys::new();
-        let target = skill_file_path(&loaded);
+        let target = skill_file_path(&loaded, "agent-browser");
         sys.write_file(&target, "OLD CONTENT", 0o644).unwrap();
         // 未带 force 拒绝覆盖
         assert!(install(&loaded, &SkillInstallOptions::default(), &sys).is_err());
         // dry-run 不写文件
-        let dry =
-            install(&loaded, &SkillInstallOptions { force: true, dry_run: true }, &sys).unwrap();
+        let dry = install(
+            &loaded,
+            &SkillInstallOptions { force: true, dry_run: true, ..SkillInstallOptions::default() },
+            &sys,
+        )
+        .unwrap();
         assert!(dry.dry_run);
         assert_eq!(sys.read_to_string(&target).unwrap().as_deref(), Some("OLD CONTENT"));
         // 实际安装：备份旧文件
-        let out =
-            install(&loaded, &SkillInstallOptions { force: true, dry_run: false }, &sys).unwrap();
+        let out = install(
+            &loaded,
+            &SkillInstallOptions { force: true, ..SkillInstallOptions::default() },
+            &sys,
+        )
+        .unwrap();
         assert!(out.changed);
         let backup = out.backup.unwrap();
         assert_eq!(sys.read_to_string(&backup).unwrap().as_deref(), Some("OLD CONTENT"));
         assert!(sys.read_to_string(&target).unwrap().unwrap().contains(SKILL_MARKER));
         // 卸载：恢复备份
-        let removed = uninstall(&loaded, false, &sys).unwrap();
+        let removed = uninstall(&loaded, None, false, &sys).unwrap();
         assert!(removed.changed);
         assert_eq!(removed.restored_from.as_deref(), Some(backup.as_path()));
         assert_eq!(sys.read_to_string(&target).unwrap().as_deref(), Some("OLD CONTENT"));
@@ -332,12 +440,12 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
         let sys = FakeSys::new();
-        let target = skill_file_path(&loaded);
+        let target = skill_file_path(&loaded, "demo");
         sys.write_file(&target, "ABX SKILL", 0o644).unwrap();
-        let out = uninstall(&loaded, false, &sys).unwrap();
+        let out = uninstall(&loaded, Some("demo"), false, &sys).unwrap();
         assert!(out.changed);
         assert!(!sys.exists(&target));
-        let again = uninstall(&loaded, false, &sys).unwrap();
+        let again = uninstall(&loaded, Some("demo"), false, &sys).unwrap();
         assert!(!again.changed);
     }
 }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::LoadedConfig;
 use crate::inject::read_state_cookies;
 use crate::registry::RegistryStore;
-use crate::skill::{SKILL_MARKER, SKILL_NAME, skill_file_path};
+use crate::skill::{DEFAULT_SKILL_NAME, SKILL_MARKER, skill_file_path};
 use crate::sync::{read_sidecar, unix_now, write_atomic};
 use crate::system::System;
 
@@ -85,7 +85,7 @@ pub struct SkillStatus {
     pub name: String,
     /// `SKILL.md` 路径。
     pub path: PathBuf,
-    /// 是否已安装 abx 内置 skill。
+    /// 是否已安装 abw 改版 skill。
     pub installed: bool,
 }
 
@@ -162,7 +162,7 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
         },
     );
 
-    let skill_path = skill_file_path(loaded);
+    let skill_path = skill_file_path(loaded, DEFAULT_SKILL_NAME);
     let skill_installed = sys
         .read_to_string(&skill_path)
         .ok()
@@ -175,7 +175,7 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
         registry,
         last_inject: read_watch_state(&loaded.paths.cache_dir),
         skill: SkillStatus {
-            name: SKILL_NAME.to_string(),
+            name: DEFAULT_SKILL_NAME.to_string(),
             path: skill_path,
             installed: skill_installed,
         },
