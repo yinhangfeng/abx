@@ -7,6 +7,7 @@ pub mod agent_browser;
 pub mod agentcookie;
 pub mod cdp;
 pub mod config;
+pub mod cookie_sync;
 pub mod doctor;
 pub mod init;
 pub mod inject;

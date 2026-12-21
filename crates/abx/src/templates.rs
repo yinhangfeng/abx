@@ -158,25 +158,110 @@ fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_string()).to_string()
 }
 
-/// 新建 sink.yaml 的模板（含 `live_cdp.enabled: false` 与 `skip_chrome_sqlite: true`）。
+/// 由节点网络共享 token 派生 agentcookie 的 `security.shared_secret`。
+///
+/// 所有经 hub 批准的节点都持有同一个 `network_token`，因此无需手工复制即可在
+/// source / sink / hub 之间得到一致的密钥；派生值使用独立域前缀，不直接暴露
+/// 网络 token 本身。结果为 64 位 hex（满足 agentcookie >=32 字节的要求）。
 #[must_use]
-pub fn sink_yaml_template(listen_addr: &str) -> String {
+pub fn agentcookie_shared_secret(network_token: &str) -> String {
+    let token = network_token.trim();
+    if token.is_empty() {
+        return String::new();
+    }
+    let mut input = Vec::with_capacity(token.len() + 32);
+    input.extend_from_slice(b"abx-agentcookie-shared-secret-v1\0");
+    input.extend_from_slice(token.as_bytes());
+    crate::agentcookie::sha256_hex(&input)
+}
+
+/// 将 YAML 中 `security.shared_secret` 设置为 `secret`，保留其余字段与注释。
+fn set_yaml_shared_secret(content: &str, secret: &str) -> (String, bool) {
+    let new_line = format!("  shared_secret: \"{}\"", yaml_escape(secret));
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    if let Some(sec_idx) = lines.iter().position(|line| line.trim() == "security:") {
+        let end = lines
+            .iter()
+            .enumerate()
+            .skip(sec_idx + 1)
+            .find(|(_, line)| {
+                let trimmed = line.trim();
+                !trimmed.is_empty() && !trimmed.starts_with('#') && !line.starts_with(' ')
+            })
+            .map_or(lines.len(), |(idx, _)| idx);
+        if let Some(idx) =
+            (sec_idx + 1..end).find(|&idx| lines[idx].trim_start().starts_with("shared_secret:"))
+        {
+            let mut out = String::new();
+            for (line_idx, line) in lines.iter().enumerate() {
+                if line_idx == idx {
+                    out.push_str(&new_line);
+                    if line.ends_with('\n') {
+                        out.push('\n');
+                    }
+                } else {
+                    out.push_str(line);
+                }
+            }
+            let changed = out != content;
+            return (out, changed);
+        }
+        let mut out = String::new();
+        for (line_idx, line) in lines.iter().enumerate() {
+            if line_idx == end {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&new_line);
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        if end == lines.len() {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&new_line);
+            out.push('\n');
+        }
+        return (out, true);
+    }
+    let mut out = content.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.trim().is_empty() && !out.contains(MANAGED_MARKER) {
+        let _ = writeln!(out, "{MANAGED_MARKER} (merged)");
+    }
+    let _ = writeln!(out, "security:\n{new_line}");
+    (out, true)
+}
+
+/// 新建 sink.yaml 的模板（含 `live_cdp.enabled: false`、`skip_chrome_sqlite: true` 与 `security.shared_secret`）。
+#[must_use]
+pub fn sink_yaml_template(listen_addr: &str, shared_secret: &str) -> String {
     format!(
         "{MANAGED_MARKER}\n\
-# agentcookie sink 配置（由 abx 生成；shared_secret / 配对等请按 agentcookie 文档补充，abx 不覆盖已有字段）\n\
+# agentcookie sink 配置（由 abx 生成；security.shared_secret 由节点网络共享 token 自动派生）\n\
 listen:\n  addr: \"{listen_addr}\"\n\
 live_cdp:\n  enabled: false\n\
-skip_chrome_sqlite: true\n"
+skip_chrome_sqlite: true\n\
+security:\n  shared_secret: \"{secret}\"\n",
+        secret = yaml_escape(shared_secret)
     )
 }
 
-/// 合并已有 sink.yaml：缺失的关键项按行追加，已有内容与用户字段保留。
+/// 合并已有 sink.yaml：强制回环监听、补齐关键项并同步 `security.shared_secret`，保留其他用户字段。
 ///
 /// 返回 `(合并后内容, 是否有改动)`；`existing` 为 `None` 时直接生成模板。
 #[must_use]
-pub fn merge_sink_yaml(existing: Option<&str>, listen_addr: &str) -> (String, bool) {
+pub fn merge_sink_yaml(
+    existing: Option<&str>,
+    listen_addr: &str,
+    shared_secret: &str,
+) -> (String, bool) {
     let Some(existing) = existing else {
-        return (sink_yaml_template(listen_addr), true);
+        return (sink_yaml_template(listen_addr, shared_secret), true);
     };
     let mut merged = existing.to_string();
     if !merged.ends_with('\n') {
@@ -226,6 +311,9 @@ pub fn merge_sink_yaml(existing: Option<&str>, listen_addr: &str) -> (String, bo
     if !lower.contains("listen") && !lower.contains("addr:") {
         let _ = write!(appended, "listen:\n  addr: \"{listen_addr}\"\n");
     }
+    let (with_secret, secret_changed) = set_yaml_shared_secret(&merged, shared_secret);
+    merged = with_secret;
+    changed |= secret_changed;
     if !appended.is_empty() {
         if !merged.contains(MANAGED_MARKER) {
             let _ = writeln!(merged, "{MANAGED_MARKER} (merged)");
@@ -236,21 +324,22 @@ pub fn merge_sink_yaml(existing: Option<&str>, listen_addr: &str) -> (String, bo
     (merged, changed)
 }
 
-/// 生成 source.yaml 模板（`sink.url` 必填；`shared_secret` 留待用户补充）。
+/// 生成 source.yaml 模板（`sink.url` 与 `security.shared_secret` 均由 abx 写入）。
 #[must_use]
-pub fn source_yaml(sink_url: &str, chrome_db_path: &str) -> String {
+pub fn source_yaml(sink_url: &str, chrome_db_path: &str, shared_secret: &str) -> String {
     format!(
         "{MANAGED_MARKER}\n\
-# agentcookie source 配置（由 abx 生成；请按 agentcookie 文档填写 security.shared_secret 等配对字段）\n\
+# agentcookie source 配置（由 abx 生成；security.shared_secret 由节点网络共享 token 自动派生）\n\
 sink:\n  url: \"{}\"\n\
 chrome:\n  db_path: \"{}\"\n\
-security:\n  shared_secret: \"\"\n",
+security:\n  shared_secret: \"{}\"\n",
         yaml_escape(sink_url),
-        yaml_escape(chrome_db_path)
+        yaml_escape(chrome_db_path),
+        yaml_escape(shared_secret)
     )
 }
 
-/// 合并 `source.yaml`：把 `sink.url` 指向本地节点网络转发入口，保留已有其他字段（如 `security.shared_secret`）。
+/// 合并 `source.yaml`：把 `sink.url` 指向本地节点网络转发入口，并同步 `security.shared_secret`；保留其他字段。
 ///
 /// 返回 `(文件内容, 是否有改动)`；`existing` 为 `None` 时生成模板。
 #[must_use]
@@ -258,12 +347,14 @@ pub fn merge_source_yaml(
     existing: Option<&str>,
     sink_url: &str,
     chrome_db_path: &str,
+    shared_secret: &str,
 ) -> (String, bool) {
     let Some(existing) = existing else {
-        return (source_yaml(sink_url, chrome_db_path), true);
+        return (source_yaml(sink_url, chrome_db_path, shared_secret), true);
     };
     let new_url_line = format!("  url: \"{}\"", yaml_escape(sink_url));
     let lines: Vec<&str> = existing.split_inclusive('\n').collect();
+    let mut content = existing.to_string();
     let sink_idx = lines.iter().position(|line| line.trim() == "sink:");
     if let Some(sink_idx) = sink_idx {
         let end = lines
@@ -289,29 +380,31 @@ pub fn merge_source_yaml(
             }
         }
         if replaced {
-            if out == existing {
-                return (existing.to_string(), false);
+            content = out;
+        } else {
+            let mut merged = content;
+            if !merged.ends_with('\n') {
+                merged.push('\n');
             }
-            return (out, true);
+            merged.push_str(&new_url_line);
+            merged.push('\n');
+            content = merged;
         }
-        let mut merged = existing.to_string();
+    } else {
+        let mut merged = content;
         if !merged.ends_with('\n') {
             merged.push('\n');
         }
-        merged.push_str(&new_url_line);
-        merged.push('\n');
-        return (merged, true);
+        let _ = writeln!(
+            merged,
+            "{MANAGED_MARKER} (merged)\nsink:\n{new_url_line}\nchrome:\n  db_path: \"{}\"",
+            yaml_escape(chrome_db_path)
+        );
+        content = merged;
     }
-    let mut merged = existing.to_string();
-    if !merged.ends_with('\n') {
-        merged.push('\n');
-    }
-    let _ = writeln!(
-        merged,
-        "{MANAGED_MARKER} (merged)\nsink:\n{new_url_line}\nchrome:\n  db_path: \"{}\"",
-        yaml_escape(chrome_db_path)
-    );
-    (merged, true)
+    let (with_secret, secret_changed) = set_yaml_shared_secret(&content, shared_secret);
+    let changed = with_secret != existing || secret_changed;
+    if changed { (with_secret, true) } else { (existing.to_string(), false) }
 }
 
 /// Linux 上 agentcookie 缺少 blocklist.yaml 时默认 allowlist-empty（不落地任何 cookie）；
@@ -546,8 +639,20 @@ mod tests {
     }
 
     #[test]
+    fn shared_secret_is_derived_deterministically_from_network_token() {
+        assert_eq!(agentcookie_shared_secret(""), "");
+        assert_eq!(agentcookie_shared_secret("   "), "");
+        let first = agentcookie_shared_secret("token-a");
+        assert_eq!(first.len(), 64);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(first, "token-a");
+        assert_eq!(first, agentcookie_shared_secret("token-a"));
+        assert_ne!(first, agentcookie_shared_secret("token-b"));
+    }
+
+    #[test]
     fn sink_template_contains_required_flags() {
-        let text = sink_yaml_template("127.0.0.1:9999");
+        let text = sink_yaml_template("127.0.0.1:9999", "abc123");
         assert!(text.contains(MANAGED_MARKER));
         assert!(text.contains("live_cdp:"));
         assert!(text.contains("enabled: false"));
@@ -555,67 +660,87 @@ mod tests {
         assert!(text.contains("addr: \"127.0.0.1:9999\""));
         assert!(text.contains("listen:\n  addr: \"127.0.0.1:9999\"\n"), "{text}");
         assert!(text.contains("live_cdp:\n  enabled: false\n"), "{text}");
+        assert!(text.contains("security:\n  shared_secret: \"abc123\"\n"), "{text}");
     }
 
     #[test]
     fn source_template_keeps_yaml_indentation() {
-        let text = source_yaml("http://10.66.0.5:9999", "/tmp/Cookies");
+        let text = source_yaml("http://10.66.0.5:9999", "/tmp/Cookies", "sec42");
         assert!(text.contains("sink:\n  url: \"http://10.66.0.5:9999\"\n"), "{text}");
         assert!(text.contains("chrome:\n  db_path: \"/tmp/Cookies\"\n"), "{text}");
-        assert!(text.contains("security:\n  shared_secret: \"\"\n"), "{text}");
+        assert!(text.contains("security:\n  shared_secret: \"sec42\"\n"), "{text}");
     }
 
     #[test]
     fn merge_sink_yaml_creates_when_missing() {
-        let (content, changed) = merge_sink_yaml(None, "127.0.0.1:9999");
+        let (content, changed) = merge_sink_yaml(None, "127.0.0.1:9999", "sec");
         assert!(changed);
         assert!(content.contains("skip_chrome_sqlite: true"));
+        assert!(content.contains("shared_secret: \"sec\""));
     }
 
     #[test]
     fn merge_sink_yaml_keeps_existing_complete_config() {
-        let existing = "listen:\n  addr: \"127.0.0.1:9998\"\nlive_cdp:\n  enabled: true\nskip_chrome_sqlite: false\nshared_secret: \"s\"\n";
-        let (content, changed) = merge_sink_yaml(Some(existing), "127.0.0.1:9998");
+        let existing = "listen:\n  addr: \"127.0.0.1:9998\"\nlive_cdp:\n  enabled: true\nskip_chrome_sqlite: false\nsecurity:\n  shared_secret: \"s\"\n";
+        let (content, changed) = merge_sink_yaml(Some(existing), "127.0.0.1:9998", "s");
         assert!(!changed);
         assert_eq!(content, existing);
     }
 
     #[test]
-    fn merge_sink_yaml_appends_missing_keys_and_preserves_user_fields() {
+    fn merge_sink_yaml_appends_missing_keys_and_updates_secret() {
         let existing = "shared_secret: \"abc\"\n";
-        let (content, changed) = merge_sink_yaml(Some(existing), "0.0.0.0:9999");
+        let (content, changed) = merge_sink_yaml(Some(existing), "0.0.0.0:9999", "derived");
         assert!(changed);
         assert!(content.contains("shared_secret: \"abc\""));
-        assert!(content.contains("live_cdp:\n  enabled: false"));
-        assert!(content.contains("skip_chrome_sqlite: true"));
-        assert!(content.contains("addr: \"0.0.0.0:9999\""));
+        assert!(content.contains("security:\n  shared_secret: \"derived\"\n"), "{content}");
+        assert!(content.contains("live_cdp:\n  enabled: false"), "{content}");
+        assert!(content.contains("skip_chrome_sqlite: true"), "{content}");
+        assert!(content.contains("listen:\n  addr: \"0.0.0.0:9999\"\n"), "{content}");
         assert!(content.contains("(merged)"));
+
+        let with_security = "security:\n  shared_secret: \"old\"\n  extra: 1\nlisten:\n  addr: \"127.0.0.1:9998\"\nlive_cdp:\n  enabled: false\nskip_chrome_sqlite: true\n";
+        let (updated, changed) =
+            merge_sink_yaml(Some(with_security), "127.0.0.1:9998", "new-secret");
+        assert!(changed);
+        assert!(
+            updated.contains("security:\n  shared_secret: \"new-secret\"\n  extra: 1\n"),
+            "{updated}"
+        );
+        assert!(!updated.contains("\"old\""));
     }
 
     #[test]
-    fn merge_source_yaml_creates_and_updates_sink_url() {
-        let (content, changed) = merge_source_yaml(None, "http://127.0.0.1:9999", "/cookies");
+    fn merge_source_yaml_creates_and_updates_sink_url_and_secret() {
+        let (content, changed) =
+            merge_source_yaml(None, "http://127.0.0.1:9999", "/cookies", "sec");
         assert!(changed);
         assert!(content.contains("url: \"http://127.0.0.1:9999\""));
         assert!(content.contains("db_path: \"/cookies\""));
-        assert!(content.contains("shared_secret"));
+        assert!(content.contains("security:\n  shared_secret: \"sec\"\n"), "{content}");
 
         let existing = "sink:\n  url: \"http://old:9999\"\nsecurity:\n  shared_secret: \"x\"\n";
         let (updated, changed) =
-            merge_source_yaml(Some(existing), "http://127.0.0.1:9999", "/cookies");
+            merge_source_yaml(Some(existing), "http://127.0.0.1:9999", "/cookies", "x");
         assert!(changed);
         assert!(updated.contains("url: \"http://127.0.0.1:9999\""), "{updated}");
         assert!(!updated.contains("http://old:9999"), "{updated}");
         assert!(updated.contains("shared_secret: \"x\""), "{updated}");
         let (same, changed) =
-            merge_source_yaml(Some(&updated), "http://127.0.0.1:9999", "/cookies");
+            merge_source_yaml(Some(&updated), "http://127.0.0.1:9999", "/cookies", "x");
         assert!(!changed);
         assert_eq!(same, updated);
+
+        let (rotated, changed) =
+            merge_source_yaml(Some(&updated), "http://127.0.0.1:9999", "/cookies", "y");
+        assert!(changed);
+        assert!(rotated.contains("security:\n  shared_secret: \"y\"\n"), "{rotated}");
 
         let (merged, changed) = merge_source_yaml(
             Some("security:\n  shared_secret: \"x\"\n"),
             "http://127.0.0.1:9999",
             "/c",
+            "x",
         );
         assert!(changed);
         assert!(merged.contains("shared_secret: \"x\""));

@@ -43,6 +43,7 @@ pub async fn run_node(
     hub: SocketAddr,
     allowed_ports: Vec<u16>,
     config_path: Option<PathBuf>,
+    cookie_home: Option<PathBuf>,
     cookie_forward: Option<CookieForward>,
 ) -> Result<()> {
     if node_key.trim().is_empty() {
@@ -64,6 +65,12 @@ pub async fn run_node(
     if !local.ip().is_loopback() {
         log(&scope, "提示：监听非回环地址；协议为明文 TCP，请仅在可信局域网 / WireGuard 使用");
     }
+    if let (Some(home), Some(path)) = (cookie_home.as_deref(), config_path.as_deref())
+        && !token.trim().is_empty()
+        && let Err(err) = crate::cookie_sync::refresh_cookie_sync_for_token(home, path, &token)
+    {
+        log(&scope, &format!("同步 agentcookie shared_secret 失败: {err:#}"));
+    }
     let shutdown = shutdown_signal();
     serve_node_with_identity(
         listener,
@@ -74,6 +81,7 @@ pub async fn run_node(
         hub,
         allowed_ports,
         config_path,
+        cookie_home,
         cookie_forward,
         shutdown,
     )
@@ -104,6 +112,7 @@ where
         allowed_ports,
         None,
         None,
+        None,
         shutdown,
     )
     .await
@@ -119,6 +128,7 @@ pub(super) async fn serve_node_with_identity<F>(
     hub: SocketAddr,
     allowed_ports: Vec<u16>,
     config_path: Option<PathBuf>,
+    cookie_home: Option<PathBuf>,
     cookie_forward: Option<CookieForward>,
     shutdown: F,
 ) -> Result<()>
@@ -172,6 +182,7 @@ where
                 allowed_ports,
                 relay_limit,
                 config_path,
+                cookie_home,
             )
             .await;
         })
@@ -256,6 +267,24 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
     }
 }
 
+fn refresh_cookie_secret_after_enroll(
+    scope: &str,
+    cookie_home: Option<&std::path::Path>,
+    config_path: Option<&std::path::Path>,
+    token: &str,
+) {
+    let (Some(home), Some(path)) = (cookie_home, config_path) else {
+        return;
+    };
+    match crate::cookie_sync::refresh_cookie_sync_for_token(home, path, token) {
+        Ok(true) => {
+            log(scope, "已根据网络 token 自动更新 agentcookie shared_secret 并重启 cookie 服务");
+        }
+        Ok(false) => {}
+        Err(err) => log(scope, &format!("自动更新 agentcookie shared_secret 失败: {err:#}")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn maintain_hub_connection(
     hub_addr: SocketAddr,
@@ -267,6 +296,7 @@ async fn maintain_hub_connection(
     allowed_ports: Vec<u16>,
     relay_limit: Arc<Semaphore>,
     config_path: Option<PathBuf>,
+    cookie_home: Option<PathBuf>,
 ) {
     let scope = format!("node {node_id}");
     let mut backoff = RECONNECT_MIN;
@@ -292,6 +322,12 @@ async fn maintain_hub_connection(
                     if let Ok(mut guard) = token_state.write() {
                         (*guard).clone_from(&token);
                     }
+                    refresh_cookie_secret_after_enroll(
+                        &scope,
+                        cookie_home.as_deref(),
+                        config_path.as_deref(),
+                        &token,
+                    );
                     log(&scope, &format!("hub 已批准加入，已获取节点网络 token（节点 {node_id}）"));
                     hub_session(
                         hub_addr,

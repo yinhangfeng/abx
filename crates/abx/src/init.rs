@@ -388,17 +388,18 @@ fn init_node_network(
     install_node_service(is_hub, sys, dry_run, home, summary)?;
 
     // 3) cookie 同步服务（与节点网络共用同一套身份/隧道）
+    let shared_secret = templates::agentcookie_shared_secret(&node_cfg.network_token);
     match cookie_sync {
         abx_core::config::CookieSyncMode::Off => {}
         abx_core::config::CookieSyncMode::Source => {
             let agentcookie =
                 ensure_agentcookie(loaded, sys, downloader, get_env, dry_run, summary)?;
-            install_cookie_source(sys, dry_run, &agentcookie, home, summary)?;
+            install_cookie_source(sys, dry_run, &agentcookie, home, &shared_secret, summary)?;
         }
         abx_core::config::CookieSyncMode::Sink => {
             let agentcookie =
                 ensure_agentcookie(loaded, sys, downloader, get_env, dry_run, summary)?;
-            install_cookie_sink(sys, dry_run, &agentcookie, home, summary)?;
+            install_cookie_sink(sys, dry_run, &agentcookie, home, &shared_secret, summary)?;
         }
     }
 
@@ -644,6 +645,7 @@ fn install_cookie_source(
     dry_run: bool,
     agentcookie_path: &Path,
     home: &Path,
+    shared_secret: &str,
     summary: &mut InitSummary,
 ) -> Result<()> {
     if !sys.is_macos() {
@@ -654,7 +656,7 @@ fn install_cookie_source(
     let existing = sys.read_to_string(&source_yaml_path)?;
     let chrome_db_str = home.join(DEFAULT_CHROME_DB_REL).to_string_lossy().into_owned();
     let (content, changed) =
-        templates::merge_source_yaml(existing.as_deref(), &sink_url, &chrome_db_str);
+        templates::merge_source_yaml(existing.as_deref(), &sink_url, &chrome_db_str, shared_secret);
     if changed {
         if let Some(old) = &existing {
             let backup = backup_path(&source_yaml_path, unix_now());
@@ -667,9 +669,11 @@ fn install_cookie_source(
             "写入 source.yaml（sink.url={sink_url}，经节点网络转发）: {}",
             source_yaml_path.display()
         ));
-        summary.warn(
-            "请检查 source.yaml 中的 security.shared_secret（需与目标 sink 的 agentcookie 配对）",
-        );
+        if shared_secret.is_empty() {
+            summary.warn("source.yaml 的 security.shared_secret 将在 hub 批准加入后自动写入并重启 cookie source");
+        } else {
+            summary.action("已从节点网络 token 派生 source.yaml 的 security.shared_secret");
+        }
         if !dry_run {
             sys.write_file(&source_yaml_path, &content, 0o600)?;
         }
@@ -708,12 +712,14 @@ fn install_cookie_sink(
     dry_run: bool,
     agentcookie_path: &Path,
     home: &Path,
+    shared_secret: &str,
     summary: &mut InitSummary,
 ) -> Result<()> {
     let sink_yaml_path = home.join(".config/agentcookie/sink.yaml");
     let existing = sys.read_to_string(&sink_yaml_path)?;
     let listen_addr = format!("127.0.0.1:{}", abx_core::config::COOKIE_SINK_PORT);
-    let (content, changed) = templates::merge_sink_yaml(existing.as_deref(), &listen_addr);
+    let (content, changed) =
+        templates::merge_sink_yaml(existing.as_deref(), &listen_addr, shared_secret);
     if changed {
         if let Some(old) = &existing {
             let backup = backup_path(&sink_yaml_path, unix_now());
@@ -726,6 +732,13 @@ fn install_cookie_sink(
             "写入 sink.yaml（listen={listen_addr}, live_cdp.enabled=false, skip_chrome_sqlite=true）: {}",
             sink_yaml_path.display()
         ));
+        if shared_secret.is_empty() {
+            summary.warn(
+                "sink.yaml 的 security.shared_secret 将在 hub 批准加入后自动写入并重启 cookie sink",
+            );
+        } else {
+            summary.action("已从节点网络 token 派生 sink.yaml 的 security.shared_secret");
+        }
         if !dry_run {
             sys.write_file(&sink_yaml_path, &content, 0o600)?;
         }
@@ -1363,7 +1376,16 @@ mod tests {
         let source_yaml = sys.get(&source_path).unwrap();
         assert!(source_yaml.contains("url: \"http://127.0.0.1:9999\""), "{source_yaml}");
         assert!(!source_yaml.contains("10.37.52.33"), "{source_yaml}");
-        assert!(source_yaml.contains("shared_secret: \"keep-me\""), "{source_yaml}");
+        assert!(source_yaml.contains("security:\n  shared_secret: \"\"\n"), "{source_yaml}");
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("security.shared_secret")
+                    && w.contains("hub 批准加入后自动写入")),
+            "{:?}",
+            summary.warnings
+        );
         assert!(
             sys.list_dir(&home.path().join(".config/agentcookie"))
                 .unwrap()
@@ -1474,15 +1496,21 @@ mod tests {
     #[test]
     fn init_sink_merges_existing_sink_yaml_and_backs_up() {
         let home = tempfile::tempdir().unwrap();
-        let loaded = loaded_in(home.path());
+        let mut loaded = loaded_in(home.path());
+        loaded.config.node.network_token = "existing-token".to_string();
         let sys = FakeSys::default();
         seed_agentcookie(&loaded, &sys);
         seed_abw(&sys);
         let sink_path = home.path().join(".config/agentcookie/sink.yaml");
-        sys.seed(&sink_path, "listen:\n  addr: \"0.0.0.0:9998\"\nshared_secret: \"secret\"\n");
+        sys.seed(
+            &sink_path,
+            "listen:\n  addr: \"0.0.0.0:9998\"\nshared_secret: \"legacy\"\nsecurity:\n  shared_secret: \"old\"\n",
+        );
         let _ = run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
         let merged = sys.get(&sink_path).unwrap();
-        assert!(merged.contains("shared_secret: \"secret\""));
+        let derived = templates::agentcookie_shared_secret("existing-token");
+        assert!(merged.contains(&format!("security:\n  shared_secret: \"{derived}\"")), "{merged}");
+        assert!(!merged.contains("\"old\""), "{merged}");
         assert!(merged.contains("addr: \"127.0.0.1:9998\""), "{merged}");
         assert!(!merged.contains("0.0.0.0:9998"), "{merged}");
         assert!(merged.contains("skip_chrome_sqlite: true"));
@@ -1510,6 +1538,12 @@ mod tests {
         assert!(config.node.node_key.is_none(), "hub 不需要 node_key");
         // 不再向终端打印 token，也不要求节点手工携带 token。
         assert!(!summary.actions.iter().any(|a| a.contains(&config.node.network_token)));
+        let sink_yaml = sys.get(&home.path().join(".config/agentcookie/sink.yaml")).unwrap();
+        let derived = templates::agentcookie_shared_secret(&config.node.network_token);
+        assert!(
+            sink_yaml.contains(&format!("security:\n  shared_secret: \"{derived}\"")),
+            "{sink_yaml}"
+        );
         assert!(
             summary
                 .actions
@@ -1631,6 +1665,77 @@ mod tests {
         let summary = run_uninstall(&loaded, false, &sys).unwrap();
         assert!(sys.exists(&unit));
         assert!(summary.actions.iter().any(|a| a.contains("保留非 abx 管理的单元")));
+    }
+
+    #[test]
+    fn refresh_cookie_secret_updates_sink_yaml_backup_and_restarts_service() {
+        let home = tempfile::tempdir().unwrap();
+        let sys = FakeSys::default();
+        let config_path = home.path().join(".config/abx/config.toml");
+        let sink_path = home.path().join(".config/agentcookie/sink.yaml");
+        sys.seed(&config_path, "[node]\nnetwork_token = \"tok-new\"\ncookie_sync = \"sink\"\n");
+        sys.seed(
+            &sink_path,
+            "listen:\n  addr: \"127.0.0.1:9998\"\nsecurity:\n  shared_secret: \"old\"\n",
+        );
+
+        let changed =
+            crate::cookie_sync::refresh_with_system(home.path(), &config_path, "tok-new", &sys)
+                .unwrap();
+        assert!(changed);
+        let derived = templates::agentcookie_shared_secret("tok-new");
+        let updated = sys.get(&sink_path).unwrap();
+        assert!(updated.contains(&format!("shared_secret: \"{derived}\"")), "{updated}");
+        assert!(
+            sys.list_dir(&home.path().join(".config/agentcookie"))
+                .unwrap()
+                .iter()
+                .any(|n| n.starts_with("sink.yaml.bak."))
+        );
+        let commands = sys.commands.borrow().clone();
+        assert!(
+            commands.iter().any(|c| c == "systemctl --user restart agentcookie-sink.service"),
+            "{commands:?}"
+        );
+
+        sys.commands.borrow_mut().clear();
+        let again =
+            crate::cookie_sync::refresh_with_system(home.path(), &config_path, "tok-new", &sys)
+                .unwrap();
+        assert!(!again);
+        assert!(sys.commands.borrow().is_empty());
+    }
+
+    #[test]
+    fn refresh_cookie_secret_updates_source_yaml_and_restarts_launch_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
+        let config_path = home.path().join(".config/abx/config.toml");
+        let source_path = home.path().join(".config/agentcookie/source.yaml");
+        sys.seed(&config_path, "[node]\nnetwork_token = \"tok-mac\"\ncookie_sync = \"source\"\n");
+        sys.seed(
+            &source_path,
+            "sink:\n  url: \"http://old:9999\"\nsecurity:\n  shared_secret: \"old\"\n",
+        );
+        let changed =
+            crate::cookie_sync::refresh_with_system(home.path(), &config_path, "tok-mac", &sys)
+                .unwrap();
+        assert!(changed);
+        let derived = templates::agentcookie_shared_secret("tok-mac");
+        let updated = sys.get(&source_path).unwrap();
+        assert!(updated.contains("url: \"http://127.0.0.1:9999\""), "{updated}");
+        assert!(updated.contains(&format!("shared_secret: \"{derived}\"")), "{updated}");
+        let commands = sys.commands.borrow().clone();
+        assert!(
+            commands
+                .iter()
+                .any(|c| c == "launchctl bootout gui/501/com.yinhangfeng.agentcookie-source"),
+            "{commands:?}"
+        );
+        assert!(
+            commands.iter().any(|c| c.starts_with("launchctl bootstrap gui/501 ")),
+            "{commands:?}"
+        );
     }
 
     #[test]

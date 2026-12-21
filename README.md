@@ -63,7 +63,7 @@ abw --node mac-1:9333 --session s1 open https://example.com
 
 - 配置在 `~/.config/abx/config.toml` 的 `[node]`：`id` / `listen` / `advertise` / `hub` / `node_key` / `network_token` / `cookie_sync` / `cookie_target` / `allowed_ports`；`abx init --as hub|node` 会自动写入并安装常驻服务（macOS LaunchAgent，Linux systemd user unit：`abx-hub.service` / `abx-node.service`，以及 cookie 侧的 `agentcookie-sink.service` / `abx-watch.service`）。
 - **免 token 审批入网**：`abx init --as node` 在本地用 CSPRNG 生成 `node_key`（不打印、不回显），node 启动后自动向 hub 发送 `Enroll` 申请；hub 把申请记入 `~/.local/share/abx/hub-nodes.json`（0600，仅保存密钥 SHA-256 摘要）并保持 `pending`。在 hub 执行 `abx hub approve <节点id>` 后，节点下次重试自动拿到网络 token 并原子写回 `[node].network_token`，随后正常上线。hub 首次初始化自动生成 32 字节随机网络 token（只保存在 0600 配置，不打印）；未登记/未批准的节点即使拿到共享 token 也不能注册。`abx hub revoke <节点id>` 会吊销节点（拒绝重新入网/注册，在线连接 5 秒内断开）并轮换共享 token，其他已批准节点会自动用 `node_key` 重新获取新 token。
-- **cookie 同步统一到节点网络**：hub 与 Linux node 默认 `cookie_sync = "sink"`，安装 `agentcookie sink`（只监听 `127.0.0.1:9998`）与 `abx watch`；macOS node 默认 `cookie_sync = "source"`，安装 agentcookie source（`source.yaml` 的 `sink.url` 自动指向本地 `http://127.0.0.1:9999`），由 `abx node` 常驻进程把本地 9999 经节点网络转发到目标节点（默认 hub 自身，可用 `--cookie-target <节点id>` 指定其他 sink 节点）。目标 sink 节点的 9998 端口会自动加入允许转发列表，不需要手工 `--sink-url`、relay 或开放公网端口。已有 `source.yaml` / `sink.yaml` 会保留 `security.shared_secret` 等用户字段，但 `source.yaml` 的 `sink.url` 与 `sink.yaml` 的 `listen.addr` 会收敛到上述本地地址（改动前备份）。新机器仍需按 agentcookie 文档在 source/sink 两侧配置配对的 `shared_secret`。
+- **cookie 同步统一到节点网络**：hub 与 Linux node 默认 `cookie_sync = "sink"`，安装 `agentcookie sink`（只监听 `127.0.0.1:9998`）与 `abx watch`；macOS node 默认 `cookie_sync = "source"`，安装 agentcookie source（`source.yaml` 的 `sink.url` 自动指向本地 `http://127.0.0.1:9999`），由 `abx node` 常驻进程把本地 9999 经节点网络转发到目标节点（默认 hub 自身，可用 `--cookie-target <节点id>` 指定其他 sink 节点）。目标 sink 节点的 9998 端口会自动加入允许转发列表，不需要手工 `--sink-url`、relay 或开放公网端口。`security.shared_secret` 由节点网络共享 token 通过域分离 SHA-256 自动派生（64 位 hex），由 abx 写入 source/sink 两侧，无需手工复制或配对；新节点在 hub 批准拿到 network token 后自动写入并重启对应 cookie 服务，token 轮换时自动同步更新。`source.yaml` / `sink.yaml` 的其他用户字段保留，但 `source.yaml` 的 `sink.url`、`sink.yaml` 的 `listen.addr` 与 `security.shared_secret` 会收敛到 abx 管理的值（改动前备份 `*.bak.<ts>`）。
 - hub、node 的常驻命令分别是 `abx hub`、`abx node`；`--node` 的 hub/token 取 `[node].hub` / `[node].network_token`（可用 `ABX_NODE_HUB` 覆盖 hub 地址）。
 - 默认值：`--id` 缺省取配置 `[node].id`，再缺省取净化后的主机名；**hub 默认监听 `0.0.0.0:7940`**，**node 默认监听 `127.0.0.1:7940`**（只回环；跨机直连需显式 `--listen 0.0.0.0:7940` 或 `[node].listen`，即使只监听回环仍可通过 hub 中继访问 node）。`--advertise` 可省略，节点注册时缺省由 hub 使用来源 IP + 监听端口推断；监听非回环地址时启动日志会给出明文协议提醒。
 - 直连：连接方先向 hub 查询目标节点公告地址，尝试直接连接目标节点的监听端口（900ms 超时），失败则改为 hub 中继；hub 自身作为目标时同样适用（`cookie_target = "hub"` 即指向 hub 自身）。hub 会校验节点注册时自报的 `advertise` 必须是合法 `host:port`。
@@ -155,7 +155,7 @@ abx hub approve mac-1
 abx hub approve n37
 ```
 
-`sink.yaml` 由 abx 生成/收敛（`listen.addr: 127.0.0.1:9998`、`live_cdp.enabled: false`、`skip_chrome_sqlite: true`）；`source.yaml` / `sink.yaml` 中已有的 `shared_secret` 等字段保留（有改动前会备份 `*.bak.<ts>`）。新机器请按 agentcookie 文档在 source/sink 两侧配置配对的 `shared_secret`。
+`sink.yaml` 由 abx 生成/收敛（`listen.addr: 127.0.0.1:9998`、`live_cdp.enabled: false`、`skip_chrome_sqlite: true`、`security.shared_secret`）；`source.yaml` 的 `security.shared_secret` 与之相同，均由节点网络 token 自动派生。新节点首次 init 时尚未获得 token，`shared_secret` 暂为空；hub 批准后 `abx node` 自动写入派生值并重启 `agentcookie-source` / `agentcookie-sink`（改动前备份 `*.bak.<ts>`）。
 
 5. 远端使用（在 Linux sink 节点上）：
 
@@ -259,7 +259,7 @@ cookie_target = "hub"
 - `abx doctor` 显示 `service` warn：容器/WSL 可能没有 systemd user bus，可手动执行提示里的 `systemctl --user daemon-reload` 与 `systemctl --user enable --now <unit>`；systemd 单元内 `PATH` 使用通用默认值，若 `agent-browser` 装在 nvm 等自定义目录，请修改单元里的 `Environment=PATH=...`（或设置 `ABX_AGENT_BROWSER`）。
 - `abx agentcookie` 退出 127：未找到托管二进制，运行 `abx init` 下载，或设置 `ABX_AGENTCOOKIE`。
 - 下载 agentcookie 失败（GitHub https 被拦）：设置 `ABX_AGENTCOOKIE_MIRROR` / `ABX_AGENTCOOKIE_ASSET`，或手动把二进制放到 `~/.local/share/abx/bin/agentcookie-v1.11.0`。
-- 登录态没同步：确认 Mac 上 `com.yinhangfeng.agentcookie-source` 与 `com.yinhangfeng.abx-node` 两个 LaunchAgent 已加载（`launchctl print gui/$(id -u)/...`）；确认目标节点 `cookie_sync = "sink"` 且 `agentcookie-sink` / `abx-watch` / `abx-node` 为 `active`；`abx status` 中查看 `node` 行的 `token` / `cookie_sync` / `cookie_target`，并确认 source 的 `source.yaml` 中 `sink.url` 为 `http://127.0.0.1:9999`、两侧 `shared_secret` 配对一致；`abx sync --force` 与 `abx inject --all-managed --dry-run` 可手动验证链路。
+- 登录态没同步：确认 Mac 上 `com.yinhangfeng.agentcookie-source` 与 `com.yinhangfeng.abx-node` 两个 LaunchAgent 已加载（`launchctl print gui/$(id -u)/...`）；确认目标节点 `cookie_sync = "sink"` 且 `agentcookie-sink` / `abx-watch` / `abx-node` 为 `active`；`abx status` 中查看 `node` 行的 `token` / `cookie_sync` / `cookie_target`，并确认 source 的 `source.yaml` 中 `sink.url` 为 `http://127.0.0.1:9999`，且 source/sink 的 `security.shared_secret` 一致（均由各自 `[node].network_token` 派生；若刚审批完，可重启 `abx-node`/`abx-hub` 或确认日志中已自动更新）；`abx sync --force` 与 `abx inject --all-managed --dry-run` 可手动验证链路。
 - 哪些站点无法同步：只同步 cookie，不含 localStorage / IndexedDB；DBSC 绑定会话的站点（如 Google）复制 cookie 无效；`abx skill` 安装的 `agent-browser` skill 中「abx 扩展」章节有完整说明。
 - 跳过注入的 session：`abx inject --all-managed --dry-run` / `abx watch --dry-run` 的 `skipped` 会显示 `disabled`（`--no-cookie-sync`）、`external`（`--cdp` / `--remote` / `--node`）、`unregistered`。
 - `abw --node` 连不上：先确认节点是否还在等待审批（hub 上 `abx hub pending`，批准 `abx hub approve <id>`；节点日志应提示等待批准）、`abx status` 看 `node` 行 token 是否已配置、目标节点已运行 `abx node` 且与本机网络可达；临时用 `abx connect --node <id> --once` 验证隧道，再检查目标 Chrome 是否打开 `chrome://inspect/#remote-debugging` 并开启「Allow remote debugging」。若报「目标端口不在允许转发列表」，在目标节点 `[node].allowed_ports` 中加入该端口；若日志提示心跳超时/节点离线，检查 hub 与节点间的网络与 `abx-hub` / `abx-node` 服务状态。
@@ -273,7 +273,7 @@ just test         # cargo nextest run --workspace --all-features
 just lint
 ```
 
-当前测试共 206 个（`abx-core` 61、`abx` 单元 110、CLI 集成 35）。npm 打包演练（无需登录，仅 dry-run）：
+当前测试共 209 个（`abx-core` 61、`abx` 单元 113、CLI 集成 35）。npm 打包演练（无需登录，仅 dry-run）：
 
 ```bash
 cd npm/abx-cli && npm pack --dry-run

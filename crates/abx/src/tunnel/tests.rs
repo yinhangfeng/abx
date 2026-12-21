@@ -888,6 +888,7 @@ async fn cookie_forwarder_routes_through_node_network_to_hub_alias() {
             hub_addr,
             vec![],
             None,
+            None,
             Some(CookieForward {
                 listen: forward_listen,
                 target_node: "hub".to_string(),
@@ -955,6 +956,7 @@ async fn node_without_token_enrolls_persists_token_and_comes_online_after_approv
             hub_addr,
             vec![],
             Some(config_path_for_node),
+            None,
             None,
             std::future::pending::<()>(),
         )
@@ -1031,6 +1033,7 @@ async fn token_rotation_disconnects_node_and_it_re_enrolls_with_node_key() {
                 hub_addr,
                 vec![],
                 Some(node_config),
+                None,
                 None,
                 std::future::pending::<()>(),
             )

@@ -259,7 +259,7 @@ abw [--no-cookie-sync] [--strict-cookie-sync] [--remote [port]] [--node <id[:por
 4. **skill 的官方内容来源**：从已安装 agent-browser 包读取（需要能找到包路径），还是由 abx 内置并随 abx 发布？前者更新及时、后者不依赖包结构。
 5. **配置格式**：TOML（Rust 生态常见）还是 JSON？
 6. **watcher 注入策略细化**：sidecar 变化时对 managed session 是「全量重写 3000 条」还是「仅增量变化」？是否需要注入限流/去抖（例如 sidecar 5 秒内多次变化合并一次）？
-7. **Mac 上是否默认安装 agentcookie source**：已决定 macOS node 默认 `cookie_sync=source`，`abx init` 自动写 `source.yaml` 的 `sink.url=http://127.0.0.1:9999`；`shared_secret` 配对仍留给用户按 agentcookie 文档完成。
+7. **Mac 上是否默认安装 agentcookie source**：已决定 macOS node 默认 `cookie_sync=source`，`abx init` 自动写 `source.yaml` 的 `sink.url=http://127.0.0.1:9999` 与由 network token 派生的 `security.shared_secret`；审批后自动补齐并重启服务。
 
 ### 10.1 决策结论（v0.1 已实现）
 
@@ -269,4 +269,4 @@ abw [--no-cookie-sync] [--strict-cookie-sync] [--remote [port]] [--node <id[:por
 4. **skill 来源**：优先读取已安装 agent-browser 包内 `skills/agent-browser/SKILL.md`，找不到时使用内置 stub。
 5. **配置格式**：TOML（`~/.config/abx/config.toml`）。
 6. **watcher 注入策略**：sidecar mtime 变化时对活跃 managed session 全量分块 `Storage.setCookies`（每块 500 条）；watch 轮询间隔由 `watch.interval_ms` 控制（最小 500ms），不额外去抖。
-7. **配对**：`abx init` 只保证 `sink.yaml` / `source.yaml` 的关键字段（不覆盖已有字段与 `shared_secret`），配对与密钥交换由用户按 agentcookie 文档完成。
+7. **配对**：`security.shared_secret` 由节点网络 token 域分离派生并自动写入 `source.yaml` / `sink.yaml`；hub 审批与 token 轮换后自动刷新对应配置并重启 cookie 服务，无需手工复制或 agentcookie 配对码。

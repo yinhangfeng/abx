@@ -343,6 +343,15 @@ fn cmd_hub(
         Ok(runtime) => runtime,
         Err(code) => return code,
     };
+    if let Ok(home) = abx::config::home_dir()
+        && let Err(err) = abx::cookie_sync::refresh_cookie_sync_for_token(
+            &home,
+            &loaded.paths.config_path,
+            &token,
+        )
+    {
+        eprintln!("abx hub: 同步 agentcookie shared_secret 失败（继续启动 hub）: {err:#}");
+    }
     let allowed_ports = loaded.config.allowed_target_ports();
     let nodes_path = loaded.paths.hub_nodes_path();
     let token_path = Some(loaded.paths.config_path.clone());
@@ -427,6 +436,22 @@ fn cmd_hub_action(loaded: &LoadedConfig, action: HubAction) -> ExitCode {
                 match abx::config::rotate_node_token(&loaded.paths.config_path) {
                     Ok(true) => {
                         println!("已轮换网络 token；其他已批准节点会在重连后自动重新获取 token");
+                        if let Ok(home) = abx::config::home_dir() {
+                            let new_token = std::fs::read_to_string(&loaded.paths.config_path)
+                                .ok()
+                                .and_then(|text| abx_core::config::Config::parse(&text).ok())
+                                .map(|cfg| cfg.node.network_token)
+                                .unwrap_or_default();
+                            if let Err(err) = abx::cookie_sync::refresh_cookie_sync_for_token(
+                                &home,
+                                &loaded.paths.config_path,
+                                &new_token,
+                            ) {
+                                eprintln!(
+                                    "警告: 已轮换 token，但更新 hub 的 agentcookie shared_secret 失败: {err:#}"
+                                );
+                            }
+                        }
                     }
                     Ok(false) => {
                         println!(
@@ -511,6 +536,7 @@ fn cmd_node(
     };
     let allowed_ports = loaded.config.allowed_target_ports();
     let config_path = Some(loaded.paths.config_path.clone());
+    let cookie_home = abx::config::home_dir().ok();
     let result = runtime.block_on(async move {
         let addr = abx::tunnel::resolve_socket_addr(&listen_hp.to_string()).await?;
         let hub_addr = abx::tunnel::resolve_socket_addr(&hub_text).await?;
@@ -531,6 +557,7 @@ fn cmd_node(
             hub_addr,
             allowed_ports,
             config_path,
+            cookie_home,
             cookie_forward,
         )
         .await

@@ -16,3 +16,4 @@
 | [0010](0010-crates-io-distribution.md) | 增加 crates.io 发布渠道 | 已接受 |
 | [0011](0011-node-key-enrollment.md) | 节点本地密钥自动注册与 hub 审批 | 已接受 |
 | [0012](0012-unified-node-network-cookie-remote.md) | 节点网络统一承载 cookie 同步与远程 Chrome，移除旧兼容路径 | 已接受 |
+| [0013](0013-derive-agentcookie-shared-secret.md) | 由节点网络 token 自动派生 agentcookie shared_secret | 已接受 |
