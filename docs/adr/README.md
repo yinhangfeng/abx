@@ -14,3 +14,4 @@
 | [0008](0008-v0.2-node-network-hardening.md) | v0.2 节点网络安全与可靠性加固 | 已接受 |
 | [0009](0009-npm-trusted-publisher.md) | npm Trusted Publisher 与首次占位发布 | 已接受 |
 | [0010](0010-crates-io-distribution.md) | 增加 crates.io 发布渠道 | 已接受 |
+| [0011](0011-node-key-enrollment.md) | 节点本地密钥自动注册与 hub 审批 | 已接受 |

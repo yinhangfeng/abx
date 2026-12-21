@@ -23,6 +23,27 @@ struct Cli {
     command: Option<Command>,
 }
 
+/// `abx hub` 的审批管理子命令。
+#[derive(Debug, Subcommand)]
+enum HubAction {
+    /// 列出等待本机 hub 审批的节点。
+    Pending,
+    /// 批准节点加入（批准后节点自动获取网络 token）。
+    Approve {
+        /// 节点 id。
+        #[arg(value_name = "NODE_ID")]
+        node_id: String,
+    },
+    /// 吊销节点（吊销后拒绝注册与重新加入）。
+    Revoke {
+        /// 节点 id。
+        #[arg(value_name = "NODE_ID")]
+        node_id: String,
+    },
+    /// 列出全部已登记节点及其状态。
+    Nodes,
+}
+
 /// abx 子命令。
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -49,12 +70,15 @@ enum Command {
         /// node 角色要加入的 hub 地址。
         #[arg(long, value_name = "HOST:PORT")]
         hub: Option<String>,
-        /// 节点网络共享 token（hub 首次未提供且配置为空时自动随机生成并打印）。
+        /// 节点网络共享 token（hub 首次未提供时自动随机生成；node 通常无需填写，审批后自动下发）。
         #[arg(long, value_name = "TOKEN")]
         token: Option<String>,
     },
-    /// 运行 hub 节点（同一套 abx；承担注册、发现与中继兜底）。
+    /// 运行 hub 节点（管理命令：`abx hub pending|approve|revoke|nodes`）。
     Hub {
+        /// 管理子命令；省略时作为守护进程运行 hub。
+        #[command(subcommand)]
+        action: Option<HubAction>,
         /// 节点 id（缺省取配置 `[node].id`）。
         #[arg(long, value_name = "ID")]
         id: Option<String>,
@@ -82,7 +106,7 @@ enum Command {
         /// hub 地址（缺省取配置 `[node].hub`）。
         #[arg(long, value_name = "HOST:PORT")]
         hub: Option<String>,
-        /// 共享 token（缺省取配置 `[node].token`）。
+        /// 共享 token（缺省取配置 `[node].token`，通常由 hub 审批后自动写入）。
         #[arg(long, value_name = "TOKEN")]
         token: Option<String>,
     },
@@ -264,7 +288,9 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     match command {
-        Command::Hub { id, listen, advertise, token } => cmd_hub(id, listen, advertise, token),
+        Command::Hub { action, id, listen, advertise, token } => {
+            cmd_hub(action, id, listen, advertise, token)
+        }
         Command::Node { id, listen, advertise, hub, token } => {
             cmd_node(id, listen, advertise, hub, token)
         }
@@ -325,6 +351,7 @@ fn runtime_or_exit(scope: &str) -> Result<tokio::runtime::Runtime, ExitCode> {
 }
 
 fn cmd_hub(
+    action: Option<HubAction>,
     id: Option<String>,
     listen: Option<String>,
     advertise: Option<String>,
@@ -334,6 +361,9 @@ fn cmd_hub(
         Ok(loaded) => loaded,
         Err(err) => return report_error(false, &err),
     };
+    if let Some(action) = action {
+        return cmd_hub_action(&loaded, action);
+    }
     let node_id = match require_flag_or_config(
         "abx hub",
         id,
@@ -367,13 +397,104 @@ fn cmd_hub(
         Err(code) => return code,
     };
     let allowed_ports = loaded.config.allowed_target_ports();
+    let nodes_path = loaded.paths.hub_nodes_path();
+    let token_path = Some(loaded.paths.config_path.clone());
     let result = runtime.block_on(async move {
         let addr = abx::tunnel::resolve_socket_addr(&listen_hp.to_string()).await?;
-        abx::tunnel::run_hub(addr, node_id, token, advertise, allowed_ports).await
+        abx::tunnel::run_hub(addr, node_id, token, advertise, allowed_ports, nodes_path, token_path)
+            .await
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => report_error(false, &err),
+    }
+}
+
+fn cmd_hub_action(loaded: &LoadedConfig, action: HubAction) -> ExitCode {
+    use abx::tunnel::enroll::{self, EnrollmentStatus};
+
+    let path = loaded.paths.hub_nodes_path();
+    match action {
+        HubAction::Pending => {
+            let registry = match enroll::load(&path) {
+                Ok(registry) => registry,
+                Err(err) => return report_error(false, &err),
+            };
+            let pending: Vec<_> =
+                registry.nodes.iter().filter(|r| r.status == EnrollmentStatus::Pending).collect();
+            if pending.is_empty() {
+                println!("没有等待审批的节点（注册表: {}）", path.display());
+            } else {
+                println!("等待审批的节点（{} 个）:", pending.len());
+                for record in pending {
+                    println!(
+                        "  {}  地址={}  监听端口={}  申请时间={}",
+                        record.node_id,
+                        record.last_addr.as_deref().unwrap_or("-"),
+                        record.listen_port,
+                        record.created_at
+                    );
+                }
+                println!("批准: abx hub approve <NODE_ID>");
+            }
+            ExitCode::SUCCESS
+        }
+        HubAction::Nodes => {
+            let registry = match enroll::load(&path) {
+                Ok(registry) => registry,
+                Err(err) => return report_error(false, &err),
+            };
+            if registry.nodes.is_empty() {
+                println!("尚未登记任何节点（注册表: {}）", path.display());
+            } else {
+                println!("已登记节点（{} 个）:", registry.nodes.len());
+                for record in registry.nodes {
+                    println!(
+                        "  {}  {}  地址={}  监听端口={}",
+                        record.node_id,
+                        record.status.as_str(),
+                        record.last_addr.as_deref().unwrap_or("-"),
+                        record.listen_port
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        HubAction::Approve { node_id } => match enroll::approve_node(&path, &node_id) {
+            Ok(previous) => {
+                if previous == EnrollmentStatus::Approved {
+                    println!("节点 {node_id} 已经是 approved 状态");
+                } else if previous == EnrollmentStatus::Revoked {
+                    println!("已重新批准节点 {node_id}（原状态 revoked）");
+                } else {
+                    println!("已批准节点 {node_id}");
+                }
+                println!("节点会在下次重试连接时自动获取 token 并上线（默认 30 秒内）");
+                ExitCode::SUCCESS
+            }
+            Err(err) => report_error(false, &err),
+        },
+        HubAction::Revoke { node_id } => match enroll::revoke_node(&path, &node_id) {
+            Ok(previous) => {
+                println!("已吊销节点 {node_id}（原状态 {}）", previous.as_str());
+                match abx::config::rotate_node_token(&loaded.paths.config_path) {
+                    Ok(true) => {
+                        println!("已轮换网络 token；其他已批准节点会在重连后自动重新获取 token");
+                    }
+                    Ok(false) => {
+                        println!(
+                            "未找到可轮换的 hub token（配置文件未初始化？）；仅拒绝该节点重新注册"
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("警告: 吊销已生效，但轮换网络 token 失败: {err:#}");
+                    }
+                }
+                println!("该节点后续注册请求会被 hub 拒绝，在线连接会在 5 秒内断开");
+                ExitCode::SUCCESS
+            }
+            Err(err) => report_error(false, &err),
+        },
     }
 }
 
@@ -398,15 +519,16 @@ fn cmd_node(
         Err(code) => return code,
     };
     let listen_text = listen.unwrap_or_else(|| loaded.config.node.listen.clone());
-    let token = match require_flag_or_config(
-        "abx node",
-        token,
-        Some(loaded.config.node.token.as_str()),
-        "--token 或配置 [node].token",
-    ) {
-        Ok(value) => value,
-        Err(code) => return code,
-    };
+    let token = token
+        .or_else(|| Some(loaded.config.node.token.clone()).filter(|v| !v.trim().is_empty()))
+        .unwrap_or_default();
+    let node_key = loaded.config.node.node_key.clone().filter(|v| !v.trim().is_empty());
+    if token.trim().is_empty() && node_key.is_none() {
+        eprintln!(
+            "abx node: 缺少节点凭据，请重新执行 `abx init --as node --hub <HOST:PORT>` 生成 node_key"
+        );
+        return ExitCode::from(2);
+    }
     let hub_text = match require_flag_or_config(
         "abx node",
         hub,
@@ -430,10 +552,21 @@ fn cmd_node(
         Err(code) => return code,
     };
     let allowed_ports = loaded.config.allowed_target_ports();
+    let config_path = Some(loaded.paths.config_path.clone());
     let result = runtime.block_on(async move {
         let addr = abx::tunnel::resolve_socket_addr(&listen_hp.to_string()).await?;
         let hub_addr = abx::tunnel::resolve_socket_addr(&hub_text).await?;
-        abx::tunnel::run_node(addr, node_id, token, advertise, hub_addr, allowed_ports).await
+        abx::tunnel::run_node(
+            addr,
+            node_id,
+            token,
+            node_key,
+            advertise,
+            hub_addr,
+            allowed_ports,
+            config_path,
+        )
+        .await
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1007,11 +1140,12 @@ fn cmd_status(json: bool) -> ExitCode {
             report.skill.path.display()
         );
         println!(
-            "node: id={} listen={} hub={} token={}",
+            "node: id={} listen={} hub={} token={} node_key={}",
             report.node.id.as_deref().unwrap_or("-"),
             report.node.listen,
             report.node.hub.as_deref().unwrap_or("-"),
-            if report.node.has_token { "已配置" } else { "未配置" }
+            if report.node.has_token { "已配置" } else { "未配置" },
+            if report.node.has_node_key { "已配置" } else { "未配置" }
         );
     }
     ExitCode::SUCCESS

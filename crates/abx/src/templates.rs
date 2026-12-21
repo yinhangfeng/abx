@@ -71,6 +71,9 @@ listen = \"{listen}\"\n\
 # advertise = \"192.168.1.10:7940\"\n\
 # 上游 hub 地址（abx node / abw --node / abx connect 使用）\n\
 # hub = \"10.66.0.5:7940\"\n\
+# 节点私钥（abx init --as node 自动生成，用于向 hub 申请加入；可用 ABX_NODE_KEY 覆盖）\n\
+# node_key = \"自动生成\"\n\
+# 共享 token（通过 hub 审批后自动下发写入，通常无需手工填写）\n\
 # 除 remote.port 外额外允许经节点网络转发的本地目标端口（默认只允许 remote.port）\n\
 # allowed_ports = [9223]\n\
 token = \"\"\n",
@@ -95,6 +98,9 @@ pub fn merge_node_config(existing: &str, node: &NodeConfig) -> String {
     if !node.allowed_ports.is_empty() {
         let ports: Vec<String> = node.allowed_ports.iter().map(ToString::to_string).collect();
         let _ = writeln!(section, "allowed_ports = [{}]", ports.join(", "));
+    }
+    if let Some(key) = node.node_key.as_deref().filter(|v| !v.trim().is_empty()) {
+        let _ = writeln!(section, "node_key = {}", toml_string(key));
     }
     let _ = writeln!(section, "token = {}", toml_string(&node.token));
 
@@ -642,6 +648,7 @@ mod tests {
             advertise: None,
             hub: Some("10.66.0.5:7940".into()),
             token: "secret".into(),
+            node_key: Some("node-key".into()),
             allowed_ports: vec![9222, 9223],
         };
         let inserted = merge_node_config("# top\n[watch]\ninterval_ms = 7000\n", &node);

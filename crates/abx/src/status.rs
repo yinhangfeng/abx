@@ -102,6 +102,8 @@ pub struct NodeStatus {
     pub hub: Option<String>,
     /// 是否配置了共享 token（只报告布尔值，不泄露 token）。
     pub has_token: bool,
+    /// 是否已生成 `node_key`（等待审批/自动申请加入的节点身份）。
+    pub has_node_key: bool,
 }
 
 /// `abx status` 汇总结果。
@@ -196,6 +198,12 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
             listen: loaded.config.node.listen.clone(),
             hub: loaded.config.node.hub.clone(),
             has_token: !loaded.config.node.token.trim().is_empty(),
+            has_node_key: loaded
+                .config
+                .node
+                .node_key
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty()),
         },
     }
 }

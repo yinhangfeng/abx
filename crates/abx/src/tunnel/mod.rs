@@ -4,6 +4,7 @@
 //! 模块按职责拆分：`hub`（注册/发现/中继）、`node`（直连监听与控制连接维护）、`client`（发起连接与本地转发）。
 
 mod client;
+pub mod enroll;
 mod hub;
 mod node;
 #[cfg(test)]

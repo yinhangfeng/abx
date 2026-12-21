@@ -3,15 +3,17 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use abx_core::NodeMessage;
 use anyhow::{Context, Result, anyhow};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 
+use super::enroll::{self, EnrollmentDecision};
 use super::{
     AuthLimiter, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MAX_CONNECTIONS,
     RELAY_JOIN_TIMEOUT, authenticate, bridge_or_log, connect_local, log, port_allowed,
@@ -42,6 +44,8 @@ struct HubState {
     shutdown_tx: watch::Sender<bool>,
     next_conn: AtomicU64,
     next_stream: AtomicU64,
+    nodes_path: Option<PathBuf>,
+    token_path: Option<PathBuf>,
 }
 
 impl HubState {
@@ -50,6 +54,8 @@ impl HubState {
         token: String,
         self_direct: Option<String>,
         allowed_ports: Vec<u16>,
+        nodes_path: Option<PathBuf>,
+        token_path: Option<PathBuf>,
     ) -> Self {
         Self {
             hub_id,
@@ -63,12 +69,29 @@ impl HubState {
             shutdown_tx: watch::channel(false).0,
             next_conn: AtomicU64::new(1),
             next_stream: AtomicU64::new(1),
+            nodes_path,
+            token_path,
         }
     }
 
     fn alloc_stream_id(&self) -> String {
         let seq = self.next_stream.fetch_add(1, Ordering::Relaxed);
         random_stream_id(seq)
+    }
+
+    /// 读取当前有效的共享网络 token；若提供配置文件路径且其中有非空 token，优先使用文件最新值
+    /// （支持 `abx hub revoke` 轮换 token 后运行中的 hub 立即生效）。
+    fn current_token(&self) -> String {
+        if let Some(path) = self.token_path.as_deref()
+            && let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(config) = abx_core::config::Config::parse(&text)
+        {
+            let token = config.node.token.trim();
+            if !token.is_empty() {
+                return token.to_string();
+            }
+        }
+        self.token.clone()
     }
 }
 
@@ -79,12 +102,15 @@ impl HubState {
 /// # Errors
 ///
 /// token 为空、`self_advertise` 非法或监听地址绑定失败时返回错误。
+#[allow(clippy::too_many_arguments)]
 pub async fn run_hub(
     listen: SocketAddr,
     hub_id: String,
     token: String,
     self_advertise: Option<String>,
     allowed_ports: Vec<u16>,
+    nodes_path: PathBuf,
+    token_path: Option<PathBuf>,
 ) -> Result<()> {
     if token.trim().is_empty() {
         return Err(anyhow!(
@@ -102,10 +128,21 @@ pub async fn run_hub(
     if !local.ip().is_loopback() {
         log(&scope, "提示：监听非回环地址；协议为明文 TCP，请仅在可信局域网 / WireGuard 使用");
     }
-    serve_hub(listener, hub_id, token, self_advertise, allowed_ports, shutdown_signal()).await
+    serve_hub_inner(
+        listener,
+        hub_id,
+        token,
+        self_advertise,
+        allowed_ports,
+        Some(nodes_path),
+        token_path,
+        shutdown_signal(),
+    )
+    .await
 }
 
 /// 运行 hub 主循环（测试可注入 `shutdown` 与白名单）。
+#[cfg(test)]
 pub(super) async fn serve_hub<F>(
     listener: TcpListener,
     hub_id: String,
@@ -117,7 +154,54 @@ pub(super) async fn serve_hub<F>(
 where
     F: Future<Output = ()>,
 {
-    let state = Arc::new(HubState::new(hub_id, token, self_direct, allowed_ports));
+    serve_hub_inner(listener, hub_id, token, self_direct, allowed_ports, None, None, shutdown).await
+}
+
+/// 带节点审批注册表的 hub 主循环（集成测试使用）。
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn serve_hub_with_registry<F>(
+    listener: TcpListener,
+    hub_id: String,
+    token: String,
+    self_direct: Option<String>,
+    allowed_ports: Vec<u16>,
+    nodes_path: PathBuf,
+    token_path: Option<PathBuf>,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()>,
+{
+    serve_hub_inner(
+        listener,
+        hub_id,
+        token,
+        self_direct,
+        allowed_ports,
+        Some(nodes_path),
+        token_path,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_hub_inner<F>(
+    listener: TcpListener,
+    hub_id: String,
+    token: String,
+    self_direct: Option<String>,
+    allowed_ports: Vec<u16>,
+    nodes_path: Option<PathBuf>,
+    token_path: Option<PathBuf>,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()>,
+{
+    let state =
+        Arc::new(HubState::new(hub_id, token, self_direct, allowed_ports, nodes_path, token_path));
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -165,13 +249,28 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
             return;
         }
     };
+    let current_token = state.current_token();
     match first {
+        NodeMessage::Enroll { node_id, node_key, listen_port, advertise } => {
+            handle_enroll(&state, socket, peer, node_id, node_key, listen_port, advertise).await;
+        }
         NodeMessage::Register { token, node_id, listen_port, advertise } => {
-            if !authenticate(&state.auth, &state.token, peer.ip(), &token, &mut socket).await {
+            if !authenticate(&state.auth, &current_token, peer.ip(), &token, &mut socket).await {
                 return;
             }
-            if node_id.trim().is_empty() || listen_port == 0 {
-                send_error(&mut socket, "node_id 或 listen_port 无效").await;
+            if let Err(err) = enroll::validate_node_id(&node_id) {
+                send_error(&mut socket, err.to_string()).await;
+                return;
+            }
+            if listen_port == 0 {
+                send_error(&mut socket, "listen_port 无效").await;
+                return;
+            }
+            if let Some(path) = state.nodes_path.as_deref()
+                && let Err(reason) = enroll::registration_allowed(path, &node_id)
+                    .unwrap_or_else(|err| Err(err.to_string()))
+            {
+                send_error(&mut socket, reason).await;
                 return;
             }
             if let Some(addr) = advertise.as_deref().filter(|s| !s.trim().is_empty())
@@ -180,34 +279,115 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
                 send_error(&mut socket, format!("advertise 地址无效: {err}")).await;
                 return;
             }
-            handle_register(state, socket, peer, node_id, listen_port, advertise).await;
+            handle_register(state, socket, peer, node_id, listen_port, advertise, current_token)
+                .await;
         }
         NodeMessage::Lookup { token, node_id } => {
-            if !authenticate(&state.auth, &state.token, peer.ip(), &token, &mut socket).await {
+            if !authenticate(&state.auth, &current_token, peer.ip(), &token, &mut socket).await {
                 return;
             }
             handle_lookup(&state, socket, &node_id).await;
         }
         NodeMessage::RelayOpen { token, target_node, target_port } => {
-            if !authenticate(&state.auth, &state.token, peer.ip(), &token, &mut socket).await {
+            if !authenticate(&state.auth, &current_token, peer.ip(), &token, &mut socket).await {
                 return;
             }
             handle_relay_open(state, socket, target_node, target_port).await;
         }
         NodeMessage::RelayJoin { token, stream_id, node_id } => {
-            if !authenticate(&state.auth, &state.token, peer.ip(), &token, &mut socket).await {
+            if !authenticate(&state.auth, &current_token, peer.ip(), &token, &mut socket).await {
                 return;
             }
             handle_relay_join(&state, socket, &stream_id, &node_id).await;
         }
         NodeMessage::Connect { token, target_port } => {
-            if !authenticate(&state.auth, &state.token, peer.ip(), &token, &mut socket).await {
+            if !authenticate(&state.auth, &current_token, peer.ip(), &token, &mut socket).await {
                 return;
             }
             handle_connect(&state, socket, target_port).await;
         }
         _ => send_error(&mut socket, "不支持的首条消息").await,
     }
+}
+
+async fn handle_enroll(
+    state: &HubState,
+    mut socket: TcpStream,
+    peer: SocketAddr,
+    node_id: String,
+    node_key: String,
+    listen_port: u16,
+    advertise: Option<String>,
+) {
+    let Some(path) = state.nodes_path.as_deref() else {
+        let msg = NodeMessage::EnrollRejected {
+            message: "hub 未启用节点审批注册表".to_string()
+        };
+        let _ = write_message(&mut socket, &msg).await;
+        return;
+    };
+    if let Err(err) = enroll::validate_node_id(&node_id) {
+        let _ =
+            write_message(&mut socket, &NodeMessage::EnrollRejected { message: err.to_string() })
+                .await;
+        return;
+    }
+    if let Err(err) = enroll::validate_node_key(&node_key) {
+        let _ =
+            write_message(&mut socket, &NodeMessage::EnrollRejected { message: err.to_string() })
+                .await;
+        return;
+    }
+    if listen_port == 0 {
+        let _ = write_message(
+            &mut socket,
+            &NodeMessage::EnrollRejected { message: "listen_port 无效".to_string() },
+        )
+        .await;
+        return;
+    }
+    if let Some(addr) = advertise.as_deref().filter(|s| !s.trim().is_empty())
+        && let Err(err) = validate_advertise(addr)
+    {
+        let _ = write_message(
+            &mut socket,
+            &NodeMessage::EnrollRejected { message: format!("advertise 地址无效: {err}") },
+        )
+        .await;
+        return;
+    }
+    let decision = enroll::submit_enrollment(
+        path,
+        &node_id,
+        &node_key,
+        listen_port,
+        advertise.as_deref(),
+        &peer.ip().to_string(),
+    );
+    let response = match decision {
+        Ok(EnrollmentDecision::Pending) => {
+            log(
+                &format!("hub {}", state.hub_id),
+                &format!(
+                    "节点 {node_id} 申请加入，等待批准（在 hub 上执行 `abx hub approve {node_id}`）"
+                ),
+            );
+            NodeMessage::EnrollPending { node_id: node_id.clone() }
+        }
+        Ok(EnrollmentDecision::Approved) => {
+            NodeMessage::EnrollOk { node_id: node_id.clone(), token: state.current_token() }
+        }
+        Ok(EnrollmentDecision::Rejected(message)) => {
+            log(&format!("hub {}", state.hub_id), &format!("拒绝节点 {node_id} 加入: {message}"));
+            NodeMessage::EnrollRejected { message }
+        }
+        Err(err) => {
+            let message = err.to_string();
+            log(&format!("hub {}", state.hub_id), &format!("拒绝节点 {node_id} 加入: {message}"));
+            NodeMessage::EnrollRejected { message }
+        }
+    };
+    let _ = write_message(&mut socket, &response).await;
 }
 
 async fn handle_register(
@@ -217,6 +397,7 @@ async fn handle_register(
     node_id: String,
     listen_port: u16,
     advertise: Option<String>,
+    session_token: String,
 ) {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     let direct_addr = advertise
@@ -248,6 +429,8 @@ async fn handle_register(
     let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
+    let mut registry_ticker = tokio::time::interval(Duration::from_secs(5));
+    registry_ticker.tick().await;
     loop {
         tokio::select! {
             outbound = rx.recv() => {
@@ -286,6 +469,19 @@ async fn handle_register(
                     break;
                 }
                 let _ = tx.send(NodeMessage::Ping);
+            }
+            _ = registry_ticker.tick() => {
+                if let Some(path) = state.nodes_path.as_deref()
+                    && let Err(reason) = enroll::registration_allowed(path, &node_id)
+                        .unwrap_or_else(|err| Err(err.to_string()))
+                {
+                    log(&scope, &format!("节点 {node_id} 审批状态失效，断开连接: {reason}"));
+                    break;
+                }
+                if state.current_token() != session_token {
+                    log(&scope, &format!("网络 token 已轮换，断开节点 {node_id} 以重新获取"));
+                    break;
+                }
             }
             () = wait_shutdown(&mut shutdown_rx) => break,
         }

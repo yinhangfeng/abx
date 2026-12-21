@@ -150,6 +150,65 @@ pub fn home_dir() -> Result<PathBuf> {
     Err(anyhow!("无法确定用户主目录（HOME 未设置）"))
 }
 
+/// 将 hub 下发的节点网络 token 原子写回配置文件（保留其他配置段，权限 0600）。
+///
+/// # Errors
+///
+/// 读取/解析现有配置或写入失败时返回错误。
+pub fn persist_node_token(path: &Path, token: &str) -> Result<()> {
+    use crate::system::{RealSystem, System};
+    use crate::templates::{default_config_toml, merge_node_config};
+
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => default_config_toml(),
+        Err(err) => {
+            return Err(err).with_context(|| format!("读取配置文件失败: {}", path.display()));
+        }
+    };
+    let mut config =
+        Config::parse(&existing).map_err(|e| anyhow!("{e}（文件: {}）", path.display()))?;
+    config.node.token = token.to_string();
+    let merged = merge_node_config(&existing, &config.node);
+    RealSystem.write_file(path, &merged, 0o600)
+}
+
+/// 轮换配置文件中的节点网络共享 token（用于 `abx hub revoke` 立即失效被吊销节点的旧 token）。
+///
+/// 返回 `Ok(true)` 表示已生成并写回新 token；配置文件或 token 为空时返回 `Ok(false)`。
+///
+/// # Errors
+///
+/// 读取/解析配置、生成随机数或写入失败时返回错误。
+pub fn rotate_node_token(path: &Path) -> Result<bool> {
+    use crate::system::{RealSystem, System};
+    use crate::templates::merge_node_config;
+
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err).with_context(|| format!("读取配置文件失败: {}", path.display()));
+        }
+    };
+    let mut config =
+        Config::parse(&text).map_err(|e| anyhow!("{e}（文件: {}）", path.display()))?;
+    if config.node.token.trim().is_empty() {
+        return Ok(false);
+    }
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| anyhow!("生成随机 token 失败: {err}"))?;
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut token, "{byte:02x}");
+    }
+    config.node.token = token;
+    let merged = merge_node_config(&text, &config.node);
+    RealSystem.write_file(path, &merged, 0o600)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

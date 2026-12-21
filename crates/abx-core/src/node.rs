@@ -6,6 +6,34 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeMessage {
+    /// 新节点向 hub 申请加入（携带本地自动生成的节点密钥，无需预配置共享 token）。
+    Enroll {
+        /// 节点 id。
+        node_id: String,
+        /// 节点本地自动生成的密钥（仅节点与 hub 之间传输）。
+        node_key: String,
+        /// 节点监听的 TCP 端口。
+        listen_port: u16,
+        /// 节点声明的直连地址（可选）。
+        advertise: Option<String>,
+    },
+    /// 加入申请已记录，等待 hub 管理员在 hub 本机执行 `abx hub approve <node-id>`。
+    EnrollPending {
+        /// 节点 id。
+        node_id: String,
+    },
+    /// hub 管理员已批准，下发网络共享 token。
+    EnrollOk {
+        /// 节点 id。
+        node_id: String,
+        /// 下发的节点网络共享 token。
+        token: String,
+    },
+    /// 加入申请被拒绝（被吊销、id 被其他密钥占用或节点 id 非法等）。
+    EnrollRejected {
+        /// 拒绝原因。
+        message: String,
+    },
     /// 普通节点向 hub 注册并保持控制连接。
     Register {
         /// 共享令牌。

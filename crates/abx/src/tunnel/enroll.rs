@@ -1,0 +1,386 @@
+//! hub 节点审批注册表：节点本地密钥登记、管理员 approve/revoke。
+//!
+//! 注册表保存在 `<data_dir>/hub-nodes.json`（0600）。节点密钥只保存 SHA-256 摘要，
+//! 不落盘明文；真实身份校验依赖持有密钥的节点再次发起 `Enroll`。
+
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::system::{RealSystem, System};
+
+/// 单条节点记录的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnrollmentStatus {
+    /// 已申请，等待 hub 管理员批准。
+    Pending,
+    /// 已批准，可注册并获取网络 token。
+    Approved,
+    /// 已吊销，拒绝再次加入。
+    Revoked,
+}
+
+impl EnrollmentStatus {
+    /// 用于 CLI 展示的状态文本。
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+/// 一条节点注册记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRecord {
+    /// 节点 id。
+    pub node_id: String,
+    /// 节点密钥的 SHA-256 hex 摘要。
+    pub key_hash: String,
+    /// 审批状态。
+    pub status: EnrollmentStatus,
+    /// 最近一次申请时声明的直连监听端口。
+    #[serde(default)]
+    pub listen_port: u16,
+    /// 最近一次申请时声明的直连公告地址。
+    #[serde(default)]
+    pub advertise: Option<String>,
+    /// 最近一次申请的来源地址（已结合 advertise 推断）。
+    #[serde(default)]
+    pub last_addr: Option<String>,
+    /// 首次申请时间（Unix 秒）。
+    pub created_at: u64,
+    /// 最近更新时间（Unix 秒）。
+    pub updated_at: u64,
+}
+
+/// 注册表文件模型。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Registry {
+    /// 版本号，便于未来演进。
+    #[serde(default = "default_version")]
+    pub version: u32,
+    /// 节点记录列表。
+    #[serde(default)]
+    pub nodes: Vec<NodeRecord>,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+/// 一次 `Enroll` 申请的判定结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnrollmentDecision {
+    /// 已登记，等待批准。
+    Pending,
+    /// 已批准，可下发网络 token。
+    Approved,
+    /// 被拒绝（id 被其他密钥占用 / 已吊销 / 参数非法等）。
+    Rejected(String),
+}
+
+/// 计算节点密钥摘要（hex）。
+#[must_use]
+pub fn key_hash(node_key: &str) -> String {
+    let digest = Sha256::digest(node_key.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// 校验节点密钥基本格式。
+///
+/// # Errors
+///
+/// 密钥为空、过短或包含空白字符时返回错误。
+pub fn validate_node_key(node_key: &str) -> Result<()> {
+    let trimmed = node_key.trim();
+    if trimmed.len() < 32 {
+        return Err(anyhow!("节点密钥过短（至少 32 个字符）"));
+    }
+    if trimmed.len() > 512 {
+        return Err(anyhow!("节点密钥过长（最多 512 个字符）"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || !c.is_ascii_graphic()) {
+        return Err(anyhow!("节点密钥包含非法字符"));
+    }
+    Ok(())
+}
+
+/// 校验节点 id 基本格式。
+///
+/// # Errors
+///
+/// id 为空、过长或包含非 `[A-Za-z0-9._-]` 字符时返回错误。
+pub fn validate_node_id(node_id: &str) -> Result<()> {
+    if node_id.trim().is_empty() {
+        return Err(anyhow!("node_id 不能为空"));
+    }
+    if node_id.len() > 128 {
+        return Err(anyhow!("node_id 过长（最多 128 个字符）"));
+    }
+    if !node_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err(anyhow!("node_id 仅允许字母、数字与 `-_.`"));
+    }
+    Ok(())
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+struct FileLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// 进程间互斥锁：在注册表旁创建 `.lock` 文件；持有超过 30 秒视为陈旧锁自动清理。
+fn acquire_lock(path: &Path) -> Result<FileLockGuard> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建注册表目录失败: {}", parent.display()))?;
+    }
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(_) => return Ok(FileLockGuard { path: lock_path }),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = std::fs::metadata(&lock_path)
+                    && let Ok(modified) = meta.modified()
+                    && modified.elapsed().is_ok_and(|elapsed| elapsed > Duration::from_secs(30))
+                {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(anyhow!("等待节点注册表锁超时: {}", path.display()));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("创建注册表锁失败: {}", lock_path.display()));
+            }
+        }
+    }
+}
+
+/// 加载注册表；文件不存在时返回空注册表。
+///
+/// # Errors
+///
+/// 读取失败或 JSON 解析失败时返回错误。
+pub fn load(path: &Path) -> Result<Registry> {
+    let system = RealSystem;
+    let Some(text) = system.read_to_string(path)? else {
+        return Ok(Registry { version: 1, nodes: Vec::new() });
+    };
+    if text.trim().is_empty() {
+        return Ok(Registry { version: 1, nodes: Vec::new() });
+    }
+    let mut registry: Registry = serde_json::from_str(&text)
+        .with_context(|| format!("解析节点注册表失败: {}", path.display()))?;
+    if registry.version == 0 {
+        registry.version = 1;
+    }
+    Ok(registry)
+}
+
+fn save_locked(path: &Path, registry: &Registry) -> Result<()> {
+    let text = serde_json::to_string_pretty(registry)?;
+    RealSystem.write_file(path, &format!("{text}\n"), 0o600)
+}
+
+/// 在文件锁保护下读取并修改注册表，然后原子写回。
+fn mutate<T>(path: &Path, update: impl FnOnce(&mut Registry) -> Result<T>) -> Result<T> {
+    let _guard = acquire_lock(path)?;
+    let mut registry = load(path)?;
+    let out = update(&mut registry)?;
+    save_locked(path, &registry)?;
+    Ok(out)
+}
+
+/// 记录一次节点加入申请并返回判定结果。
+///
+/// 同 id 的新密钥会被拒绝；同 key 可重复申请（Pending/Approved 均幂等刷新地址）。
+///
+/// # Errors
+///
+/// 参数非法或注册表读写失败时返回错误。
+pub fn submit_enrollment(
+    path: &Path,
+    node_id: &str,
+    node_key: &str,
+    listen_port: u16,
+    advertise: Option<&str>,
+    peer: &str,
+) -> Result<EnrollmentDecision> {
+    validate_node_id(node_id)?;
+    validate_node_key(node_key)?;
+    if listen_port == 0 {
+        return Err(anyhow!("listen_port 不能为 0"));
+    }
+    let hash = key_hash(node_key);
+    let addr = advertise
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| Some(format!("{peer}:{listen_port}")));
+    let now = unix_secs();
+    mutate(path, |registry| {
+        if let Some(record) = registry.nodes.iter_mut().find(|r| r.node_id == node_id) {
+            if record.key_hash != hash {
+                return Ok(EnrollmentDecision::Rejected(format!(
+                    "节点 id `{node_id}` 已被其他节点密钥占用，请先在 hub 上执行 `abx hub revoke {node_id}` 并确认来源"
+                )));
+            }
+            record.listen_port = listen_port;
+            record.advertise = advertise.filter(|s| !s.trim().is_empty()).map(ToOwned::to_owned);
+            record.last_addr = addr;
+            record.updated_at = now;
+            return Ok(match record.status {
+                EnrollmentStatus::Pending => EnrollmentDecision::Pending,
+                EnrollmentStatus::Approved => EnrollmentDecision::Approved,
+                EnrollmentStatus::Revoked => EnrollmentDecision::Rejected(format!(
+                    "节点 `{node_id}` 已被 hub 吊销，拒绝加入"
+                )),
+            });
+        }
+        if let Some(existing) = registry.nodes.iter().find(|r| r.key_hash == hash) {
+            return Ok(EnrollmentDecision::Rejected(match existing.status {
+                EnrollmentStatus::Revoked => "该节点密钥已被 hub 吊销，拒绝重新加入".to_string(),
+                _ => format!(
+                    "该节点密钥已绑定到节点 `{}`，请恢复原 [node].id 或重新初始化生成新密钥",
+                    existing.node_id
+                ),
+            }));
+        }
+        registry.nodes.push(NodeRecord {
+            node_id: node_id.to_string(),
+            key_hash: hash,
+            status: EnrollmentStatus::Pending,
+            listen_port,
+            advertise: advertise.filter(|s| !s.trim().is_empty()).map(ToOwned::to_owned),
+            last_addr: addr,
+            created_at: now,
+            updated_at: now,
+        });
+        Ok(EnrollmentDecision::Pending)
+    })
+}
+
+/// 检查已登记节点的注册权限；未登记的节点返回 `Ok(true)` 以兼容手工 token 模式。
+///
+/// # Errors
+///
+/// 注册表读取失败时返回错误。
+pub fn registration_allowed(path: &Path, node_id: &str) -> Result<Result<(), String>> {
+    let registry = load(path)?;
+    let Some(record) = registry.nodes.iter().find(|r| r.node_id == node_id) else {
+        return Ok(Ok(()));
+    };
+    match record.status {
+        EnrollmentStatus::Approved => Ok(Ok(())),
+        EnrollmentStatus::Pending => Ok(Err(format!("节点 `{node_id}` 尚未获得 hub 管理员批准"))),
+        EnrollmentStatus::Revoked => Ok(Err(format!("节点 `{node_id}` 已被 hub 吊销"))),
+    }
+}
+
+/// 批准一个待审批节点（也支持重新批准已吊销节点）。
+///
+/// # Errors
+///
+/// 节点不存在或注册表读写失败时返回错误。
+pub fn approve_node(path: &Path, node_id: &str) -> Result<EnrollmentStatus> {
+    let now = unix_secs();
+    mutate(path, |registry| {
+        let record = registry
+            .nodes
+            .iter_mut()
+            .find(|r| r.node_id == node_id)
+            .ok_or_else(|| anyhow!("未找到等待审批的节点 `{node_id}`"))?;
+        let previous = record.status;
+        record.status = EnrollmentStatus::Approved;
+        record.updated_at = now;
+        Ok(previous)
+    })
+}
+
+/// 吊销一个节点；吊销后该节点无法再注册或重新加入。
+///
+/// # Errors
+///
+/// 节点不存在或注册表读写失败时返回错误。
+pub fn revoke_node(path: &Path, node_id: &str) -> Result<EnrollmentStatus> {
+    let now = unix_secs();
+    mutate(path, |registry| {
+        let record = registry
+            .nodes
+            .iter_mut()
+            .find(|r| r.node_id == node_id)
+            .ok_or_else(|| anyhow!("未找到节点 `{node_id}`"))?;
+        let previous = record.status;
+        record.status = EnrollmentStatus::Revoked;
+        record.updated_at = now;
+        Ok(previous)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_requires_approval_and_preserves_key_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub-nodes.json");
+        let key = "a".repeat(64);
+
+        let first = submit_enrollment(&path, "mac-1", &key, 7940, None, "10.0.0.5:5000").unwrap();
+        assert_eq!(first, EnrollmentDecision::Pending);
+
+        let other_key = "b".repeat(64);
+        let conflict =
+            submit_enrollment(&path, "mac-1", &other_key, 7940, None, "10.0.0.9:5000").unwrap();
+        assert!(matches!(conflict, EnrollmentDecision::Rejected(_)));
+
+        assert_eq!(approve_node(&path, "mac-1").unwrap(), EnrollmentStatus::Pending);
+        let approved =
+            submit_enrollment(&path, "mac-1", &key, 7940, None, "10.0.0.5:5000").unwrap();
+        assert_eq!(approved, EnrollmentDecision::Approved);
+        assert!(registration_allowed(&path, "mac-1").unwrap().is_ok());
+
+        assert_eq!(revoke_node(&path, "mac-1").unwrap(), EnrollmentStatus::Approved);
+        assert!(registration_allowed(&path, "mac-1").unwrap().is_err());
+        let revoked = submit_enrollment(&path, "mac-1", &key, 7940, None, "10.0.0.5:5000").unwrap();
+        assert!(matches!(revoked, EnrollmentDecision::Rejected(_)));
+
+        let registry = load(&path).unwrap();
+        assert_eq!(registry.nodes.len(), 1);
+        assert_ne!(registry.nodes[0].key_hash, key, "注册表不应保存明文密钥");
+    }
+
+    #[test]
+    fn validate_node_id_and_key_formats() {
+        assert!(validate_node_id("mac-1.local").is_ok());
+        assert!(validate_node_id("bad id").is_err());
+        assert!(validate_node_key(&"f".repeat(64)).is_ok());
+        assert!(validate_node_key("short").is_err());
+    }
+}

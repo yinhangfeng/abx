@@ -38,27 +38,33 @@ v0.2 增加一张始终保持连接的节点网络：每个安装同一套 `abx`
 abx init --as hub
 # 可选覆盖：--id hub-1 --token <shared-token> --listen 0.0.0.0:7940 --advertise 10.66.0.5:7940
 
-# 2) 在 Mac（或其他机器）初始化为 node，加入 hub（id 同样可省略，默认取主机名）
-abx init --as node --hub 10.66.0.5:7940 --token <shared-token>
+# 2) 在 Mac（或其他机器）初始化为 node：本地自动生成 node_key，无需手工复制 token
+abx init --as node --hub 10.66.0.5:7940
 # 可选覆盖：--id mac-1 --listen 0.0.0.0:7940 --advertise 10.66.0.1:7940
 
-# 3) 任意节点上：把远端节点的 Chrome 端口转发到本地
+# 3) 在 hub 机器上查看并批准新节点；批准后节点自动获取网络 token 并上线
+abx hub pending
+abx hub approve mac-1
+abx hub nodes          # 查看全部登记节点（pending / approved / revoked）
+
+# 4) 任意节点上：把远端节点的 Chrome 端口转发到本地
 abx connect --node mac-1 --local 127.0.0.1:9222
 abx connect --node mac-1 --remote 9222 --local 127.0.0.1:9223 --once
 
-# 4) 任意节点上的 abw 直接连任意节点的 Chrome（本地起临时转发，再展开为 --cdp <本地端口> --pin-tab）
+# 5) 任意节点上的 abw 直接连任意节点的 Chrome（本地起临时转发，再展开为 --cdp <本地端口> --pin-tab）
 abw --node mac-1 open https://example.com
 abw --node mac-1:9333 --session s1 open https://example.com
 ```
 
-- 配置在 `~/.config/abx/config.toml` 的 `[node]`：`id` / `listen` / `advertise` / `hub` / `token` / `allowed_ports`；`abx init --as hub|node` 会自动写入并安装常驻服务（macOS LaunchAgent，Linux systemd user unit `abx-hub.service` / `abx-node.service`）。
+- 配置在 `~/.config/abx/config.toml` 的 `[node]`：`id` / `listen` / `advertise` / `hub` / `node_key` / `token` / `allowed_ports`；`abx init --as hub|node` 会自动写入并安装常驻服务（macOS LaunchAgent，Linux systemd user unit `abx-hub.service` / `abx-node.service`）。
+- **免 token 审批入网**：`abx init --as node` 在本地用 CSPRNG 生成 `node_key`（不打印、不回显），node 启动后自动向 hub 发送 `Enroll` 申请；hub 把申请记入 `~/.local/share/abx/hub-nodes.json`（0600，仅保存密钥 SHA-256 摘要）并保持 `pending`。在 hub 执行 `abx hub approve <节点id>` 后，节点下次重试自动拿到网络 token 并原子写回 `[node].token`，随后正常上线；手动配置 `--token` 的旧节点继续兼容。`abx hub revoke <节点id>` 会吊销节点（拒绝重新入网/注册，在线连接 5 秒内断开）并轮换共享 token，其他已批准节点会自动用 `node_key` 重新获取新 token。
 - hub、node 的常驻命令分别是 `abx hub`、`abx node`；`--node` 的 hub/token 取 `[node].hub` / `[node].token`（可用 `ABX_NODE_HUB` / `ABX_NODE_TOKEN` 覆盖），目标端口默认 `remote.port`（9222）。
 - 默认值：`--id` 缺省取配置 `[node].id`，再缺省取净化后的主机名；hub 首次未提供 token 且 `[node].token` 为空时自动生成 32 字节随机 token 并打印一次（再次执行保留已有 token）；**hub 默认监听 `0.0.0.0:7940`**，**node 默认监听 `127.0.0.1:7940`**（只回环；跨机直连需显式 `--listen 0.0.0.0:7940` 或 `[node].listen`，即使只监听回环仍可通过 hub 中继访问 node）。`--advertise` 可省略，节点注册时缺省由 hub 使用来源 IP + 监听端口推断；监听非回环地址时启动日志会给出明文协议提醒。
 - 直连：连接方先向 hub 查询目标节点公告地址，尝试直接连接目标节点的监听端口（900ms 超时），失败则改为 hub 中继；hub 自身作为目标时同样适用。hub 会校验节点注册时自报的 `advertise` 必须是合法 `host:port`。
 - **目标端口白名单**：默认只允许转发 `remote.port`（默认 9222）；其他端口需在 `[node].allowed_ports` 显式列出（如 `allowed_ports = [9223]`），目标节点与 hub 都会校验，端口 0 永远拒绝。
 - **心跳与快速失败**：控制连接每 10s 互发 Ping/Pong，35s 无消息即判定离线（节点按 2s→30s 指数退避 + 抖动重连）；目标端口不在白名单或本机不可达会立即回传错误，不等待 15s 中继超时。
 - **`--node` 参数互斥**：不能与 `--remote` / `--cdp` / `--auto-connect` / `--pin-tab` 同时使用（退出码 2）。
-- 安全：节点控制协议与转发连接都校验共享 token（不可为空、常量时间比较）；token 只保存在 0600 配置文件，不在日志/状态中泄露；控制/数据协议为**明文 TCP，无 TLS**，仅应在可信局域网或 WireGuard 内使用。并发连接上限 256，同一 IP 60s 内鉴权失败 10 次封禁 30s。`--token` 会出现在本机进程 argv 中，注意本机多用户环境，可用配置文件 / `ABX_NODE_TOKEN`。
+- 安全：节点控制协议与转发连接都校验 node_key 审批后下发的共享 token（不可为空、常量时间比较）；`node_key` 与 token 只保存在 0600 配置文件，不打印到日志/状态/报错；审批注册表只存密钥摘要并加锁原子写；控制/数据协议为**明文 TCP，无 TLS**，仅应在可信局域网或 WireGuard 内使用。并发连接上限 256，同一 IP 60s 内鉴权失败 10 次封禁 30s。`--token` 会出现在本机进程 argv 中，注意本机多用户环境，可用配置文件 / `ABX_NODE_TOKEN`。
 - 卸载：`abx init --as hub|node` 会为旧版无 `# managed by abx` 标记的配置补上标记；`abx uninstall` 只删除带标记的配置/服务，避免 `[node].token` 残留。macOS 安装服务前会自动创建 `~/.abx` 日志目录。
 - 节点角色与 agentcookie source/sink 相互独立：同一台机器可先 `abx init --as hub|node`，再执行 `abx init --as source|sink` 叠加 cookie 同步能力。
 
@@ -123,10 +129,10 @@ npm install -g abx-cli
 abx init --as sink            # 写入 ~/.config/agentcookie/sink.yaml 与 ~/.config/systemd/user/{agentcookie-sink,abx-relay,abx-watch}.service
 ```
 
-也可以从 Mac 通过 SSH 一键完成（要求远端 Node.js >= 22 与 npm；会执行 `npm install -g abx-cli && abx init --as sink`）：
+旧版 sink 流程也可以从 Mac 通过 SSH 一键完成（要求远端 Node.js >= 22 与 npm；会执行 `npm install -g abx-cli && abx init --as sink`）。节点网络不依赖该命令，推荐各机器分别执行 `abx init --as node --hub <hub>` 并在 hub 上 `abx hub approve`：
 
 ```bash
-abx remote setup n37                 # 可先加 --dry-run 查看将要执行的命令
+abx remote setup n37                 # 旧版 sink 兼容命令；可先加 --dry-run 查看将要执行的命令
 ```
 
 `sink.yaml` 由 abx 生成（`listen.addr: 127.0.0.1:9998`、`live_cdp.enabled: false`、`skip_chrome_sqlite: true`）；`shared_secret` / 配对等字段请按 agentcookie 文档补充，重复执行 `abx init` 不会覆盖已有字段（有改动前会备份 `sink.yaml.bak.<ts>`）。
@@ -197,6 +203,7 @@ abx init [--as <source|sink|sink-only|runner|hub|node>] [--sink-url <url>]
          [--id <node-id>] [--listen <host:port>] [--advertise <host:port>]
          [--hub <host:port>] [--token <token>] [--dry-run]
 abx hub [--id <id>] [--listen <host:port>] [--advertise <host:port>] [--token <token>]
+abx hub pending | approve <node-id> | revoke <node-id> | nodes
 abx node [--id <id>] [--listen <host:port>] [--advertise <host:port>]
          [--hub <host:port>] [--token <token>]
 abx connect --node <id> [--remote <port>] [--local <host:port>] [--hub <host:port>] [--token <token>] [--once]
@@ -242,13 +249,16 @@ max = 3000
 listen = "127.0.0.1:7940"   # 跨机直连需改为 0.0.0.0:7940
 # advertise = "192.168.1.10:7940"
 # hub = "10.66.0.5:7940"
+# 节点身份密钥（abx init --as node 自动生成；用于向 hub 申请加入）
+# node_key = "..."
+# 共享 token（hub 审批后由守护进程自动写回，通常无需手工填写）
+token = ""
 # 除 remote.port 外额外允许转发的本地端口（默认只允许 remote.port / 9222）
 # allowed_ports = [9223]
-token = ""
 # 可选：agent_browser_path / state_path / sidecar_db / domain_allowlist / domain_blocklist
 ```
 
-常用环境变量：`ABX_CONFIG`、`ABX_STATE_PATH`、`ABX_SIDECAR_DB`、`ABX_AGENT_BROWSER`、`ABX_AGENTCOOKIE`、`ABX_AGENTCOOKIE_MIRROR`、`ABX_AGENTCOOKIE_ASSET`、`ABX_REMOTE_HOST`、`ABX_REMOTE_PORT`、`ABX_WATCH_INTERVAL_MS`、`ABX_RELAY_LISTEN`、`ABX_RELAY_TARGET`、`ABX_NO_COOKIE_SYNC`、`ABX_NODE_ID`、`ABX_NODE_LISTEN`、`ABX_NODE_ADVERTISE`、`ABX_NODE_HUB`、`ABX_NODE_TOKEN`、`AGENT_BROWSER_SESSION`。
+常用环境变量：`ABX_CONFIG`、`ABX_STATE_PATH`、`ABX_SIDECAR_DB`、`ABX_AGENT_BROWSER`、`ABX_AGENTCOOKIE`、`ABX_AGENTCOOKIE_MIRROR`、`ABX_AGENTCOOKIE_ASSET`、`ABX_REMOTE_HOST`、`ABX_REMOTE_PORT`、`ABX_WATCH_INTERVAL_MS`、`ABX_RELAY_LISTEN`、`ABX_RELAY_TARGET`、`ABX_NO_COOKIE_SYNC`、`ABX_NODE_ID`、`ABX_NODE_LISTEN`、`ABX_NODE_ADVERTISE`、`ABX_NODE_HUB`、`ABX_NODE_TOKEN`、`ABX_NODE_KEY`、`AGENT_BROWSER_SESSION`。
 
 ## 排错
 
@@ -259,7 +269,7 @@ token = ""
 - 登录态没同步：确认 Mac 上 LaunchAgent 已加载（`launchctl print gui/$(id -u)/com.yinhangfeng.agentcookie-source`）、n37 上 sink/relay/watch 三个 unit 为 `active`、`abx status` 中 `state`/`sidecar` 时间在更新；`abx sync --force` 与 `abx inject --all-managed --dry-run` 可手动验证链路。
 - 哪些站点无法同步：只同步 cookie，不含 localStorage / IndexedDB；DBSC 绑定会话的站点（如 Google）复制 cookie 无效；`abx skill` 安装的 `agent-browser` skill 中「abx 扩展」章节有完整说明。
 - 跳过注入的 session：`abx inject --all-managed --dry-run` / `abx watch --dry-run` 的 `skipped` 会显示 `disabled`（`--no-cookie-sync`）、`external`（`--cdp` / `--remote` / `--node`）、`unregistered`。
-- `abw --node` 连不上：先确认提示里的 hub 地址与 token（`abx status` 看 `node` 行）、目标节点已运行 `abx node` 且与本机网络可达；临时用 `abx connect --node <id> --once` 验证隧道，再检查目标 Chrome 是否开启远程调试端口。若报「目标端口不在允许转发列表」，在目标节点 `[node].allowed_ports` 中加入该端口；若日志提示心跳超时/节点离线，检查 hub 与节点间的网络与 `abx-hub` / `abx-node` 服务状态。
+- `abw --node` 连不上：先确认新节点是否还在等待审批（hub 上 `abx hub pending`，批准 `abx hub approve <id>`；节点日志应提示等待批准）、`abx status` 看 `node` 行 token 是否已配置、目标节点已运行 `abx node` 且与本机网络可达；临时用 `abx connect --node <id> --once` 验证隧道，再检查目标 Chrome 是否开启远程调试端口。若报「目标端口不在允许转发列表」，在目标节点 `[node].allowed_ports` 中加入该端口；若日志提示心跳超时/节点离线，检查 hub 与节点间的网络与 `abx-hub` / `abx-node` 服务状态。
 
 ## 本地开发
 

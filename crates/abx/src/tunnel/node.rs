@@ -2,7 +2,8 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use abx_core::NodeMessage;
@@ -18,7 +19,7 @@ use super::{
 };
 
 struct NodeState {
-    token: String,
+    token: Arc<RwLock<String>>,
     allowed_ports: Vec<u16>,
     auth: AuthLimiter,
     conn_limit: Arc<Semaphore>,
@@ -31,17 +32,21 @@ struct NodeState {
 /// # Errors
 ///
 /// token / `node_id` 为空、`advertise` 非法、监听绑定失败等返回错误。
+#[allow(clippy::too_many_arguments)]
 pub async fn run_node(
     listen: SocketAddr,
     node_id: String,
     token: String,
+    node_key: Option<String>,
     advertise: Option<String>,
     hub: SocketAddr,
     allowed_ports: Vec<u16>,
+    config_path: Option<PathBuf>,
 ) -> Result<()> {
-    if token.trim().is_empty() {
+    let has_key = node_key.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if token.trim().is_empty() && !has_key {
         return Err(anyhow!(
-            "节点网络 token 不能为空（配置 [node].token 或环境变量 ABX_NODE_TOKEN）"
+            "缺少节点网络凭据：请重新执行 `abx init --as node --hub <HOST:PORT>` 生成 node_key，或手工配置 [node].token"
         ));
     }
     if node_id.trim().is_empty() {
@@ -59,10 +64,22 @@ pub async fn run_node(
         log(&scope, "提示：监听非回环地址；协议为明文 TCP，请仅在可信局域网 / WireGuard 使用");
     }
     let shutdown = shutdown_signal();
-    serve_node(listener, node_id, token, advertise, hub, allowed_ports, shutdown).await
+    serve_node_with_identity(
+        listener,
+        node_id,
+        token,
+        node_key,
+        advertise,
+        hub,
+        allowed_ports,
+        config_path,
+        shutdown,
+    )
+    .await
 }
 
 /// 运行 node 主循环（测试可注入 `shutdown`、hub 地址与白名单）。
+#[cfg(test)]
 pub(super) async fn serve_node<F>(
     listener: TcpListener,
     node_id: String,
@@ -75,9 +92,39 @@ pub(super) async fn serve_node<F>(
 where
     F: Future<Output = ()>,
 {
+    serve_node_with_identity(
+        listener,
+        node_id,
+        token,
+        None,
+        advertise,
+        hub,
+        allowed_ports,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn serve_node_with_identity<F>(
+    listener: TcpListener,
+    node_id: String,
+    token: String,
+    node_key: Option<String>,
+    advertise: Option<String>,
+    hub: SocketAddr,
+    allowed_ports: Vec<u16>,
+    config_path: Option<PathBuf>,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()>,
+{
     let listen_port = listener.local_addr().context("获取监听地址失败")?.port();
+    let token_state = Arc::new(RwLock::new(token));
     let state = Arc::new(NodeState {
-        token: token.clone(),
+        token: Arc::clone(&token_state),
         allowed_ports: allowed_ports.clone(),
         auth: AuthLimiter::new(),
         conn_limit: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
@@ -92,11 +139,13 @@ where
             maintain_hub_connection(
                 hub,
                 node_id,
-                token,
+                node_key.filter(|s| !s.trim().is_empty()),
+                token_state,
                 listen_port,
                 advertise,
                 allowed_ports,
                 relay_limit,
+                config_path,
             )
             .await;
         })
@@ -146,7 +195,8 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
     };
     match first {
         NodeMessage::Connect { token, target_port } => {
-            if !authenticate(&state.auth, &state.token, peer.ip(), &token, &mut socket).await {
+            let expected = state.token.read().map(|v| v.clone()).unwrap_or_default();
+            if !authenticate(&state.auth, &expected, peer.ip(), &token, &mut socket).await {
                 return;
             }
             if target_port == 0 {
@@ -177,32 +227,93 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn maintain_hub_connection(
     hub_addr: SocketAddr,
     node_id: String,
-    token: String,
+    node_key: Option<String>,
+    token_state: Arc<RwLock<String>>,
     listen_port: u16,
     advertise: Option<String>,
     allowed_ports: Vec<u16>,
     relay_limit: Arc<Semaphore>,
+    config_path: Option<PathBuf>,
 ) {
     let scope = format!("node {node_id}");
     let mut backoff = RECONNECT_MIN;
     loop {
         let started = Instant::now();
-        match hub_session(
-            hub_addr,
-            &node_id,
-            &token,
-            listen_port,
-            advertise.clone(),
-            allowed_ports.clone(),
-            Arc::clone(&relay_limit),
-        )
-        .await
-        {
+        let current = token_state.read().map(|v| v.clone()).unwrap_or_default();
+        let outcome = if current.trim().is_empty() {
+            match enroll_with_hub(
+                hub_addr,
+                &node_id,
+                node_key.as_deref().unwrap_or_default(),
+                listen_port,
+                advertise.clone(),
+            )
+            .await
+            {
+                Ok(token) => {
+                    if let Some(path) = config_path.as_deref()
+                        && let Err(err) = crate::config::persist_node_token(path, &token)
+                    {
+                        log(&scope, &format!("保存节点 token 失败: {err:#}"));
+                    }
+                    if let Ok(mut guard) = token_state.write() {
+                        (*guard).clone_from(&token);
+                    }
+                    log(&scope, &format!("hub 已批准加入，已获取节点网络 token（节点 {node_id}）"));
+                    hub_session(
+                        hub_addr,
+                        &node_id,
+                        &token,
+                        listen_port,
+                        advertise.clone(),
+                        allowed_ports.clone(),
+                        Arc::clone(&relay_limit),
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            hub_session(
+                hub_addr,
+                &node_id,
+                &current,
+                listen_port,
+                advertise.clone(),
+                allowed_ports.clone(),
+                Arc::clone(&relay_limit),
+            )
+            .await
+        };
+        let mut retry_now = false;
+        match outcome {
             Ok(()) => log(&scope, "hub 控制连接已结束，准备重连"),
-            Err(err) => log(&scope, &format!("hub 连接失败: {err:#}")),
+            Err(err) => {
+                let message = format!("{err:#}");
+                log(&scope, &format!("hub 连接失败: {message}"));
+                // 网络 token 被轮换（例如 hub 吊销了其他节点）时，已批准节点用 node_key 自动重新获取。
+                if node_key.is_some() && message.contains("token 无效") {
+                    if let Some(path) = config_path.as_deref()
+                        && let Err(persist_err) = crate::config::persist_node_token(path, "")
+                    {
+                        log(&scope, &format!("清空旧节点 token 失败: {persist_err:#}"));
+                    }
+                    if let Ok(mut guard) = token_state.write() {
+                        guard.clear();
+                    }
+                    log(&scope, "网络 token 已失效，准备用 node_key 自动重新申请");
+                    backoff = RECONNECT_MIN;
+                    retry_now = true;
+                }
+            }
+        }
+        if retry_now {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
         }
         if started.elapsed() >= Duration::from_secs(10) {
             backoff = RECONNECT_MIN;
@@ -212,6 +323,45 @@ async fn maintain_hub_connection(
             .map_or(0, |d| u64::from(d.subsec_millis() % 500));
         tokio::time::sleep(backoff + Duration::from_millis(jitter_ms)).await;
         backoff = (backoff * 2).min(RECONNECT_MAX);
+    }
+}
+
+async fn enroll_with_hub(
+    hub_addr: SocketAddr,
+    node_id: &str,
+    node_key: &str,
+    listen_port: u16,
+    advertise: Option<String>,
+) -> Result<String> {
+    let mut socket = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr))
+        .await
+        .context("连接 hub 超时")?
+        .with_context(|| format!("连接 hub {hub_addr} 失败"))?;
+    write_message(
+        &mut socket,
+        &NodeMessage::Enroll {
+            node_id: node_id.to_string(),
+            node_key: node_key.to_string(),
+            listen_port,
+            advertise,
+        },
+    )
+    .await?;
+    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut socket))
+        .await
+        .context("等待 hub 审批结果超时")?
+        .context("读取 hub 审批结果失败")?;
+    match response {
+        Some(NodeMessage::EnrollOk { token, .. }) if !token.trim().is_empty() => Ok(token),
+        Some(NodeMessage::EnrollPending { .. }) => Err(anyhow!(
+            "节点 `{node_id}` 等待 hub 管理员批准（在 hub 机器执行 `abx hub approve {node_id}`）"
+        )),
+        Some(NodeMessage::EnrollRejected { message }) => {
+            Err(anyhow!("hub 拒绝节点加入: {message}"))
+        }
+        Some(NodeMessage::Error { message }) => Err(anyhow!("hub 拒绝节点加入: {message}")),
+        Some(other) => Err(anyhow!("hub 返回了意外消息: {other:?}")),
+        None => Err(anyhow!("hub 在审批后关闭了连接")),
     }
 }
 

@@ -136,8 +136,10 @@ pub struct NodeConfig {
     pub advertise: Option<String>,
     /// 上游 hub 地址（`abx node` 使用；`abx hub` 忽略）。
     pub hub: Option<String>,
-    /// 节点网络共享令牌。
+    /// 节点网络共享令牌（由 hub 审批后自动下发；手工模式也可显式配置）。
     pub token: String,
+    /// 本机节点私钥（首次 `abx init --as node` 自动生成，用于向 hub 申请加入与身份校验）。
+    pub node_key: Option<String>,
     /// 除 `remote.port` 外额外允许经节点网络转发的目标端口（默认仅允许 `remote.port`）。
     pub allowed_ports: Vec<u16>,
 }
@@ -150,6 +152,7 @@ impl Default for NodeConfig {
             advertise: None,
             hub: None,
             token: String::new(),
+            node_key: None,
             allowed_ports: Vec::new(),
         }
     }
@@ -234,6 +237,9 @@ impl Config {
         }
         if let Some(v) = lookup("ABX_NODE_TOKEN") {
             self.node.token = v;
+        }
+        if let Some(v) = lookup("ABX_NODE_KEY") {
+            self.node.node_key = Some(v);
         }
         Ok(())
     }

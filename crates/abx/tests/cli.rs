@@ -33,6 +33,7 @@ fn abx(home: &Path) -> Command {
         "ABX_NODE_ADVERTISE",
         "ABX_NODE_HUB",
         "ABX_NODE_TOKEN",
+        "ABX_NODE_KEY",
     ] {
         cmd.env_remove(key);
     }
@@ -1083,4 +1084,45 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     drop(node);
     drop(hub);
     drop(echo_thread);
+}
+
+#[test]
+fn hub_cli_lists_and_approves_registered_nodes() {
+    let home = tempfile::tempdir().unwrap();
+    let nodes_path = home.path().join(".local/share/abx/hub-nodes.json");
+    fs::create_dir_all(nodes_path.parent().unwrap()).unwrap();
+    fs::write(
+        &nodes_path,
+        serde_json::json!({
+            "version": 1,
+            "nodes": [{
+                "node_id": "mac-1",
+                "key_hash": "abc",
+                "status": "pending",
+                "listen_port": 7940,
+                "last_addr": "10.0.0.8:7940",
+                "created_at": 1,
+                "updated_at": 1
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let pending = abx(home.path()).args(["hub", "pending"]).output().unwrap();
+    assert!(pending.status.success(), "{}", String::from_utf8_lossy(&pending.stderr));
+    let text = String::from_utf8_lossy(&pending.stdout);
+    assert!(text.contains("mac-1") && text.contains("10.0.0.8:7940"), "{text}");
+
+    let approve = abx(home.path()).args(["hub", "approve", "mac-1"]).output().unwrap();
+    assert!(approve.status.success(), "{}", String::from_utf8_lossy(&approve.stderr));
+    let nodes = abx(home.path()).args(["hub", "nodes"]).output().unwrap();
+    let text = String::from_utf8_lossy(&nodes.stdout);
+    assert!(text.contains("mac-1") && text.contains("approved"), "{text}");
+
+    let revoke = abx(home.path()).args(["hub", "revoke", "mac-1"]).output().unwrap();
+    assert!(revoke.status.success(), "{}", String::from_utf8_lossy(&revoke.stderr));
+    let nodes = abx(home.path()).args(["hub", "nodes"]).output().unwrap();
+    let text = String::from_utf8_lossy(&nodes.stdout);
+    assert!(text.contains("revoked"), "{text}");
 }

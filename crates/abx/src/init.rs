@@ -296,7 +296,10 @@ fn resolve_node_token(
         return Ok(token);
     }
     if !is_hub {
-        return Err(anyhow!("init --as node 需要 --token（或配置 [node].token）"));
+        if dry_run {
+            summary.action("node 使用 node_key 自动向 hub 申请加入，无需手工提供 token");
+        }
+        return Ok(String::new());
     }
     if dry_run {
         summary.action("未指定 --token，将自动生成 32 字节随机共享 token");
@@ -305,6 +308,27 @@ fn resolve_node_token(
     let token = generate_node_token()?;
     summary.action(format!("已自动生成共享 token: {token}"));
     Ok(token)
+}
+
+fn resolve_node_key(
+    current: &abx_core::config::NodeConfig,
+    is_hub: bool,
+    dry_run: bool,
+    summary: &mut InitSummary,
+) -> Result<Option<String>> {
+    if is_hub {
+        return Ok(None);
+    }
+    if let Some(key) = current.node_key.clone().filter(|v| !v.trim().is_empty()) {
+        return Ok(Some(key));
+    }
+    if dry_run {
+        summary.action("将自动生成节点密钥 node_key（用于向 hub 申请加入）");
+        return Ok(None);
+    }
+    let key = generate_node_token()?;
+    summary.action("已自动生成节点密钥 node_key（用于向 hub 申请加入）");
+    Ok(Some(key))
 }
 
 fn resolve_node_listen(
@@ -351,6 +375,7 @@ fn init_node_network(
     let current = &loaded.config.node;
     let id = resolve_node_id(opts, current, is_hub, sys, summary);
     let token = resolve_node_token(opts, current, is_hub, dry_run, summary)?;
+    let node_key = resolve_node_key(current, is_hub, dry_run, summary)?;
     let listen = resolve_node_listen(opts, current, is_hub);
     abx_core::parse_host_port(&listen)
         .map_err(|err| anyhow!("无效的 --listen 地址 `{listen}`：{err}"))?;
@@ -379,6 +404,7 @@ fn init_node_network(
         advertise,
         hub,
         token: token.trim().to_string(),
+        node_key,
         allowed_ports: current.allowed_ports.clone(),
     };
     summary.action(format!(
@@ -416,7 +442,7 @@ fn init_node_network(
     install_abw_and_skill(loaded, home, sys, dry_run, summary)?;
     if is_hub {
         summary.action(format!(
-            "其他节点加入: abx init --as node --hub {} --token <shared-token>",
+            "其他节点加入: abx init --as node --hub {}（随后在本机执行 abx hub approve <节点id>）",
             node_join_hint(&node_cfg)
         ));
     }
@@ -1465,6 +1491,7 @@ mod tests {
         assert_eq!(config.node.id.as_deref(), Some("mac-1"));
         assert_eq!(config.node.hub.as_deref(), Some("10.66.0.5:7940"));
         assert_eq!(config.node.token, "secret");
+        assert_eq!(config.node.node_key.as_deref().map(str::len), Some(64));
         let unit = sys.get(&home.path().join(".config/systemd/user/abx-node.service")).unwrap();
         assert!(unit.contains("ExecStart="), "{unit}");
         assert!(unit.contains(" node\n"), "{unit}");
@@ -1576,25 +1603,22 @@ mod tests {
     }
 
     #[test]
-    fn init_node_uses_hostname_id_and_loopback_listen_but_still_requires_token() {
+    fn init_node_uses_hostname_id_and_generates_node_key_without_token() {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
         let sys = FakeSys { hostname: Some("my-mac".into()), ..FakeSys::default() };
-        let missing_token = InitOptions {
-            role: Some("node".into()),
-            hub: Some("10.66.0.5:7940".into()),
-            ..InitOptions::default()
-        };
-        assert!(run_init_with(&loaded, &missing_token, &sys, &CurlDownloader, &|_| None).is_err());
         let opts = InitOptions {
             role: Some("node".into()),
             hub: Some("10.66.0.5:7940".into()),
-            token: Some("secret".into()),
             ..InitOptions::default()
         };
         run_init_with(&loaded, &opts, &sys, &CurlDownloader, &|_| None).unwrap();
         let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
         assert_eq!(config.node.id.as_deref(), Some("my-mac"));
         assert_eq!(config.node.listen, "127.0.0.1:7940");
+        assert!(config.node.token.is_empty(), "新节点不应要求手工 token");
+        let key = config.node.node_key.as_deref().unwrap_or_default();
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }

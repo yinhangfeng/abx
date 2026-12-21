@@ -53,6 +53,12 @@ impl Paths {
     pub fn bin_dir(&self) -> PathBuf {
         self.data_dir.join("bin")
     }
+
+    /// hub 节点审批注册表路径：`<data_dir>/hub-nodes.json`。
+    #[must_use]
+    pub fn hub_nodes_path(&self) -> PathBuf {
+        self.data_dir.join("hub-nodes.json")
+    }
 }
 
 /// 展开路径开头的 `~` 为给定主目录。
@@ -84,6 +90,10 @@ mod tests {
         assert_eq!(paths.sidecar_db, PathBuf::from("/home/tester/.agentcookie/cookies-plain.db"));
         assert_eq!(paths.registry_path(), PathBuf::from("/home/tester/.cache/abx/sessions.json"));
         assert_eq!(paths.bin_dir(), PathBuf::from("/home/tester/.local/share/abx/bin"));
+        assert_eq!(
+            paths.hub_nodes_path(),
+            PathBuf::from("/home/tester/.local/share/abx/hub-nodes.json")
+        );
     }
 
     #[test]

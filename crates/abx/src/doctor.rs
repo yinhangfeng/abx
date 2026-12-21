@@ -313,8 +313,14 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
         );
         return;
     }
-    if node.token.trim().is_empty() {
-        report.push("node", CheckStatus::Warn, "节点网络缺少 [node].token");
+    let has_token = !node.token.trim().is_empty();
+    let has_node_key = node.node_key.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if !has_token && !has_node_key {
+        report.push(
+            "node",
+            CheckStatus::Warn,
+            "节点网络缺少凭据（请执行 abx init --as node 自动生成 node_key，或配置 [node].token）",
+        );
         return;
     }
     if has_id && !has_hub {
@@ -340,10 +346,12 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
         "node",
         CheckStatus::Ok,
         format!(
-            "id={} listen={} hub={}",
+            "id={} listen={} hub={} token={} node_key={}",
             node.id.as_deref().unwrap_or("-"),
             node.listen,
-            node.hub.as_deref().unwrap_or("-（hub 自身）")
+            node.hub.as_deref().unwrap_or("-（hub 自身）"),
+            if has_token { "已配置" } else { "未配置" },
+            if has_node_key { "已配置" } else { "未配置" }
         ),
     );
 }
