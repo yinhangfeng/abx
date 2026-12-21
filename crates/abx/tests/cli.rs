@@ -701,6 +701,49 @@ fn agentcookie_proxy_passes_arguments_and_exit_code() {
 }
 
 #[test]
+fn skill_show_prints_full_content_without_installing() {
+    let home = tempfile::tempdir().unwrap();
+    let skill = home.path().join(".agents/skills/agent-browser/SKILL.md");
+    let out = abx(home.path()).args(["skill", "show"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("---\nname: agent-browser\n"), "{stdout}");
+    assert!(stdout.contains("abw open https://example.com"), "{stdout}");
+    assert!(stdout.contains("## abx 扩展"), "{stdout}");
+    assert!(stdout.contains("abx init --as hub"), "{stdout}");
+    assert!(stdout.contains("abx hub approve"), "{stdout}");
+    assert!(!skill.exists(), "show 不应安装 skill");
+
+    let help = abx(home.path()).args(["--help"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("abx skill show"));
+    let skill_help = abx(home.path()).args(["skill", "--help"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&skill_help.stdout).contains("show"));
+}
+
+#[test]
+fn skill_show_json_and_custom_name() {
+    let home = tempfile::tempdir().unwrap();
+    let out =
+        abx(home.path()).args(["skill", "show", "--name", "my-abw", "--json"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["data"]["name"], "my-abw");
+    assert_eq!(value["data"]["source"], "builtin");
+    assert_eq!(
+        value["data"]["path"],
+        serde_json::json!(home.path().join(".agents/skills/my-abw/SKILL.md"))
+    );
+    assert!(value["data"]["content"].as_str().unwrap().starts_with("---\nname: my-abw\n"));
+
+    let bad =
+        abx(home.path()).args(["skill", "show", "--name", "../bad", "--json"]).output().unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    let err: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(err["ok"], false);
+}
+
+#[test]
 fn skill_install_dry_run_then_force_backup_and_uninstall_restore() {
     let home = tempfile::tempdir().unwrap();
     let skill = home.path().join(".agents/skills/agent-browser/SKILL.md");

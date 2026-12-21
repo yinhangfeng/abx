@@ -1,8 +1,9 @@
-//! `abx skill install|uninstall`：把官方 agent-browser skill 改版为 `abw` 并追加「abx 扩展」章节。
+//! `abx skill show|install|uninstall`：查看/安装/卸载改版为 `abw` 并追加「abx 扩展」章节的官方 agent-browser skill。
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
+use serde::Serialize;
 
 use crate::agent_browser::AgentBrowser;
 use crate::config::LoadedConfig;
@@ -61,6 +62,20 @@ pub struct SkillOutcome {
     pub dry_run: bool,
 }
 
+/// 查看内置/将安装 skill 内容的结果（不写文件）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillShowOutcome {
+    /// skill 名（目录名）。
+    pub name: String,
+    /// 安装路径（`~/.agents/skills/<name>/SKILL.md`）。
+    pub path: PathBuf,
+    /// 内容来源：`"agent-browser"`（已安装包自带的 stub）或 `"builtin"`（内置副本）。
+    pub source: String,
+    /// 完整 SKILL.md 内容。
+    pub content: String,
+}
+
 /// skill 安装选项。
 #[derive(Debug, Clone, Default)]
 pub struct SkillInstallOptions {
@@ -89,7 +104,8 @@ fn rewrite_frontmatter_name(text: &str, skill_name: &str) -> String {
     let Some(end) = rest.find("\n---") else {
         return format!("---\nname: {skill_name}\n---\n\n{text}");
     };
-    let (front, body) = rest.split_at(end);
+    let (front, after) = rest.split_at(end);
+    let body = after.strip_prefix("\n---").unwrap_or(after);
     let mut lines: Vec<String> = front.lines().map(str::to_string).collect();
     let mut replaced = false;
     for line in &mut lines {
@@ -144,13 +160,18 @@ pub fn extension_section() -> &'static str {
 - 手动注入一次：`abx inject --session <name>`、`abx inject --cdp <url>`、`abx inject --all-managed`；
   加 `--dry-run`（`abx watch --dry-run`）只列出将注入的 session 与跳过原因，不发 CDP。
 
-### 远程 Chrome 与节点网络
+### 首次接入与节点网络
 
-- 各机器执行一次 `abx init --as hub` 或 `abx init --as node --hub <hub-addr>`；普通节点自动生成 `node_key`
-  向 hub 申请加入，在 hub 上执行 `abx hub approve <节点id>` 后自动上线，无需手工分发 token。
+- 固定地址机器（通常 Linux 服务器）初始化 hub：`abx init --as hub`。默认监听 `0.0.0.0:7940`，并默认启用
+  cookie sink（`127.0.0.1:9998`）；跨机访问需放行 TCP 7940（协议为明文，仅用于可信局域网 / WireGuard）。
+- 其他机器初始化为 node：`abx init --as node --hub <hub-host:7940>`。节点自动生成 `node_key` 并等待审批；
+  在 hub 上执行 `abx hub pending` 查看申请，再执行 `abx hub approve <节点id>`，节点会自动拿到 token 上线
+  （无需手工复制 token 或 shared_secret）。Linux node 默认 cookie sink，macOS node 默认 cookie source。
+- 查看状态与排错：`abx hub nodes`、`abx status`、`abx doctor`（均支持 `--json`）。
 - 连接另一台机器的 Chrome：`abw --node <节点id[:port]> open https://example.com`，展开为本地转发 +
   `--cdp <本地端口> --pin-tab`；目标 Chrome 需先打开 `chrome://inspect/#remote-debugging` 并开启
-  「Allow remote debugging」（端口缺省取配置 `remote.port` / 9222）。
+  「Allow remote debugging」（端口缺省取配置 `remote.port` / 9222）。也可用
+  `abx connect --node <节点id> --local 127.0.0.1:9222` 手动建立端口转发。
 - 本机 Chrome：`abw --remote open https://example.com` 展开为 `--cdp 9222 --pin-tab`。
 
 ### 排错
@@ -205,6 +226,28 @@ pub fn find_official_stub(loaded: &LoadedConfig) -> Option<String> {
         }
     }
     None
+}
+
+/// 返回 `abx skill install` 将写入的完整 skill 内容（只读，不创建/修改文件）。
+///
+/// 优先使用已安装 agent-browser 包自带的 `skills/agent-browser/SKILL.md`，否则使用内置 stub；
+/// 再统一改名为 `abw` 并追加「abx 扩展」章节，保证与安装结果一致且随 CLI 版本更新。
+///
+/// # Errors
+///
+/// skill 名非法时返回错误。
+pub fn show(loaded: &LoadedConfig, name: Option<&str>) -> Result<SkillShowOutcome> {
+    let name = name.unwrap_or(DEFAULT_SKILL_NAME).to_string();
+    validate_skill_name(&name)?;
+    let official = find_official_stub(loaded);
+    let source = if official.is_some() { "agent-browser" } else { "builtin" };
+    let content = transform_skill(official.as_deref().unwrap_or(BUILTIN_STUB), &name);
+    Ok(SkillShowOutcome {
+        path: skill_file_path(loaded, &name),
+        name,
+        source: source.to_string(),
+        content,
+    })
 }
 
 /// 安装 skill：读取官方 stub（或内置副本）→ 改版 → 备份旧文件（若有）→ 写入。
@@ -326,6 +369,7 @@ mod tests {
         let stub = "---\nname: agent-browser\ndescription: test\nallowed-tools: Bash(agent-browser:*)\n---\n\n# agent-browser\n\nrun `agent-browser open https://x` and `agent-browser skills get core`\n";
         let out = transform_skill(stub, "agent-browser");
         assert!(out.starts_with("---\nname: agent-browser\n"));
+        assert!(!out.contains("---\n---"), "frontmatter 不应出现重复结束线：{out}");
         assert!(out.contains("allowed-tools: Bash(abw:*)"));
         assert!(out.contains("run `abw open https://x`"));
         assert!(out.contains("abw skills get core"));
@@ -466,6 +510,27 @@ mod tests {
             rules: abx_core::config::DomainRules::default(),
             max_cookies: 3000,
         }
+    }
+
+    #[test]
+    fn show_returns_transformed_content_without_writing() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let out = show(&loaded, None).unwrap();
+        assert_eq!(out.name, "agent-browser");
+        assert_eq!(out.source, "builtin");
+        assert_eq!(out.path, skill_file_path(&loaded, "agent-browser"));
+        assert!(out.content.starts_with("---\nname: agent-browser\n"));
+        assert!(out.content.contains("abw skills get core"));
+        assert!(out.content.contains("abx init --as hub"));
+        assert!(out.content.contains("abx hub approve"));
+        assert!(out.content.contains(EXTENSION_HEADING));
+        assert!(!out.path.exists(), "show 不应写文件");
+
+        let custom = show(&loaded, Some("my-abw")).unwrap();
+        assert_eq!(custom.name, "my-abw");
+        assert!(custom.content.starts_with("---\nname: my-abw\n"));
+        assert!(show(&loaded, Some("../bad")).is_err());
     }
 
     #[test]

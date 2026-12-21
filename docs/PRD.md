@@ -173,6 +173,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 ### F9 全局 skill 安装（`abx skill`）
 
+- `abx skill show [--name <skill-name>] [--json]`：只读输出 `install` 将写入的完整 `SKILL.md`（含「abx 扩展」），不落盘；优先使用已安装 agent-browser 包自带 stub，否则用内置副本。`--json` 输出 `{ ok, data: { name, path, source, content } }`。
 - `abx skill install [--name <skill-name>] [--force]`：
   - 默认 `--name agent-browser`，目标 `~/.agents/skills/<name>/SKILL.md`，**覆盖**已存在的同名官方 skill。
   - 内容 = 官方 agent-browser skill（discovery stub）改版：
@@ -226,6 +227,7 @@ abx sync [--force] [--json]
 abx watch [--interval <ms>] [--dry-run] [--json]
 abx inject --session <name> | --cdp <url> | --all-managed [--no-sync] [--dry-run] [--json]
 abx agentcookie <args...>
+abx skill show [--name <name>] [--json]
 abx skill install [--name <name>] [--force] [--dry-run]
 abx skill uninstall [--name <name>] [--dry-run]
 abx hub [--id <id>] [--listen <host:port>] [--advertise <host:port>]

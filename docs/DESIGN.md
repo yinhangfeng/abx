@@ -108,7 +108,7 @@ abx 生成的文件带 `# managed by abx`（plist 用 `<!-- managed by abx -->`�
 
 ### 3.10 skill
 
-`abx skill install` 优先读取已安装 agent-browser 包中的 `skills/agent-browser/SKILL.md`，否则用内置 stub；一次性把 `agent-browser` 替换为 `abw`，frontmatter `name` 改为 skill 名，追加中文「## abx 扩展」章节（默认同步与关闭、`session id --scope worktree` 规范、不应同步的场景、watch/inject、节点网络 `abw --node` / 本机 `abw --remote`、doctor/status 排错、仅 cookie/DBSC/localStorage 局限）。`--force` 覆盖前备份，`--dry-run` 不落盘；`uninstall` 恢复最新备份或删除。
+`abx skill show` 与 `abx skill install` 共用同一份内容生成逻辑：优先读取已安装 agent-browser 包中的 `skills/agent-browser/SKILL.md`，否则用内置 stub；**show 只输出不落盘**（`--json` 附 `name/path/source/content`），供 agent 在未安装 skill 时通过 CLI 获取与当前版本匹配的完整操作说明；install 才写入文件。一次性把 `agent-browser` 替换为 `abw`，frontmatter `name` 改为 skill 名，追加中文「## abx 扩展」章节（默认同步与关闭、`session id --scope worktree` 规范、不应同步的场景、watch/inject、节点网络 `abw --node` / 本机 `abw --remote`、doctor/status 排错、仅 cookie/DBSC/localStorage 局限）。`--force` 覆盖前备份，`--dry-run` 不落盘；`uninstall` 恢复最新备份或删除。
 
 ### 3.11 诊断与状态
 

@@ -17,7 +17,13 @@ use clap::{CommandFactory, Parser, Subcommand};
 
 /// abx — sync Chrome logins to remote agent browsers (agentcookie + agent-browser kit).
 #[derive(Debug, Parser)]
-#[command(name = "abx", version, about, propagate_version = true)]
+#[command(
+    name = "abx",
+    version,
+    about,
+    propagate_version = true,
+    after_help = "获取 agent 操作说明：abx skill show（只读输出完整 SKILL.md）"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -178,7 +184,7 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// 安装/卸载全局 agent-browser 改版 skill。
+    /// 查看/安装/卸载全局 agent-browser 改版 skill（`abx skill show` 输出完整说明）。
     Skill {
         #[command(subcommand)]
         command: SkillCommand,
@@ -200,6 +206,15 @@ enum Command {
 /// `abx skill` 子命令。
 #[derive(Debug, Subcommand)]
 enum SkillCommand {
+    /// 输出将安装的完整 SKILL.md 内容（不写文件，供 agent 直接读取）。
+    Show {
+        /// skill 目录名（默认 agent-browser）。
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// 输出 JSON envelope（含 name / path / source / content）。
+        #[arg(long)]
+        json: bool,
+    },
     /// 安装改版 skill（默认覆盖 ~/.agents/skills/agent-browser）。
     Install {
         /// skill 目录名（默认 agent-browser）。
@@ -867,6 +882,18 @@ fn cmd_skill(command: SkillCommand) -> ExitCode {
         Err(err) => return report_error(false, &err),
     };
     match command {
+        SkillCommand::Show { name, json } => match abx::skill::show(&loaded, name.as_deref()) {
+            Ok(outcome) => {
+                if json {
+                    let envelope = serde_json::json!({ "ok": true, "data": outcome });
+                    println!("{envelope}");
+                } else {
+                    print!("{}", outcome.content);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => report_error(json, &err),
+        },
         SkillCommand::Install { name, force, dry_run } => {
             let opts = abx::skill::SkillInstallOptions { name: name.clone(), force, dry_run };
             match abx::skill::install(&loaded, &opts, None, &abx::system::RealSystem) {
