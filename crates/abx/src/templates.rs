@@ -175,65 +175,154 @@ pub fn agentcookie_shared_secret(network_token: &str) -> String {
     crate::agentcookie::sha256_hex(&input)
 }
 
-/// 将 YAML 中 `security.shared_secret` 设置为 `secret`，保留其余字段与注释。
-fn set_yaml_shared_secret(content: &str, secret: &str) -> (String, bool) {
-    let new_line = format!("  shared_secret: \"{}\"", yaml_escape(secret));
-    let lines: Vec<&str> = content.split_inclusive('\n').collect();
-    if let Some(sec_idx) = lines.iter().position(|line| line.trim() == "security:") {
-        let end = lines
-            .iter()
-            .enumerate()
-            .skip(sec_idx + 1)
-            .find(|(_, line)| {
-                let trimmed = line.trim();
-                !trimmed.is_empty() && !trimmed.starts_with('#') && !line.starts_with(' ')
-            })
-            .map_or(lines.len(), |(idx, _)| idx);
-        if let Some(idx) =
-            (sec_idx + 1..end).find(|&idx| lines[idx].trim_start().starts_with("shared_secret:"))
-        {
-            let mut out = String::new();
-            for (line_idx, line) in lines.iter().enumerate() {
-                if line_idx == idx {
-                    out.push_str(&new_line);
-                    if line.ends_with('\n') {
-                        out.push('\n');
-                    }
-                } else {
-                    out.push_str(line);
-                }
+fn yaml_leading_indent(line: &str) -> &str {
+    let end = line.find(|c: char| c != ' ' && c != '\t').unwrap_or(line.len());
+    &line[..end]
+}
+
+fn yaml_blank_or_comment(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    trimmed.is_empty() || trimmed.starts_with('#')
+}
+
+/// 解析顶层 YAML key（只接受列首非空白、`key:` 或 `key: value` 的行）。
+fn yaml_top_key(line: &str) -> Option<&str> {
+    if yaml_blank_or_comment(line) || line.starts_with([' ', '\t']) {
+        return None;
+    }
+    let code = line.split('#').next().unwrap_or("");
+    let (key, _) = code.split_once(':')?;
+    let key = key.trim();
+    if key.is_empty() || key.contains(char::is_whitespace) || key.starts_with('-') {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+/// 解析 section 内直接子 key（忽略注释与嵌套层级）。
+fn yaml_child_key(line: &str) -> Option<&str> {
+    if yaml_blank_or_comment(line) || !line.starts_with([' ', '\t']) {
+        return None;
+    }
+    let code = line.split('#').next().unwrap_or("").trim_start_matches([' ', '\t']);
+    let (key, _) = code.split_once(':')?;
+    let key = key.trim();
+    if key.is_empty() || key.contains(char::is_whitespace) { None } else { Some(key) }
+}
+
+fn yaml_section_bounds(lines: &[&str], section: &str) -> Option<(usize, usize)> {
+    let start = lines.iter().position(|line| yaml_top_key(line) == Some(section))?;
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find(|(_, line)| !yaml_blank_or_comment(line) && !line.starts_with([' ', '\t']))
+        .map_or(lines.len(), |(idx, _)| idx);
+    Some((start, end))
+}
+
+fn yaml_section_indent(lines: &[&str], start: usize, end: usize) -> String {
+    lines[start + 1..end]
+        .iter()
+        .find_map(|line| {
+            if yaml_blank_or_comment(line) {
+                return None;
             }
-            let changed = out != content;
-            return (out, changed);
+            let indent = yaml_leading_indent(line);
+            (!indent.is_empty()).then(|| indent.to_string())
+        })
+        .unwrap_or_else(|| "  ".to_string())
+}
+
+fn has_top_level_yaml_key(content: &str, key: &str) -> bool {
+    content.lines().any(|line| yaml_top_key(line) == Some(key))
+}
+
+fn ensure_managed_marker(content: &mut String) {
+    if !content.trim().is_empty() && !content.contains(MANAGED_MARKER) {
+        content.insert_str(0, &format!("{MANAGED_MARKER} (merged)\n"));
+    }
+}
+
+fn append_yaml_block(content: &mut String, block: &str, add_marker: bool) {
+    if add_marker {
+        ensure_managed_marker(content);
+    }
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(block);
+}
+
+/// 设置 `section.key` 的标量字符串值：替换该 section 内所有同名重复键并保留缩进；
+/// 不存在时按 section 已有子项缩进插入，而不是盲目追加到文件末尾。
+fn set_yaml_section_scalar(content: &str, section: &str, key: &str, value: &str) -> (String, bool) {
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let Some((start, end)) = yaml_section_bounds(&lines, section) else {
+        let mut out = content.to_string();
+        append_yaml_block(
+            &mut out,
+            &format!("{section}:\n  {key}: \"{}\"\n", yaml_escape(value)),
+            false,
+        );
+        let changed = out != content;
+        return (out, changed);
+    };
+    let direct_indent = yaml_section_indent(&lines, start, end);
+    let matches: Vec<usize> = (start + 1..end)
+        .filter(|&idx| {
+            yaml_child_key(lines[idx]) == Some(key)
+                && yaml_leading_indent(lines[idx]) == direct_indent
+        })
+        .collect();
+    let mut out = String::new();
+    if let Some(&first) = matches.first() {
+        let new_line =
+            format!("{}{key}: \"{}\"", yaml_leading_indent(lines[first]), yaml_escape(value));
+        for (idx, line) in lines.iter().enumerate() {
+            if idx == first {
+                out.push_str(&new_line);
+                if line.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else if !matches.contains(&idx) {
+                out.push_str(line);
+            }
         }
-        let mut out = String::new();
-        for (line_idx, line) in lines.iter().enumerate() {
-            if line_idx == end {
-                if !out.ends_with('\n') {
+    } else {
+        let new_line = format!("{direct_indent}{key}: \"{}\"\n", yaml_escape(value));
+        for (idx, line) in lines.iter().enumerate() {
+            if idx == end {
+                if !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
                 }
                 out.push_str(&new_line);
-                out.push('\n');
             }
             out.push_str(line);
         }
         if end == lines.len() {
-            if !out.ends_with('\n') {
+            if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
             out.push_str(&new_line);
-            out.push('\n');
         }
-        return (out, true);
+    }
+    let changed = out != content;
+    (out, changed)
+}
+
+/// 将 YAML 中 `security.shared_secret` 设置为 `secret`，保留其余字段与注释。
+fn set_yaml_shared_secret(content: &str, secret: &str) -> (String, bool) {
+    if has_top_level_yaml_key(content, "security") {
+        return set_yaml_section_scalar(content, "security", "shared_secret", secret);
     }
     let mut out = content.to_string();
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    if !out.trim().is_empty() && !out.contains(MANAGED_MARKER) {
-        let _ = writeln!(out, "{MANAGED_MARKER} (merged)");
-    }
-    let _ = writeln!(out, "security:\n{new_line}");
+    ensure_managed_marker(&mut out);
+    let _ = writeln!(out, "security:\n  shared_secret: \"{}\"", yaml_escape(secret));
     (out, true)
 }
 
@@ -260,67 +349,30 @@ pub fn merge_sink_yaml(
     listen_addr: &str,
     shared_secret: &str,
 ) -> (String, bool) {
-    let Some(existing) = existing else {
+    let Some(existing) = existing.filter(|text| !text.trim().is_empty()) else {
         return (sink_yaml_template(listen_addr, shared_secret), true);
     };
     let mut merged = existing.to_string();
-    if !merged.ends_with('\n') {
-        merged.push('\n');
-    }
-    let mut changed = false;
     // 强制把 listen.addr 收敛到指定的回环地址，避免旧配置继续监听 0.0.0.0。
-    let new_addr_line = format!("  addr: \"{}\"", yaml_escape(listen_addr));
-    let lines: Vec<&str> = merged.split_inclusive('\n').collect();
-    if let Some(listen_idx) = lines.iter().position(|line| line.trim() == "listen:") {
-        let end = lines
-            .iter()
-            .enumerate()
-            .skip(listen_idx + 1)
-            .find(|(_, line)| {
-                let trimmed = line.trim();
-                !trimmed.is_empty() && !trimmed.starts_with('#') && !line.starts_with(' ')
-            })
-            .map_or(lines.len(), |(idx, _)| idx);
-        let mut out = String::new();
-        let mut replaced = false;
-        for (idx, line) in lines.iter().enumerate() {
-            if idx > listen_idx && idx < end && line.trim_start().starts_with("addr:") && !replaced
-            {
-                out.push_str(&new_addr_line);
-                if line.ends_with('\n') {
-                    out.push('\n');
-                }
-                replaced = true;
-            } else {
-                out.push_str(line);
-            }
-        }
-        if replaced && out != merged {
-            merged = out;
-            changed = true;
-        }
+    if has_top_level_yaml_key(&merged, "listen") {
+        let (out, _) = set_yaml_section_scalar(&merged, "listen", "addr", listen_addr);
+        merged = out;
+    } else {
+        append_yaml_block(
+            &mut merged,
+            &format!("listen:\n  addr: \"{}\"\n", yaml_escape(listen_addr)),
+            false,
+        );
     }
-    let lower = merged.to_ascii_lowercase();
-    let mut appended = String::new();
-    if !lower.contains("live_cdp") {
-        appended.push_str("live_cdp:\n  enabled: false\n");
+    if !has_top_level_yaml_key(&merged, "live_cdp") {
+        append_yaml_block(&mut merged, "live_cdp:\n  enabled: false\n", true);
     }
-    if !lower.contains("skip_chrome_sqlite") {
-        appended.push_str("skip_chrome_sqlite: true\n");
+    if !has_top_level_yaml_key(&merged, "skip_chrome_sqlite") {
+        append_yaml_block(&mut merged, "skip_chrome_sqlite: true\n", true);
     }
-    if !lower.contains("listen") && !lower.contains("addr:") {
-        let _ = write!(appended, "listen:\n  addr: \"{listen_addr}\"\n");
-    }
-    let (with_secret, secret_changed) = set_yaml_shared_secret(&merged, shared_secret);
+    let (with_secret, _) = set_yaml_shared_secret(&merged, shared_secret);
     merged = with_secret;
-    changed |= secret_changed;
-    if !appended.is_empty() {
-        if !merged.contains(MANAGED_MARKER) {
-            let _ = writeln!(merged, "{MANAGED_MARKER} (merged)");
-        }
-        merged.push_str(&appended);
-        changed = true;
-    }
+    let changed = merged != existing;
     (merged, changed)
 }
 
@@ -349,62 +401,31 @@ pub fn merge_source_yaml(
     chrome_db_path: &str,
     shared_secret: &str,
 ) -> (String, bool) {
-    let Some(existing) = existing else {
+    let Some(existing) = existing.filter(|text| !text.trim().is_empty()) else {
         return (source_yaml(sink_url, chrome_db_path, shared_secret), true);
     };
-    let new_url_line = format!("  url: \"{}\"", yaml_escape(sink_url));
-    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
-    let mut content = existing.to_string();
-    let sink_idx = lines.iter().position(|line| line.trim() == "sink:");
-    if let Some(sink_idx) = sink_idx {
-        let end = lines
-            .iter()
-            .enumerate()
-            .skip(sink_idx + 1)
-            .find(|(_, line)| {
-                let trimmed = line.trim();
-                !trimmed.is_empty() && !trimmed.starts_with('#') && !line.starts_with(' ')
-            })
-            .map_or(lines.len(), |(idx, _)| idx);
-        let mut out = String::new();
-        let mut replaced = false;
-        for (idx, line) in lines.iter().enumerate() {
-            if idx > sink_idx && idx < end && line.trim_start().starts_with("url:") && !replaced {
-                out.push_str(&new_url_line);
-                if line.ends_with('\n') {
-                    out.push('\n');
-                }
-                replaced = true;
-            } else {
-                out.push_str(line);
-            }
-        }
-        if replaced {
-            content = out;
-        } else {
-            let mut merged = content;
-            if !merged.ends_with('\n') {
-                merged.push('\n');
-            }
-            merged.push_str(&new_url_line);
-            merged.push('\n');
-            content = merged;
-        }
+    let mut merged = existing.to_string();
+    if has_top_level_yaml_key(&merged, "sink") {
+        let (out, _) = set_yaml_section_scalar(&merged, "sink", "url", sink_url);
+        merged = out;
     } else {
-        let mut merged = content;
-        if !merged.ends_with('\n') {
-            merged.push('\n');
-        }
-        let _ = writeln!(
-            merged,
-            "{MANAGED_MARKER} (merged)\nsink:\n{new_url_line}\nchrome:\n  db_path: \"{}\"",
-            yaml_escape(chrome_db_path)
+        append_yaml_block(
+            &mut merged,
+            &format!("sink:\n  url: \"{}\"\n", yaml_escape(sink_url)),
+            true,
         );
-        content = merged;
     }
-    let (with_secret, secret_changed) = set_yaml_shared_secret(&content, shared_secret);
-    let changed = with_secret != existing || secret_changed;
-    if changed { (with_secret, true) } else { (existing.to_string(), false) }
+    if !has_top_level_yaml_key(&merged, "chrome") {
+        append_yaml_block(
+            &mut merged,
+            &format!("chrome:\n  db_path: \"{}\"\n", yaml_escape(chrome_db_path)),
+            true,
+        );
+    }
+    let (with_secret, _) = set_yaml_shared_secret(&merged, shared_secret);
+    merged = with_secret;
+    let changed = merged != existing;
+    if changed { (merged, true) } else { (existing.to_string(), false) }
 }
 
 /// Linux 上 agentcookie 缺少 blocklist.yaml 时默认 allowlist-empty（不落地任何 cookie）；
@@ -745,6 +766,43 @@ mod tests {
         assert!(changed);
         assert!(merged.contains("shared_secret: \"x\""));
         assert!(merged.contains("url: \"http://127.0.0.1:9999\""));
+    }
+
+    #[test]
+    fn merge_yaml_inserts_missing_child_keys_inside_sections_with_custom_indent() {
+        let sink_existing = "listen:\n  # keep\n  extra: 1\nlive_cdp:\n  enabled: true\nskip_chrome_sqlite: false\nsecurity:\n    shared_secret: \"old\"\n";
+        let (sink, changed) = merge_sink_yaml(Some(sink_existing), "127.0.0.1:9998", "new");
+        assert!(changed);
+        assert!(
+            sink.contains("listen:\n  # keep\n  extra: 1\n  addr: \"127.0.0.1:9998\"\n"),
+            "{sink}"
+        );
+        assert!(sink.contains("security:\n    shared_secret: \"new\"\n"), "{sink}");
+
+        let source_existing =
+            "sink:\n  headers:\n    X-Test: 1\nsecurity: # comment\n\tother: true\n";
+        let (source, changed) =
+            merge_source_yaml(Some(source_existing), "http://127.0.0.1:9999", "/cookies", "sec");
+        assert!(changed);
+        let url_pos = source.find("  url: \"http://127.0.0.1:9999\"").unwrap();
+        let security_pos = source.find("security: # comment").unwrap();
+        assert!(url_pos < security_pos, "url 应插入 sink 段内而不是文件末尾:\n{source}");
+        assert!(source.contains("\tother: true\n\tshared_secret: \"sec\"\n"), "{source}");
+    }
+
+    #[test]
+    fn set_yaml_shared_secret_deduplicates_and_handles_comment_header() {
+        let existing =
+            "security: # note\n  shared_secret: \"a\"\n  shared_secret: \"b\"\n  keep: 1\n";
+        let (updated, changed) = set_yaml_shared_secret(existing, "final");
+        assert!(changed);
+        assert_eq!(updated.matches("shared_secret:").count(), 1, "{updated}");
+        assert!(
+            updated.contains("security: # note\n  shared_secret: \"final\"\n  keep: 1\n"),
+            "{updated}"
+        );
+        assert!(!updated.contains("\"a\""));
+        assert!(!updated.contains("\"b\""));
     }
 
     #[test]

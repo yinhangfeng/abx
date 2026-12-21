@@ -40,7 +40,7 @@ pub(super) async fn lookup_direct(
                 Err(anyhow!("节点不在线: {node_id}"))
             }
         }
-        Some(NodeMessage::Error { message }) => Err(anyhow!("hub 查询失败: {message}")),
+        Some(NodeMessage::Error { message, .. }) => Err(anyhow!("hub 查询失败: {message}")),
         Some(other) => Err(anyhow!("hub 返回了意外消息: {other:?}")),
         None => Err(anyhow!("hub 关闭了连接")),
     }
@@ -55,7 +55,7 @@ async fn try_direct(addr: &str, token: &str, target_port: u16) -> Result<TcpStre
         let response = read_message(&mut socket).await?.context("直连节点关闭了连接")?;
         match response {
             NodeMessage::ConnectOk => Ok(socket),
-            NodeMessage::Error { message } => Err(anyhow!("直连节点拒绝: {message}")),
+            NodeMessage::Error { message, .. } => Err(anyhow!("直连节点拒绝: {message}")),
             other => Err(anyhow!("直连节点返回意外消息: {other:?}")),
         }
     };
@@ -87,7 +87,7 @@ async fn open_relay(
         .context("读取 RelayOpenOk 失败")?;
     match response {
         Some(NodeMessage::RelayOpenOk { .. }) => Ok(socket),
-        Some(NodeMessage::Error { message }) => Err(anyhow!("hub 拒绝中继: {message}")),
+        Some(NodeMessage::Error { message, .. }) => Err(anyhow!("hub 拒绝中继: {message}")),
         Some(other) => Err(anyhow!("hub 返回了意外消息: {other:?}")),
         None => Err(anyhow!("hub 关闭了中继连接")),
     }

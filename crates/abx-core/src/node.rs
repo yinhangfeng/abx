@@ -2,6 +2,14 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 节点协议错误的结构化错误码（用于客户端按语义处理，而非匹配文案）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// 共享 token 无效或已轮换。
+    InvalidToken,
+}
+
 /// 节点之间 / 节点与 hub 之间的一条 JSON 行消息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -123,16 +131,25 @@ pub enum NodeMessage {
     Pong,
     /// 错误响应。
     Error {
+        /// 可选的机器可读错误码。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<ErrorCode>,
         /// 错误信息。
         message: String,
     },
 }
 
 impl NodeMessage {
-    /// 构造一条错误消息。
+    /// 构造一条无结构化错误码的错误消息。
     #[must_use]
     pub fn error(message: impl Into<String>) -> Self {
-        Self::Error { message: message.into() }
+        Self::Error { code: None, message: message.into() }
+    }
+
+    /// 构造一条带结构化错误码的错误消息。
+    #[must_use]
+    pub fn error_with_code(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::Error { code: Some(code), message: message.into() }
     }
 }
 

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::LoadedConfig;
 use crate::inject::read_state_cookies;
 use crate::registry::RegistryStore;
-use crate::skill::{DEFAULT_SKILL_NAME, SKILL_MARKER, skill_file_path};
+use crate::skill::{DEFAULT_SKILL_NAME, find_installed_skill, skill_file_path};
 use crate::sync::{read_sidecar, unix_now, write_atomic};
 use crate::system::System;
 
@@ -162,23 +162,19 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
         },
     );
 
-    let skill_path = skill_file_path(loaded, DEFAULT_SKILL_NAME);
-    let skill_installed = sys
-        .read_to_string(&skill_path)
-        .ok()
-        .flatten()
-        .is_some_and(|text| text.contains(SKILL_MARKER));
+    let default_skill_path = skill_file_path(loaded, DEFAULT_SKILL_NAME);
+    let installed = find_installed_skill(loaded, sys);
+    let (skill_name, skill_path, skill_installed) = match installed {
+        Some(found) => (found.name, found.path, true),
+        None => (DEFAULT_SKILL_NAME.to_string(), default_skill_path, false),
+    };
 
     StatusReport {
         state,
         sidecar,
         registry,
         last_inject: read_watch_state(&loaded.paths.cache_dir),
-        skill: SkillStatus {
-            name: DEFAULT_SKILL_NAME.to_string(),
-            path: skill_path,
-            installed: skill_installed,
-        },
+        skill: SkillStatus { name: skill_name, path: skill_path, installed: skill_installed },
         node: NodeStatus {
             id: loaded.config.node.id.clone(),
             listen: loaded.config.node.listen.clone(),

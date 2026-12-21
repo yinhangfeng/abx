@@ -9,11 +9,44 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
-/// 构造隔离环境的 `abx` 命令：HOME 指向临时目录，并清掉可能继承的 `ABX_*` 变量。
+/// 在临时 HOME 内创建 `systemctl` / `launchctl` 假命令，避免 CLI 集成测试操作真实用户服务。
+#[cfg(unix)]
+#[expect(clippy::unwrap_used, reason = "测试辅助函数：准备数据失败即 panic")]
+fn install_service_shims(home: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = home.join(".abx-test-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = "#!/bin/sh\n\
+        {\n\
+          printf '%s' \"$(basename \"$0\")\"\n\
+          for arg in \"$@\"; do printf ' %s' \"$arg\"; done\n\
+          printf '\\n'\n\
+        } >> \"$HOME/.abx-test-commands.log\"\n\
+        exit 0\n";
+    for name in ["systemctl", "launchctl"] {
+        let path = bin.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}
+
+/// 构造隔离环境的 `abx` 命令：HOME 指向临时目录，并清掉可能继承的 `ABX_*` / XDG / D-Bus 变量，
+/// 同时用 PATH shim 隔离 `systemctl` / `launchctl`，防止测试触碰真实宿主的用户服务。
+#[expect(clippy::unwrap_used, reason = "测试辅助函数：准备数据失败即 panic")]
 fn abx(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_abx"));
     cmd.env("HOME", home);
+    let runtime_dir = home.join(".abx-test-run");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
     for key in [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
         "ABX_CONFIG",
         "ABX_STATE_PATH",
         "ABX_SIDECAR_DB",
@@ -31,6 +64,15 @@ fn abx(home: &Path) -> Command {
         "ABX_NODE_HUB",
     ] {
         cmd.env_remove(key);
+    }
+    #[cfg(unix)]
+    {
+        let bin = install_service_shims(home);
+        let mut paths = vec![bin];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        cmd.env("PATH", std::env::join_paths(paths).unwrap());
     }
     cmd
 }
@@ -670,6 +712,13 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
         assert!(!home.path().join(".config/systemd/user/agentcookie-sink.service").exists());
         assert!(!home.path().join(".config/systemd/user/abx-watch.service").exists());
         assert!(!home.path().join(".config/systemd/user/abx-node.service").exists());
+    }
+    // 服务管理命令必须由测试 shim 接收，而不是触达真实用户服务管理器。
+    let shim_log = fs::read_to_string(home.path().join(".abx-test-commands.log")).unwrap();
+    if cfg!(target_os = "macos") {
+        assert!(shim_log.contains("launchctl "), "{shim_log}");
+    } else {
+        assert!(shim_log.contains("systemctl --user"), "{shim_log}");
     }
 }
 #[test]

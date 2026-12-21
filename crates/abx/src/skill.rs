@@ -34,6 +34,8 @@ pub struct SkillOutcome {
     pub restored_from: Option<PathBuf>,
     /// 是否 dry-run。
     pub dry_run: bool,
+    /// uninstall 时因文件不属于 abx 管理而保留，未删除。
+    pub preserved_unmanaged: bool,
 }
 
 /// 查看内置 skill 内容的结果（不写文件）。
@@ -64,7 +66,11 @@ pub struct SkillInstallOptions {
 /// 按目标 skill 名渲染内置 skill：只改写 frontmatter 的 `name`。
 #[must_use]
 pub fn render_skill(skill_name: &str) -> String {
-    rewrite_frontmatter_name(EMBEDDED_SKILL, skill_name)
+    let mut rendered = rewrite_frontmatter_name(EMBEDDED_SKILL, skill_name);
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    rendered
 }
 
 fn rewrite_frontmatter_name(text: &str, skill_name: &str) -> String {
@@ -130,6 +136,52 @@ pub fn show(loaded: &LoadedConfig, name: Option<&str>) -> Result<SkillShowOutcom
     })
 }
 
+fn validate_skill_content(content: &str) -> Result<()> {
+    let Some(rest) = content.strip_prefix("---\n") else {
+        return Err(anyhow!("skill 缺少 YAML frontmatter（应以 --- 开头）"));
+    };
+    let Some(end) = rest.find("\n---") else {
+        return Err(anyhow!("skill 的 YAML frontmatter 缺少结束分隔线 ---"));
+    };
+    let front = &rest[..end];
+    let has_name = front.lines().any(|line| {
+        line.trim_start().strip_prefix("name:").is_some_and(|value| !value.trim().is_empty())
+    });
+    if !has_name {
+        return Err(anyhow!("skill frontmatter 缺少非空 name 字段"));
+    }
+    Ok(())
+}
+
+/// 在 `~/.agents/skills/` 下找到的由 abx 托管的 skill。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledSkill {
+    /// 目录名。
+    pub name: String,
+    /// `SKILL.md` 路径。
+    pub path: PathBuf,
+}
+
+/// 查找本机已安装的 abx 托管 skill（优先默认名，兼容 `abx skill install --name` 的自定义名）。
+#[must_use]
+pub fn find_installed_skill(loaded: &LoadedConfig, sys: &dyn System) -> Option<InstalledSkill> {
+    let root = loaded.paths.home.join(".agents").join("skills");
+    let mut names = sys.list_dir(&root).ok()?;
+    names.sort();
+    names.sort_by_key(|name| (name != DEFAULT_SKILL_NAME, name.clone()));
+    for name in names {
+        if validate_skill_name(&name).is_err() {
+            continue;
+        }
+        let path = skill_file_path(loaded, &name);
+        if sys.read_to_string(&path).ok().flatten().is_some_and(|text| text.contains(SKILL_MARKER))
+        {
+            return Some(InstalledSkill { name, path });
+        }
+    }
+    None
+}
+
 /// 安装 skill：写入内置 skill → 备份旧文件（若有）→ 覆盖。
 ///
 /// # Errors
@@ -143,10 +195,23 @@ pub fn install(
     let name = opts.name.clone().unwrap_or_else(|| DEFAULT_SKILL_NAME.to_string());
     validate_skill_name(&name)?;
     let content = render_skill(&name);
+    validate_skill_content(&content)?;
     let path = skill_file_path(loaded, &name);
     let existing = sys.read_to_string(&path)?;
     if existing.is_some() && !opts.force {
         return Err(anyhow!("skill 已存在：{}（使用 --force 覆盖并备份旧文件）", path.display()));
+    }
+    let changed = existing.as_deref() != Some(content.as_str());
+    if !changed {
+        return Ok(SkillOutcome {
+            name,
+            path,
+            changed: false,
+            backup: None,
+            restored_from: None,
+            dry_run: opts.dry_run,
+            preserved_unmanaged: false,
+        });
     }
     let backup = existing.as_ref().map(|_| unique_backup_path(sys, &path));
     if !opts.dry_run {
@@ -158,10 +223,11 @@ pub fn install(
     Ok(SkillOutcome {
         name,
         path,
-        changed: existing.as_deref() != Some(content.as_str()),
+        changed,
         backup,
         restored_from: None,
         dry_run: opts.dry_run,
+        preserved_unmanaged: false,
     })
 }
 
@@ -187,8 +253,10 @@ pub fn uninstall(
             backup: None,
             restored_from: None,
             dry_run,
+            preserved_unmanaged: false,
         });
     }
+    let current = sys.read_to_string(&path)?;
     let dir = path.parent().map(Path::to_path_buf);
     let mut backups: Vec<String> = match &dir {
         Some(dir) => sys
@@ -214,13 +282,34 @@ pub fn uninstall(
                 backup: None,
                 restored_from: Some(backup_path),
                 dry_run,
+                preserved_unmanaged: false,
             });
         }
+    }
+    // 无备份且文件不带 abx 托管标记：这是用户自己的 skill，不能删除。
+    if !current.as_deref().is_some_and(|text| text.contains(SKILL_MARKER)) {
+        return Ok(SkillOutcome {
+            name,
+            path,
+            changed: false,
+            backup: None,
+            restored_from: None,
+            dry_run,
+            preserved_unmanaged: current.is_some(),
+        });
     }
     if !dry_run {
         sys.remove_file(&path)?;
     }
-    Ok(SkillOutcome { name, path, changed: true, backup: None, restored_from: None, dry_run })
+    Ok(SkillOutcome {
+        name,
+        path,
+        changed: true,
+        backup: None,
+        restored_from: None,
+        dry_run,
+        preserved_unmanaged: false,
+    })
 }
 
 fn unique_backup_path(sys: &dyn System, path: &Path) -> PathBuf {
@@ -428,6 +517,15 @@ mod tests {
         let backup = out.backup.unwrap();
         assert_eq!(sys.read_to_string(&backup).unwrap().as_deref(), Some("OLD CONTENT"));
         assert!(sys.read_to_string(&target).unwrap().unwrap().contains(SKILL_MARKER));
+        // 再次强制安装相同内容不应重复备份/重写
+        let unchanged = install(
+            &loaded,
+            &SkillInstallOptions { force: true, ..SkillInstallOptions::default() },
+            &sys,
+        )
+        .unwrap();
+        assert!(!unchanged.changed);
+        assert!(unchanged.backup.is_none());
         // 卸载：恢复备份
         let removed = uninstall(&loaded, None, false, &sys).unwrap();
         assert!(removed.changed);
@@ -436,16 +534,50 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_without_backup_removes_file() {
+    fn uninstall_without_backup_removes_managed_file() {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
         let sys = FakeSys::new();
         let target = skill_file_path(&loaded, "demo");
-        sys.write_file(&target, "ABX SKILL", 0o644).unwrap();
+        sys.write_file(&target, &format!("ABW SKILL\n{SKILL_MARKER}\n"), 0o644).unwrap();
         let out = uninstall(&loaded, Some("demo"), false, &sys).unwrap();
         assert!(out.changed);
+        assert!(!out.preserved_unmanaged);
         assert!(!sys.exists(&target));
         let again = uninstall(&loaded, Some("demo"), false, &sys).unwrap();
         assert!(!again.changed);
+    }
+
+    #[test]
+    fn uninstall_without_backup_preserves_unmanaged_file() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys::new();
+        let target = skill_file_path(&loaded, "demo");
+        sys.write_file(&target, "USER OWN SKILL", 0o644).unwrap();
+        let out = uninstall(&loaded, Some("demo"), false, &sys).unwrap();
+        assert!(!out.changed);
+        assert!(out.preserved_unmanaged);
+        assert_eq!(sys.read_to_string(&target).unwrap().as_deref(), Some("USER OWN SKILL"));
+    }
+
+    #[test]
+    fn find_installed_skill_detects_custom_name() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = crate::system::RealSystem;
+        let target = skill_file_path(&loaded, "my-abw");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, format!("SKILL\n{SKILL_MARKER}\n")).unwrap();
+        let found = find_installed_skill(&loaded, &sys).unwrap();
+        assert_eq!(found.name, "my-abw");
+        assert_eq!(found.path, target);
+    }
+
+    #[test]
+    fn validate_skill_content_requires_frontmatter_and_name() {
+        assert!(validate_skill_content("---\nname: demo\ndescription: d\n---\nbody").is_ok());
+        assert!(validate_skill_content("plain text").is_err());
+        assert!(validate_skill_content("---\ndescription: d\n---\nbody").is_err());
     }
 }

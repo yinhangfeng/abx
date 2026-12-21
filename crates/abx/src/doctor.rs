@@ -7,7 +7,7 @@ use crate::agentcookie::resolve_binary;
 use crate::config::LoadedConfig;
 use crate::inject::read_state_cookies;
 use crate::registry::RegistryStore;
-use crate::skill::{DEFAULT_SKILL_NAME, SKILL_MARKER, skill_file_path};
+use crate::skill::{DEFAULT_SKILL_NAME, find_installed_skill, skill_file_path};
 use crate::sync::read_sidecar;
 use crate::system::System;
 use crate::templates::{
@@ -345,11 +345,16 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
 }
 
 fn check_skill(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
+    if let Some(found) = find_installed_skill(loaded, sys) {
+        report.push(
+            "skill",
+            CheckStatus::Ok,
+            format!("已安装：{}（skill 名 {}）", found.path.display(), found.name),
+        );
+        return;
+    }
     let path = skill_file_path(loaded, DEFAULT_SKILL_NAME);
     match sys.read_to_string(&path) {
-        Ok(Some(text)) if text.contains(SKILL_MARKER) => {
-            report.push("skill", CheckStatus::Ok, format!("已安装：{}", path.display()));
-        }
         Ok(Some(_)) => report.push(
             "skill",
             CheckStatus::Warn,

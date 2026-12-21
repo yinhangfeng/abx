@@ -273,7 +273,9 @@ async fn read_message_rejects_oversized_bad_utf8_and_bad_json() {
 async fn unknown_first_message_gets_error_and_garbage_is_closed() {
     let (hub_addr, hub_task) = start_hub("hub", "secret", vec![9222]).await;
     let resp = raw_exchange(hub_addr, &NodeMessage::ConnectOk).await;
-    assert!(matches!(resp, NodeMessage::Error { message } if message.contains("不支持的首条消息")));
+    assert!(
+        matches!(resp, NodeMessage::Error { message, .. } if message.contains("不支持的首条消息"))
+    );
 
     let mut stream = TcpStream::connect(hub_addr).await.unwrap();
     stream.write_all(b"not-json\n").await.unwrap();
@@ -315,7 +317,7 @@ async fn rejects_wrong_token_on_all_hub_and_node_paths() {
     for msg in &hub_msgs {
         let resp = raw_exchange(hub_addr, msg).await;
         assert!(
-            matches!(&resp, NodeMessage::Error { message } if message.contains("token 无效")),
+            matches!(&resp, NodeMessage::Error { code: Some(ErrorCode::InvalidToken), message, .. } if message.contains("token 无效")),
             "期望 token 无效，得到 {resp:?}"
         );
     }
@@ -324,7 +326,11 @@ async fn rejects_wrong_token_on_all_hub_and_node_paths() {
         &NodeMessage::Connect { token: "wrong".to_string(), target_port: echo_addr.port() },
     )
     .await;
-    assert!(matches!(&resp, NodeMessage::Error { message } if message.contains("token 无效")));
+    assert!(matches!(
+        &resp,
+        NodeMessage::Error { code: Some(ErrorCode::InvalidToken), message, .. }
+            if message.contains("token 无效")
+    ));
 
     // 错误 token 不应影响后续正确 token 的连接。
     let resp = raw_exchange(
@@ -378,7 +384,7 @@ async fn rejects_invalid_advertise_on_register() {
         )
         .await;
         assert!(
-            matches!(&resp, NodeMessage::Error { message } if message.contains("advertise")),
+            matches!(&resp, NodeMessage::Error { message, .. } if message.contains("advertise")),
             "advertise={bad} 应被拒绝，得到 {resp:?}"
         );
     }
@@ -442,7 +448,7 @@ async fn rejects_ports_outside_whitelist_on_direct_and_relay() {
     )
     .await;
     assert!(
-        matches!(&resp, NodeMessage::Error { message } if message.contains("不在允许转发列表"))
+        matches!(&resp, NodeMessage::Error { message, .. } if message.contains("不在允许转发列表"))
     );
 
     // hub 作为目标的 RelayOpen 被 hub 白名单拒绝。
@@ -456,7 +462,7 @@ async fn rejects_ports_outside_whitelist_on_direct_and_relay() {
     )
     .await;
     assert!(
-        matches!(&resp, NodeMessage::Error { message } if message.contains("不在允许转发列表"))
+        matches!(&resp, NodeMessage::Error { message, .. } if message.contains("不在允许转发列表"))
     );
 
     // 端到端：直连失败后走中继，中继也被目标节点白名单拒绝并快速失败（不等待 15s）。
@@ -555,7 +561,9 @@ async fn relay_join_must_match_target_node_identity() {
         },
     )
     .await;
-    assert!(matches!(&resp, NodeMessage::Error { message } if message.contains("不属于该节点")));
+    assert!(
+        matches!(&resp, NodeMessage::Error { message, .. } if message.contains("不属于该节点"))
+    );
 
     // 真正的目标节点加入 → 配对成功。
     let mut joined = TcpStream::connect(hub_addr).await.unwrap();
@@ -783,7 +791,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
     )
     .await;
     assert!(
-        matches!(&pending_register, NodeMessage::Error { message } if message.contains("尚未获得")),
+        matches!(&pending_register, NodeMessage::Error { message, .. } if message.contains("尚未获得")),
         "未审批节点应被拒绝注册: {pending_register:?}"
     );
 
@@ -822,7 +830,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
     )
     .await;
     assert!(
-        matches!(&denied_register, NodeMessage::Error { message } if message.contains("吊销")),
+        matches!(&denied_register, NodeMessage::Error { message, .. } if message.contains("吊销")),
         "吊销节点应被拒绝注册: {denied_register:?}"
     );
     task.abort();
@@ -842,7 +850,7 @@ async fn register_rejects_unapproved_node_even_with_valid_shared_token() {
     )
     .await;
     assert!(
-        matches!(&resp, NodeMessage::Error { message } if message.contains("未在 hub 登记")),
+        matches!(&resp, NodeMessage::Error { message, .. } if message.contains("未在 hub 登记")),
         "未登记节点应被拒绝: {resp:?}"
     );
     hub_task.abort();
