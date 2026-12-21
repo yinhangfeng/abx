@@ -670,7 +670,7 @@ fn install_cookie_source(
             source_yaml_path.display()
         ));
         if shared_secret.is_empty() {
-            summary.warn("source.yaml 的 security.shared_secret 将在 hub 批准加入后自动写入并重启 cookie source");
+            summary.warn("source.yaml 的 security.shared_secret 将在 hub 批准加入后自动写入并启动 cookie source");
         } else {
             summary.action("已从节点网络 token 派生 source.yaml 的 security.shared_secret");
         }
@@ -697,6 +697,13 @@ fn install_cookie_source(
         if !dry_run {
             sys.write_file(&plist_path, &plist, 0o644)?;
         }
+    }
+    if shared_secret.is_empty() {
+        summary.action(format!(
+            "LaunchAgent 已写入但暂不启动（等待 hub 批准加入后由 abx node 自动启用）: {}",
+            plist_path.display()
+        ));
+        return Ok(());
     }
     let manual_bootstrap = bootstrap_command_hint(&plist_path, sys);
     if dry_run {
@@ -734,7 +741,7 @@ fn install_cookie_sink(
         ));
         if shared_secret.is_empty() {
             summary.warn(
-                "sink.yaml 的 security.shared_secret 将在 hub 批准加入后自动写入并重启 cookie sink",
+                "sink.yaml 的 security.shared_secret 将在 hub 批准加入后自动写入并启动 cookie sink",
             );
         } else {
             summary.action("已从节点网络 token 派生 sink.yaml 的 security.shared_secret");
@@ -756,15 +763,25 @@ fn install_cookie_sink(
         }
     }
     let abx_exe = sys.current_exe()?;
-    install_cookie_sink_services(sys, dry_run, agentcookie_path, &abx_exe, home, summary)
+    install_cookie_sink_services(
+        sys,
+        dry_run,
+        agentcookie_path,
+        &abx_exe,
+        home,
+        shared_secret.is_empty(),
+        summary,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_cookie_sink_services(
     sys: &dyn System,
     dry_run: bool,
     agentcookie_path: &Path,
     abx_exe: &Path,
     home: &Path,
+    pending_approval: bool,
     summary: &mut InitSummary,
 ) -> Result<()> {
     if sys.is_macos() {
@@ -806,6 +823,13 @@ fn install_cookie_sink_services(
                     sys.write_file(&plist_path, &plist, 0o644)?;
                 }
             }
+            if pending_approval && label == LAUNCH_AGENT_SINK_LABEL {
+                summary.action(format!(
+                    "LaunchAgent 已写入但暂不启动（等待 hub 批准加入后由 abx node 自动启用）: {}",
+                    plist_path.display()
+                ));
+                continue;
+            }
             if dry_run {
                 summary.action(format!("将执行: {}", bootstrap_command_hint(&plist_path, sys)));
             } else {
@@ -815,6 +839,27 @@ fn install_cookie_sink_services(
         return Ok(());
     }
 
+    install_cookie_sink_systemd_units(
+        sys,
+        dry_run,
+        agentcookie_path,
+        abx_exe,
+        home,
+        pending_approval,
+        summary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_cookie_sink_systemd_units(
+    sys: &dyn System,
+    dry_run: bool,
+    agentcookie_path: &Path,
+    abx_exe: &Path,
+    home: &Path,
+    pending_approval: bool,
+    summary: &mut InitSummary,
+) -> Result<()> {
     let units = templates::systemd_units(
         Some(agentcookie_path),
         abx_exe,
@@ -834,18 +879,33 @@ fn install_cookie_sink_services(
             sys.write_file(&path, &unit.content, 0o644)?;
         }
     }
+    let start_units: Vec<&str> = unit_names
+        .iter()
+        .copied()
+        .filter(|name| !(pending_approval && *name == UNIT_AGENTCOOKIE_SINK))
+        .collect();
     let manual = format!(
         "systemctl --user daemon-reload && systemctl --user enable --now {}",
-        unit_names.join(" ")
+        start_units.join(" ")
     );
     if dry_run {
         summary.action("将执行: systemctl --user daemon-reload");
-        for name in &unit_names {
+        if pending_approval {
+            summary.action(format!(
+                "将暂不启动 {UNIT_AGENTCOOKIE_SINK}（等待 hub 批准加入后由 abx node 自动启用）"
+            ));
+        }
+        for name in &start_units {
             summary.action(format!("将执行: systemctl --user enable --now {name}"));
         }
         return Ok(());
     }
-    activate_systemd_units(&unit_names, sys, &manual, summary);
+    activate_systemd_units(&start_units, sys, &manual, summary);
+    if pending_approval {
+        summary.action(format!(
+            "{UNIT_AGENTCOOKIE_SINK} 已安装但暂不启动（等待 hub 批准加入后由 abx node 自动启用）"
+        ));
+    }
     summary.warn("systemd user 单元里的 PATH 为通用默认值；如 agent-browser / node 安装在其他目录，请编辑单元中的 Environment=PATH=...");
     Ok(())
 }
@@ -1334,10 +1394,18 @@ mod tests {
         }
         let commands = sys.commands.borrow().clone();
         assert!(commands.iter().any(|c| c == "systemctl --user daemon-reload"));
-        assert_eq!(commands.iter().filter(|c| c.contains("enable --now")).count(), 3);
-        assert!(commands.iter().any(|c| c.contains("enable --now agentcookie-sink.service")));
+        assert_eq!(commands.iter().filter(|c| c.contains("enable --now")).count(), 2);
+        assert!(
+            !commands.iter().any(|c| c.contains("enable --now agentcookie-sink.service")),
+            "未审批前不应启动 agentcookie-sink: {commands:?}"
+        );
         assert!(commands.iter().any(|c| c.contains("enable --now abx-watch.service")));
         assert!(commands.iter().any(|c| c.contains("enable --now abx-node.service")));
+        assert!(
+            summary.actions.iter().any(|a| a.contains("agentcookie-sink.service 已安装但暂不启动")),
+            "{:?}",
+            summary.actions
+        );
         // abw / skill 也一并安装
         assert!(sys.exists(&home.path().join(".local/bin/abw")));
         assert!(sys.get(&home.path().join(".agents/skills/agent-browser/SKILL.md")).is_some());
@@ -1407,13 +1475,23 @@ mod tests {
             commands.iter().any(|c| c.starts_with("launchctl bootstrap gui/501 ")),
             "{commands:?}"
         );
+        assert!(
+            !commands.iter().any(|c| c.contains(LAUNCH_AGENT_LABEL)),
+            "未审批前不应启动 agentcookie-source: {commands:?}"
+        );
+        assert!(
+            summary.actions.iter().any(|a| a.contains("暂不启动") && a.contains("hub 批准加入后")),
+            "{:?}",
+            summary.actions
+        );
         assert!(summary.warnings.iter().any(|w| w.contains("chrome://inspect/#remote-debugging")));
     }
 
     #[test]
     fn init_node_macos_source_retries_launchctl_bootstrap_after_bootout_race() {
         let home = tempfile::tempdir().unwrap();
-        let loaded = loaded_in(home.path());
+        let mut loaded = loaded_in(home.path());
+        loaded.config.node.network_token = "tok-approved".to_string();
         let sys = FakeSys {
             is_macos: true,
             uid: Some(501),
@@ -1693,6 +1771,10 @@ mod tests {
                 .any(|n| n.starts_with("sink.yaml.bak."))
         );
         let commands = sys.commands.borrow().clone();
+        assert!(
+            commands.iter().any(|c| c == "systemctl --user enable agentcookie-sink.service"),
+            "{commands:?}"
+        );
         assert!(
             commands.iter().any(|c| c == "systemctl --user restart agentcookie-sink.service"),
             "{commands:?}"

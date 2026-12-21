@@ -11,8 +11,8 @@ ADR 0012 统一了 cookie 转发路径，但仍保留用户已有的 `security.s
 ## 决策
 
 1. 由节点网络共享 `network_token` 经域分离 SHA-256 派生 64 位 hex：`SHA-256("abx-agentcookie-shared-secret-v1\0" || network_token)`，同时写入 source/sink 的 `security.shared_secret`（agentcookie v1.11 支持该兼容路径，要求 >=32 字节）。
-2. `abx init` 在已知 token（hub 或已有 token 的节点）时直接写入派生值；新节点 init 时 token 为空，YAML 先写空占位并提示等待审批。
-3. 节点在审批通过保存 `network_token` 后、节点/hub 启动时，以及 `abx hub revoke` 轮换 token 后，调用 `cookie_sync::refresh_cookie_sync_for_token`：更新对应 YAML（先备份 `*.bak.<ts>`），并重启 `agentcookie-source` / `agentcookie-sink` 服务使配置生效。配置未变化时不重启服务。
+2. `abx init` 在已知 token（hub 或已有 token 的节点）时直接写入派生值并启用 cookie 服务；新节点 init 时 token 为空，YAML 先写空占位，cookie 服务单元/plist 只写入不启用/启动（避免审批前因空密钥反复失败重启），提示等待审批。
+3. 节点在审批通过保存 `network_token` 后、节点/hub 启动时，以及 `abx hub revoke` 轮换 token 后，调用 `cookie_sync::refresh_cookie_sync_for_token`：更新对应 YAML（先备份 `*.bak.<ts>`），并启用+重启/重新加载 `agentcookie-source` / `agentcookie-sink` 服务使配置生效。配置未变化时不重启服务。
 4. 不再要求用户手工复制 `shared_secret` 或执行 agentcookie 配对；若用户自行配置 agentcookie 原生 `peer.hostname` + keys，本方案仍会写入 `security.shared_secret`，两者可并存（agentcookie 优先使用配对密钥）。
 
 ## 后果

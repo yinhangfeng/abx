@@ -110,12 +110,19 @@ fn restart_cookie_service(sys: &dyn System, home: &Path, mode: CookieSyncMode) -
                 reload_launch_agent(sys, templates::LAUNCH_AGENT_SINK_LABEL, &plist)
             } else {
                 let unit = templates::UNIT_AGENTCOOKIE_SINK;
+                let enable = sys.run("systemctl", &["--user", "enable", unit])?;
+                if !enable.success {
+                    return Err(anyhow!(
+                        "启用 {unit} 失败: {}；请手工执行: systemctl --user enable {unit}",
+                        enable.stderr.trim()
+                    ));
+                }
                 let out = sys.run("systemctl", &["--user", "restart", unit])?;
                 if out.success {
                     Ok(())
                 } else {
                     Err(anyhow!(
-                        "重启 {unit} 失败: {}；请手工执行: systemctl --user restart {unit}",
+                        "启动/重启 {unit} 失败: {}；请手工执行: systemctl --user enable --now {unit}",
                         out.stderr.trim()
                     ))
                 }
