@@ -30,7 +30,7 @@ cargo install --locked cargo-nextest cargo-deny typos-cli taplo-cli just
 ```
 Cargo.toml            workspace 定义、workspace.dependencies、workspace.lints、cargo-dist 配置
 crates/abx-core/      纯逻辑库（无 IO / 无进程 / 无网络）：cookie 模型、sidecar 映射、注册表、配置
-crates/abx/           可执行 crate：src/bin/abx.rs（主命令）、src/bin/abw.rs（wrapper）、tests/（CLI 集成测试）、skills/agent-browser/SKILL.md（内置 skill 正文）
+crates/abx/           可执行 crate：src/bin/abx.rs（主命令）、src/bin/abw.rs（wrapper + `abw skill`）、tests/（CLI 集成测试）、skills/abx/SKILL.md（abx 自身 skill 正文；abw 的改版 agent-browser skill 由 skill.rs 从官方 stub 生成）
 docs/PRD.md           产品需求（已实现的契约以 docs/design 或代码为准）
 docs/adr/             架构决策记录
 ```

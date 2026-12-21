@@ -354,12 +354,12 @@ fn check_skill(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorRepor
             "skill",
             CheckStatus::Warn,
             format!(
-                "{} 存在但不是 abx 内置 skill（可运行 abx skill install --force）",
+                "{} 存在但不是 abw 改版 skill（可运行 abw skill install --force）",
                 path.display()
             ),
         ),
         Ok(None) => {
-            report.push("skill", CheckStatus::Warn, "未安装（运行 abx skill install）");
+            report.push("skill", CheckStatus::Warn, "未安装（运行 abw skill install）");
         }
         Err(err) => report.push("skill", CheckStatus::Warn, format!("读取 skill 失败：{err:#}")),
     }

@@ -1,4 +1,4 @@
-//! `abx` 主命令：初始化、同步、watch、节点网络、agentcookie 包装、skill 安装与诊断。
+//! `abx` 主命令：初始化、同步、watch、节点网络、agentcookie 包装、abx skill 展示与诊断。
 //!
 //! 已实现全部子命令：`init`、`uninstall`、`sync`、`hub`、`node`、`connect`、`inject`、`watch`、
 //! `agentcookie`、`skill`、`doctor`、`status`。
@@ -22,7 +22,7 @@ use clap::{CommandFactory, Parser, Subcommand};
     version,
     about,
     propagate_version = true,
-    after_help = "获取 agent 操作说明：abx skill show（只读输出完整 SKILL.md）"
+    after_help = "获取 abx 操作说明：abx skill show（只读输出 abx 自身 skill）"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -184,7 +184,7 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// 查看/安装/卸载 abx 内置 skill（`abx skill show` 输出完整说明）。
+    /// 查看 abx 自身 skill（只读展示，不安装）。
     Skill {
         #[command(subcommand)]
         command: SkillCommand,
@@ -203,35 +203,14 @@ enum Command {
     },
 }
 
-/// `abx skill` 子命令。
-#[derive(Debug, Subcommand)]
+/// `abx skill` 子命令：只读展示 abx 自身 skill。
+#[derive(Debug, Subcommand, Clone, Copy)]
 enum SkillCommand {
-    /// 输出将安装的完整 SKILL.md 内容（不写文件，供 agent 直接读取）。
+    /// 输出 abx 自身 skill 的完整 SKILL.md 内容（不写文件）。
     Show {
-        /// skill 目录名（默认 agent-browser）。
-        #[arg(long, value_name = "NAME")]
-        name: Option<String>,
-        /// 输出 JSON envelope（含 name / path / source / content；source 为 embedded）。
+        /// 输出 JSON envelope（含 name / source / content）。
         #[arg(long)]
         json: bool,
-    },
-    /// 安装内置 skill（默认覆盖 ~/.agents/skills/agent-browser）。
-    Install {
-        /// skill 目录名（默认 agent-browser）。
-        #[arg(long, value_name = "NAME")]
-        name: Option<String>,
-        /// 覆盖已有 skill。
-        #[arg(long)]
-        force: bool,
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// 卸载内置 skill。
-    Uninstall {
-        #[arg(long, value_name = "NAME")]
-        name: Option<String>,
-        #[arg(long)]
-        dry_run: bool,
     },
 }
 
@@ -877,73 +856,16 @@ fn cmd_agentcookie(args: &[String]) -> ExitCode {
 }
 
 fn cmd_skill(command: SkillCommand) -> ExitCode {
-    let loaded = match abx::config::load() {
-        Ok(loaded) => loaded,
-        Err(err) => return report_error(false, &err),
-    };
     match command {
-        SkillCommand::Show { name, json } => match abx::skill::show(&loaded, name.as_deref()) {
-            Ok(outcome) => {
-                if json {
-                    let envelope = serde_json::json!({ "ok": true, "data": outcome });
-                    println!("{envelope}");
-                } else {
-                    print!("{}", outcome.content);
-                }
-                ExitCode::SUCCESS
+        SkillCommand::Show { json } => {
+            let outcome = abx::skill::show();
+            if json {
+                let envelope = serde_json::json!({ "ok": true, "data": outcome });
+                println!("{envelope}");
+            } else {
+                print!("{}", outcome.content);
             }
-            Err(err) => report_error(json, &err),
-        },
-        SkillCommand::Install { name, force, dry_run } => {
-            let opts = abx::skill::SkillInstallOptions { name: name.clone(), force, dry_run };
-            match abx::skill::install(&loaded, &opts, &abx::system::RealSystem) {
-                Ok(outcome) => {
-                    if outcome.dry_run {
-                        let content = abx::skill::render_skill(&outcome.name);
-                        let lines = content.lines().count();
-                        println!(
-                            "[dry-run] 将写入 skill：{}（{} 行，{} 字节）",
-                            outcome.path.display(),
-                            lines,
-                            content.len()
-                        );
-                        println!("[dry-run] 内容为 abx 内置 skill（包含托管标记）");
-                        if let Some(backup) = &outcome.backup {
-                            println!("[dry-run] 覆盖前将备份到：{}", backup.display());
-                        }
-                    } else if outcome.changed {
-                        println!("已安装 skill：{}", outcome.path.display());
-                        if let Some(backup) = &outcome.backup {
-                            println!("旧文件已备份：{}", backup.display());
-                        }
-                    } else {
-                        println!("skill 已是最新：{}", outcome.path.display());
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => report_error(false, &err),
-            }
-        }
-        SkillCommand::Uninstall { name, dry_run } => {
-            match abx::skill::uninstall(&loaded, name.as_deref(), dry_run, &abx::system::RealSystem)
-            {
-                Ok(outcome) => {
-                    let prefix = if outcome.dry_run { "[dry-run] " } else { "" };
-                    if !outcome.changed {
-                        println!("{prefix}未发现已安装的 skill：{}", outcome.path.display());
-                    } else if let Some(restored) = &outcome.restored_from {
-                        println!(
-                            "{prefix}已恢复 skill 备份：{} → {}",
-                            restored.display(),
-                            outcome.path.display()
-                        );
-                    } else {
-                        println!("{prefix}已删除 skill：{}", outcome.path.display());
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => report_error(false, &err),
-            }
+            ExitCode::SUCCESS
         }
     }
 }

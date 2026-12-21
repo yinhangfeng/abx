@@ -1011,8 +1011,8 @@ fn install_skill_report(
     dry_run: bool,
     summary: &mut InitSummary,
 ) {
-    let opts = SkillInstallOptions { name: None, force: true, dry_run };
-    match skill::install(loaded, &opts, sys) {
+    let opts = SkillInstallOptions { force: true, dry_run };
+    match skill::install(loaded, &opts, None, sys) {
         Ok(out) => {
             let verb = if dry_run { "将安装 skill" } else { "已安装 skill" };
             if let Some(backup) = &out.backup {
@@ -1173,7 +1173,7 @@ fn uninstall_skill(
     sys: &dyn System,
     summary: &mut InitSummary,
 ) {
-    match skill::uninstall(loaded, None, dry_run, sys) {
+    match skill::uninstall(loaded, dry_run, sys) {
         Ok(out) if out.changed => {
             if let Some(restored) = &out.restored_from {
                 summary.action(format!(

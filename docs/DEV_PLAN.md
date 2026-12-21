@@ -295,16 +295,13 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - 远端使用：`abw --remote [port]`（M3 已实现）在 n37 上展开为 `--cdp 9222 --pin-tab`，连接 Mac Chrome。
 - 验收：参数构建函数与 pid 状态纯函数单测；`startRemote` 在端口未监听时报错且不 spawn（注入 probe/spawn mock）；`probeLocalPort` 对本地监听/未监听端口的测试。
 
-**M5.2 `abx skill install|uninstall`**
+**M5.2 `abw skill install|uninstall` 与 `abx skill show`**
 
-- 默认 `--name agent-browser` → 写 `~/.agents/skills/agent-browser/SKILL.md`（覆盖；若存在先备份 `SKILL.md.bak.<timestamp>`）；`--name <custom>` 写独立 skill 目录。`--dry-run` 只打印将写入的内容摘要/路径。
-- 内容 = 官方 agent-browser skill（discovery stub）改版 + abx 扩展章节：
-  - 找出官方 stub：从已安装 agent-browser npm 包目录 `skills/agent-browser/SKILL.md`（可用 `agent-browser skills path` 或解析 `agent-browser` 路径的 `../skills/agent-browser/SKILL.md`）；找不到时使用 abx 内置副本。
-  - 替换：所有 `agent-browser` 命令变为 `abw`；frontmatter `allowed-tools: Bash(agent-browser:*)` → `Bash(abw:*)`；`name` 改为 skill 名；`skills get core` 等示例变成 `abw skills get core`。
-  - 追加「abx 扩展」章节（中文）：默认 cookie 同步 & `--no-cookie-sync`/`ABX_NO_COOKIE_SYNC=1`；session 规范（`SESSION="$(abw session id --scope worktree)"` 后所有命令带 `--session "$SESSION"`）；什么时候不要同步（测试账号、公开浏览、`--cdp`/`--remote`）；运行中刷新（`abx watch`，手动 `abx inject --session/--cdp/--all-managed`，`--dry-run`）；远程 Chrome（Mac `abx remote up` + 远端 `abw --remote`，`chrome://inspect/#remote-debugging` 前置）；排错（`abx doctor`、`abx status`）；局限（只同步 cookie 不含 localStorage/IndexedDB；DBSC 站点如 Google 复制无效；relay/sink 由管理员配置）。
-  - 替换时注意避免重复替换（`abw` 不应被再替换成 `abw`）；用词边界/一次性替换实现并单测。
-- `abx skill uninstall [--name]`：删除安装的 SKILL.md（有备份可恢复）。
-- 验收：单测输入一段含 `agent-browser` 命令/`Bash(agent-browser:*)` 的 stub，断言输出只含 `abw ...`、包含扩展章节关键词；`--dry-run` 不写文件。
+- 当前实现以 ADR 0014 为准，两份 skill 分离：
+  - `abx skill show [--json]` 只读输出内置的 abx 自身 skill（`crates/abx/skills/abx/SKILL.md`，`name: abx`，不落盘、不安装）；`abx` 不提供 skill install/uninstall。
+  - `abw skill install [--force] [--dry-run]` 读取官方 agent-browser skill（找不到时用内置 stub），替换 `agent-browser` → `abw` 并追加「abx 扩展」章节与 `<!-- managed by abx -->`，写入 `~/.agents/skills/agent-browser/SKILL.md`（已有且未 `--force` 拒绝覆盖；覆盖前备份 `SKILL.md.bak.<timestamp>`）。
+  - `abw skill uninstall [--dry-run]` 恢复最新备份或删除。
+  - `abx init` 自动安装 `abw` 并强制安装改版 skill（先备份旧文件）；`abx uninstall` 恢复/删除。
 
 **M5.3 `abx doctor` / `abx status`**
 
@@ -325,7 +322,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 **M5 实施备注（已交付）**
 
 - `remote` 模块：`RemoteEndpoint::resolve` 合并 `--host/--port` 与 `[remote]` 配置 / `ABX_REMOTE_HOST` / `ABX_REMOTE_PORT`；`ssh_args` 构造 `BatchMode=yes`、`ExitOnForwardFailure=yes`、`ServerAliveInterval=15`、`ServerAliveCountMax=3`、`-N -R 127.0.0.1:<port>:127.0.0.1:<port> <host>`，`watch_loop_script` 包一层 `while true; ...; sleep 3; done`；`RealSpawner` 用 `setsid sh -c` 启动看护进程并把输出追加到 `~/.cache/abx/remote-<port>.log`（0600），pid 以 JSON `{pid,host}` 写入 `remote-<port>.pid`（0600）。`abx remote up` 先查 pid 存活（已在运行直接返回已有 pid），再用 `probe_local_port`（TCP 1.5s）探测本机端口，不可连时报错提示 `chrome://inspect/#remote-debugging` 且不 spawn；`status [--json]` 输出 `{pid,running,host,port,logPath,pidPath}`；`down` 对进程组 `kill -TERM -<pid>`（必要时 `-KILL`）并删 pid 文件；`setup <ssh-host> [--dry-run]` 先通过 ssh 检查 `node --version && npm --version`（解析主版本 >= 22，否则报错不继续），再 `npm install -g abx-cli && abx init --as sink`；`uninstall <ssh-host>` 远端执行 `abx uninstall`。探针/启动器/进程控制均以 trait 注入 mock 测试。
-- `abx skill install|uninstall`：接入已有 `abx::skill`，支持 `--name`、`--force`、`--dry-run`（打印目标路径、行数/字节与 `abx 扩展` 提示，不写文件）；uninstall 有备份时恢复最新 `SKILL.md.bak.*`，否则删除。
+- `abw skill install|uninstall`：由 `abw` 入口拦截处理，接入 `abx::skill`，支持 `--force`、`--dry-run`；`abx skill show` 仅输出 abx 自身 skill。uninstall 有备份时恢复最新 `SKILL.md.bak.*`，否则删除。
 - `doctor` 模块：检查项 `config`、`agent-browser`（路径+版本，缺失为 fail）、`agentcookie`（解析托管/`ABX_AGENTCOOKIE` 并跑 `--version`）、`sidecar`（行数+mtime）、`state`（cookie 数+mtime，解析失败 fail）、`registry`（条目与可注入 managed 数）、`service`（macOS LaunchAgent `launchctl print`；Linux 三个 systemd user 单元 `is-active` 汇总）、`port`（Linux 初始化后探测 relay 监听端口）、`remote`、`skill`（含 `abx 扩展` 标记）；`config::load_lenient` 在配置损坏时退回默认并记入 config fail；输出 JSON envelope `{ok,data:{checks:[{name,status,detail}]}}`，存在 fail 时退出码 1，单项失败不影响其余检查。
 - `status` 模块：`abx status [--json]` 汇总 `state`（存在性、mtime、cookie 数）、`sidecar`（存在性、mtime、行数）、`registry`（总条目、活跃 managed）、`lastInject`（watcher 每次非 dry-run 且实际注入后写 `~/.cache/abx/watch-state.json`：`{lastInjectAt,sessions,cookies}`）、`remote` 状态、`skill` 安装状态。`System` trait 增加默认方法 `modified(path)` 返回 mtime（Unix 秒）。
 - 测试：新增 `abx` 单元测试至 83 个（remote 10、doctor 3、status 2）与 6 个 CLI 集成测试（skill dry-run/force 备份/uninstall 恢复、自定义 skill 名、remote status/setup dry-run/down、remote up 端口未监听报错、doctor JSON 结构、status JSON/文本摘要）；`cargo test --workspace` 共 170 个（abx-core 57、abx 单元 83、CLI 集成 30）。
@@ -344,7 +341,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 **M6 实施备注（已交付）**
 
 - 文档：重写 `README.md`（安装、原理图、Mac source + n37 sink 快速开始、角色表、命令速查、配置与环境变量、排错、本地开发）；新增 `docs/DESIGN.md`（模块结构、路径权限、关键契约、与 PRD 草案差异、真机端到端 9 步清单、已知限制）；`docs/PRD.md` 状态改为已实现、同步 CLI 总览（`--sink-url`、`skill uninstall --dry-run`）与 §10.1 决策结论；新增 ADR 0007。
-- 契约补齐：`abx skill uninstall` 增加 `--dry-run`（不删文件、输出 `[dry-run]` 前缀），并加 CLI 集成测试。
+- 契约补齐：`abw skill uninstall` 支持 `--dry-run`（不删文件、输出 `[dry-run]` 前缀），并加 CLI 集成测试。
 - 打包验证：`cd npm/abx-cli && npm pack --dry-run --json` 通过（包含 `bin/abx.js`、`bin/abw.js`、`lib/run.js`、`package.json`，共 4 个文件）；构造 4 平台假 dist 运行 `bash scripts/publish-npm.sh 0.1.0 <dist> --dry-run` 通过（4 个平台子包 + 主包 `abx-cli` 均输出 dry-run 成功，退出码 0）。
 - 测试：`cargo test --workspace` 共 171 个（abx-core 57、abx 单元 83、CLI 集成 31）；fmt / clippy `-D warnings` / rustdoc `-D warnings` 全绿。
 - 限制：真实环境（Mac Chrome → agentcookie source → n37 relay/sink → `abx sync`/`abx watch` → `abw` 已登录，以及 `abx remote up` + `abw --remote`）与真实 agentcookie GitHub Release 下载无法在当前无对应设备/网络的 WSL2 环境执行，验收步骤已写入 `docs/DESIGN.md` §5 待有网真机复核。

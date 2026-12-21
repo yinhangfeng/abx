@@ -19,6 +19,8 @@ abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）
 
 用法:
   abw [选项] [--] <agent-browser 参数...>
+  abw skill install [--force] [--dry-run]
+  abw skill uninstall [--dry-run]
 
 选项:
   --no-cookie-sync          关闭 cookie 同步：不刷新 state、不注入 --state，
@@ -35,9 +37,26 @@ abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）
   -h, --help                显示本帮助
   -V, --version             显示 abw 版本
 
+子命令:
+  skill install|uninstall   管理改版 agent-browser skill（见 abw skill --help）
+
 其余参数（包括 --session、--state、--cdp、--auto-connect、--help 等）原样透传给
 agent-browser；`--` 之后的内容一律透传。信息命令 `abw skills get core` /
 `abw session id --scope worktree` 不刷新 state、不注入 --state。
+";
+
+const SKILL_HELP: &str = "\
+abw skill — 管理 abw 改版 agent-browser skill
+
+用法:
+  abw skill install [--force] [--dry-run]
+      读取官方 agent-browser skill（找不到时用内置副本），把 agent-browser 替换为 abw、
+      追加 abx 扩展章节，写入 ~/.agents/skills/agent-browser/SKILL.md。
+      已存在时需 --force（覆盖前先备份为 SKILL.md.bak.<ts>）；--dry-run 只打印摘要。
+  abw skill uninstall [--dry-run]
+      恢复最新 SKILL.md.bak.* 备份；没有备份则删除 SKILL.md。
+  abw skill --help
+      显示本帮助
 ";
 
 fn main() -> ExitCode {
@@ -58,6 +77,9 @@ fn main() -> ExitCode {
             }
             _ => {}
         }
+    }
+    if argv.first().is_some_and(|arg| arg == "skill") {
+        return run_skill_command(&argv[1..]);
     }
     let mut parsed = match parse_args(&argv) {
         Ok(parsed) => parsed,
@@ -135,6 +157,116 @@ fn main() -> ExitCode {
         update_registry(&loaded, session, plan.mode);
     }
     run_browser(&browser, &plan)
+}
+
+fn run_skill_command(args: &[String]) -> ExitCode {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprint!("{SKILL_HELP}");
+        return ExitCode::from(2);
+    };
+    if matches!(sub, "-h" | "--help") && args.len() == 1 {
+        print!("{SKILL_HELP}");
+        return ExitCode::SUCCESS;
+    }
+    match sub {
+        "install" => run_skill_install(&args[1..]),
+        "uninstall" => run_skill_uninstall(&args[1..]),
+        other => {
+            eprintln!("abw skill: 未知子命令 `{other}`");
+            eprint!("{SKILL_HELP}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_skill_install(args: &[String]) -> ExitCode {
+    let mut force = false;
+    let mut dry_run = false;
+    for arg in args {
+        match arg.as_str() {
+            "--force" => force = true,
+            "--dry-run" => dry_run = true,
+            "-h" | "--help" => {
+                print!("{SKILL_HELP}");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("abw skill install: 未知参数 `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let loaded = load_config_lenient();
+    let opts = abx::skill::SkillInstallOptions { force, dry_run };
+    match abx::skill::install(&loaded, &opts, None, &abx::system::RealSystem) {
+        Ok(outcome) => {
+            if outcome.dry_run {
+                let preview = abx::skill::preview_abw_skill(&loaded);
+                let lines = preview.content.lines().count();
+                println!(
+                    "[dry-run] 将写入 skill：{}（{} 行，{} 字节，底稿：{}）",
+                    outcome.path.display(),
+                    lines,
+                    preview.content.len(),
+                    preview.source
+                );
+                if let Some(backup) = &outcome.backup {
+                    println!("[dry-run] 覆盖前将备份到：{}", backup.display());
+                }
+            } else if outcome.changed {
+                println!("已安装 skill：{}", outcome.path.display());
+                if let Some(backup) = &outcome.backup {
+                    println!("旧文件已备份：{}", backup.display());
+                }
+            } else {
+                println!("skill 已是最新：{}", outcome.path.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("abw skill install: {err:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_skill_uninstall(args: &[String]) -> ExitCode {
+    let mut dry_run = false;
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            "-h" | "--help" => {
+                print!("{SKILL_HELP}");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("abw skill uninstall: 未知参数 `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let loaded = load_config_lenient();
+    match abx::skill::uninstall(&loaded, dry_run, &abx::system::RealSystem) {
+        Ok(outcome) => {
+            let prefix = if outcome.dry_run { "[dry-run] " } else { "" };
+            if !outcome.changed {
+                println!("{prefix}未发现已安装的 skill：{}", outcome.path.display());
+            } else if let Some(restored) = &outcome.restored_from {
+                println!(
+                    "{prefix}已恢复 skill 备份：{} → {}",
+                    restored.display(),
+                    outcome.path.display()
+                );
+            } else {
+                println!("{prefix}已删除 skill：{}", outcome.path.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("abw skill uninstall: {err:#}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn load_config_lenient() -> LoadedConfig {
