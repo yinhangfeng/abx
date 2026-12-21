@@ -194,7 +194,7 @@ abw --remote open https://example.com            # 只连本机 9222（缺省 [r
 7. 诊断、状态与卸载：
 
 ```bash
-abx doctor [--json]      # config / agent-browser / agentcookie / sidecar / state / registry / service / node / skill
+abx doctor [--json]      # config / agent-browser / agentcookie（仅 source）/ sidecar / state / registry / service / node / skill
 abx status [--json]      # state/sidecar 时间与数量、managed session 数、最后注入时间、node、skill
 abx skill show [--json]  # 只读输出 abx 自身 skill（不落盘、不安装）
 abw skill install [--force] [--dry-run]     # 安装/覆盖 abw 改版 agent-browser skill（先备份旧文件）
@@ -300,7 +300,7 @@ just test         # cargo nextest run --workspace --all-features
 just lint
 ```
 
-当前测试 210 个（`abx-core` 63、`abx` 单元 108、CLI 集成 39）。npm 打包演练（无需登录，仅 dry-run）：
+当前测试 211 个（`abx-core` 63、`abx` 单元 109、CLI 集成 39）。npm 打包演练（无需登录，仅 dry-run）：
 
 ```bash
 cd npm/abx-cli && npm pack --dry-run

@@ -1116,8 +1116,43 @@ fn doctor_json_lists_expected_checks() {
     for expected in ["config", "sidecar", "state", "registry", "skill"] {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }
+    assert!(!names.contains(&"agentcookie"), "默认 off 节点不应检查 agentcookie: {names:?}");
     assert!(checks.iter().all(|c| matches!(c["status"].as_str(), Some("ok" | "warn" | "fail"))));
     assert_eq!(out.status.code(), Some(i32::from(value["ok"] == false)));
+
+    // sink 节点也不需要 agentcookie。
+    fs::create_dir_all(home.path().join(".config/abx")).unwrap();
+    fs::write(
+        home.path().join(".config/abx/config.toml"),
+        "[node]\nid = \"sink-1\"\ncookie_sync = \"sink\"\n",
+    )
+    .unwrap();
+    let out = abx(home.path()).args(["doctor", "--json"]).output().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let names: Vec<&str> = value["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert!(!names.contains(&"agentcookie"), "sink 节点不应检查 agentcookie: {names:?}");
+
+    // source 节点缺少 agentcookie 时应告警。
+    fs::write(
+        home.path().join(".config/abx/config.toml"),
+        "[node]\nid = \"mac-1\"\ncookie_sync = \"source\"\n",
+    )
+    .unwrap();
+    let out = abx(home.path()).args(["doctor", "--json"]).output().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let check = value["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "agentcookie")
+        .expect("source 节点应包含 agentcookie 检查");
+    assert_eq!(check["status"], "warn");
+    assert!(check["detail"].as_str().unwrap().contains("source 节点"));
 }
 
 #[test]

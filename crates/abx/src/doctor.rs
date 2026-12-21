@@ -1,5 +1,6 @@
 //! `abx doctor`：逐项检查环境、文件、常驻服务与隧道状态（单项失败不 panic）。
 
+use abx_core::config::CookieSyncMode;
 use serde::Serialize;
 
 use crate::agent_browser::AgentBrowser;
@@ -125,7 +126,7 @@ fn check_agentcookie(loaded: &LoadedConfig, sys: &dyn System, report: &mut Docto
         report.push(
             "agentcookie",
             CheckStatus::Warn,
-            "未找到托管 agentcookie（运行 abx init 下载，或设置 ABX_AGENTCOOKIE）",
+            "source 节点未找到托管 agentcookie（运行 abx init 下载，或设置 ABX_AGENTCOOKIE）",
         );
     }
 }
@@ -398,7 +399,10 @@ pub fn run_doctor_with(
     let mut report = DoctorReport { checks: Vec::new() };
     check_config(loaded, load_error, sys, &mut report);
     check_agent_browser(loaded, &mut report);
-    check_agentcookie(loaded, sys, &mut report);
+    // 仅 source 节点需要 agentcookie 读取本机 Chrome；sink/off 节点不应因缺少它产生告警。
+    if loaded.config.node.cookie_sync == CookieSyncMode::Source {
+        check_agentcookie(loaded, sys, &mut report);
+    }
     check_sidecar(loaded, sys, &mut report);
     check_state(loaded, sys, &mut report);
     check_registry(loaded, &mut report);
@@ -490,24 +494,50 @@ mod tests {
         };
         let report = run_doctor_with(&loaded, None, &sys);
         let names: Vec<&str> = report.checks.iter().map(|c| c.name.as_str()).collect();
-        for expected in [
-            "config",
-            "agent-browser",
-            "agentcookie",
-            "sidecar",
-            "state",
-            "registry",
-            "service",
-            "node",
-            "skill",
-        ] {
+        for expected in
+            ["config", "agent-browser", "sidecar", "state", "registry", "service", "node", "skill"]
+        {
             assert!(names.contains(&expected), "missing {expected}: {names:?}");
         }
+        // 默认 cookie_sync=off 不需要 agentcookie，不应出现该项检查。
+        assert!(!names.contains(&"agentcookie"), "unexpected agentcookie check: {names:?}");
         assert!(report.checks.iter().any(|c| c.status != CheckStatus::Ok));
         let json = serde_json::to_value(&report).unwrap();
         let arr = json["checks"].as_array().unwrap();
         assert!(arr.iter().all(|c| c["status"].is_string() && c["detail"].is_string()));
         assert!(arr.iter().any(|c| c["status"] == "warn"));
+    }
+
+    #[test]
+    fn doctor_checks_agentcookie_only_for_source_nodes() {
+        let home = tempfile::tempdir().unwrap();
+        let sys = FakeSys {
+            files: RefCell::new(BTreeMap::new()),
+            outputs: RefCell::new(BTreeMap::new()),
+            is_macos: false,
+        };
+        for mode in [CookieSyncMode::Sink, CookieSyncMode::Off] {
+            let mut loaded = loaded(home.path());
+            loaded.config.node.cookie_sync = mode;
+            let report = run_doctor_with(&loaded, None, &sys);
+            assert!(
+                !report.checks.iter().any(|c| c.name == "agentcookie"),
+                "mode={mode:?} 不应检查 agentcookie: {:?}",
+                report.checks
+            );
+        }
+
+        let mut source = loaded(home.path());
+        source.config.node.cookie_sync = CookieSyncMode::Source;
+        let report = run_doctor_with(&source, None, &sys);
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "agentcookie")
+            .expect("source 应检查 agentcookie");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("source 节点"), "{}", check.detail);
+        assert!(check.detail.contains("ABX_AGENTCOOKIE"), "{}", check.detail);
     }
 
     #[test]

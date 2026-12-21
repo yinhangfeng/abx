@@ -189,7 +189,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 ### F10 诊断与状态
 
-- `abx doctor [--json]`：检查 agent-browser 解析路径与版本、agentcookie 二进制与版本、sidecar 更新时间与条数、state 新鲜度、节点配置/服务、session 注册表、skill 安装状态。
+- `abx doctor [--json]`：检查 agent-browser 解析路径与版本、agentcookie 二进制与版本（仅 `cookie_sync=source` 节点检查；sink/off 节点不产生该项告警）、sidecar 更新时间与条数、state 新鲜度、节点配置/服务、session 注册表、skill 安装状态。
 - `abx status [--json]`：人类可读的状态摘要（sidecar/state/活跃 managed session 数/最后注入时间、默认 cookie source 与全部 source 状态、node 的 id/listen/hubs/cookieTargets/hasNetworkToken/hasNodeKey/cookieSync、skill）。
 
 ### F11 配置
