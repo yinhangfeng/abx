@@ -580,7 +580,13 @@ fn init_dry_run_plans_without_writing_files() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("[dry-run]"), "{stdout}");
-    assert!(stdout.contains("systemctl --user daemon-reload"), "{stdout}");
+    if cfg!(target_os = "macos") {
+        assert!(stdout.contains("LaunchAgent 已写入但暂不启动"), "{stdout}");
+        assert!(stdout.contains("launchctl bootstrap"), "{stdout}");
+    } else {
+        assert!(stdout.contains("systemctl --user daemon-reload"), "{stdout}");
+        assert!(stdout.contains("将暂不启动 agentcookie-sink.service"), "{stdout}");
+    }
     assert!(!home.path().join(".config/abx/config.toml").exists());
     assert!(!home.path().join(".config/agentcookie/sink.yaml").exists());
     assert!(!home.path().join(".config/systemd/user").exists());
