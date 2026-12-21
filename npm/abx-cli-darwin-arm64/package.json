@@ -1,0 +1,14 @@
+{
+  "name": "abx-cli-darwin-arm64",
+  "version": "0.0.1-alpha",
+  "description": "Prebuilt abx and abw binaries for abx-cli on macOS arm64.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yinhangfeng/abx.git"
+  },
+  "homepage": "https://github.com/yinhangfeng/abx",
+  "os": ["darwin"],
+  "cpu": ["arm64"],
+  "files": ["bin"]
+}

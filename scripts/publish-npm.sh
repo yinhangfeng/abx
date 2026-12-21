@@ -3,7 +3,8 @@
 #
 # 用法: scripts/publish-npm.sh <version> <dist-dir> [--dry-run]
 #   dist-dir 结构：<platform>/{abx,abw}，platform 取 darwin-arm64/darwin-x64/linux-arm64/linux-x64。
-# 认证：环境变量 NODE_AUTH_TOKEN（GitHub Actions 里来自 secrets.NPM_TOKEN）。
+# 认证：GitHub Actions 的 Trusted Publisher（OIDC，见 .github/workflows/release.yml）；
+#       首次本地占位发布由维护者的 npm 登录态认证。
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
@@ -26,31 +27,38 @@ publish_dir() {
   (cd "$1" && npm publish "${PUBLISH_FLAGS[@]}")
 }
 
-# 1) 平台子包：每个只包含该平台的二进制，用 os/cpu 约束 npm 只装匹配的那一个。
+set_package_version() {
+  node -e '
+    const fs = require("node:fs");
+    const p = process.argv[1];
+    const version = process.argv[2];
+    const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+    pkg.version = version;
+    for (const name of Object.keys(pkg.optionalDependencies || {})) {
+      pkg.optionalDependencies[name] = version;
+    }
+    fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+  ' "$1" "$2"
+}
+
+# 1) 平台子包：manifest 来自 npm/abx-cli-<platform>，二进制来自本次构建。
 for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
   src="$DIST_DIR/$platform"
   if [[ ! -x "$src/abx" || ! -x "$src/abw" ]]; then
     echo "缺少平台产物: $src/{abx,abw}" >&2
     exit 1
   fi
-  os="${platform%%-*}"
-  cpu="${platform##*-}"
+  manifest="$ROOT/npm/abx-cli-$platform/package.json"
+  if [[ ! -f "$manifest" ]]; then
+    echo "缺少平台包 manifest: $manifest" >&2
+    exit 1
+  fi
   pkgdir="$WORK/abx-cli-$platform"
   mkdir -p "$pkgdir/bin"
+  cp "$manifest" "$pkgdir/package.json"
   cp "$src/abx" "$src/abw" "$pkgdir/bin/"
   chmod +x "$pkgdir/bin/abx" "$pkgdir/bin/abw"
-  cat > "$pkgdir/package.json" <<JSON
-{
-  "name": "abx-cli-$platform",
-  "version": "$VERSION",
-  "description": "abx platform binary ($platform)",
-  "license": "MIT",
-  "repository": { "type": "git", "url": "git+https://github.com/yinhangfeng/abx.git" },
-  "os": ["$os"],
-  "cpu": ["$cpu"],
-  "files": ["bin"]
-}
-JSON
+  set_package_version "$pkgdir/package.json" "$VERSION"
   echo "== publish abx-cli-$platform@$VERSION =="
   publish_dir "$pkgdir"
 done
@@ -58,16 +66,6 @@ done
 # 2) 主包：JS shim + optionalDependencies 指向平台子包。
 pkgdir="$WORK/abx-cli"
 cp -R "$ROOT/npm/abx-cli" "$pkgdir"
-node -e '
-const fs = require("node:fs");
-const p = process.argv[1];
-const version = process.argv[2];
-const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
-pkg.version = version;
-for (const name of Object.keys(pkg.optionalDependencies || {})) {
-  pkg.optionalDependencies[name] = version;
-}
-fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
-' "$pkgdir/package.json" "$VERSION"
+set_package_version "$pkgdir/package.json" "$VERSION"
 echo "== publish abx-cli@$VERSION =="
 publish_dir "$pkgdir"

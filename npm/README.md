@@ -1,0 +1,11 @@
+# npm 包
+
+| 包 | 作用 |
+| --- | --- |
+| `abx-cli` | 主包，提供 `abx` / `abw` 两个 bin，并通过 `optionalDependencies` 选择平台包 |
+| `abx-cli-linux-x64` | Linux x64 预编译二进制 |
+| `abx-cli-linux-arm64` | Linux arm64 预编译二进制 |
+| `abx-cli-darwin-x64` | macOS x64 预编译二进制 |
+| `abx-cli-darwin-arm64` | macOS arm64 预编译二进制 |
+
+`0.0.1-alpha` 是用于预留包名和配置 npm Trusted Publisher 的占位版本，平台包尚未包含真实二进制。后续由 tag 触发的 `.github/workflows/release.yml` 构建二进制并发布正式版本；平台包 manifest 以 `npm/abx-cli-<platform>/package.json` 为源，发布脚本会在临时目录里写入版本号并放入本次构建的 `bin/abx` 与 `bin/abw`。
