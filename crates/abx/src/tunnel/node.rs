@@ -6,16 +6,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use abx_core::config::COOKIE_SINK_PORT;
 use abx_core::{ErrorCode, NodeMessage};
 use anyhow::{Context, Result, anyhow};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
 
-use super::client::serve_local_forwarder_with_token_state;
 use super::{
-    AuthLimiter, CookieForward, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT,
-    MAX_CONNECTIONS, RECONNECT_MAX, RECONNECT_MIN, TCP_CONNECT_TIMEOUT, authenticate,
-    bridge_or_log, connect_local, log, port_allowed, read_message, send_error, shutdown_signal,
+    AuthLimiter, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MAX_CONNECTIONS,
+    RECONNECT_MAX, RECONNECT_MIN, TCP_CONNECT_TIMEOUT, authenticate_any, bridge_or_log,
+    connect_local, log, port_allowed, read_message, send_error, shutdown_signal,
     try_acquire_permit, validate_advertise, write_message,
 };
 
@@ -31,94 +31,75 @@ impl std::fmt::Display for TokenRejected {
 
 impl std::error::Error for TokenRejected {}
 
-/// 在阻塞线程池中按网络 token 刷新 agentcookie 配置与服务，失败时做短重试。
-async fn refresh_cookie_secret(
-    scope: &str,
-    cookie_home: Option<&std::path::Path>,
-    config_path: Option<&std::path::Path>,
-    token: &str,
-) {
-    let (Some(home), Some(path)) = (cookie_home, config_path) else {
-        return;
-    };
-    for attempt in 1..=3u32 {
-        let home = home.to_path_buf();
-        let path = path.to_path_buf();
-        let token = token.to_string();
-        let result = tokio::task::spawn_blocking(move || {
-            crate::cookie_sync::refresh_cookie_sync_for_token(&home, &path, &token)
-        })
-        .await;
-        match result {
-            Ok(Ok(true)) => {
-                log(
-                    scope,
-                    "已根据网络 token 自动更新 agentcookie shared_secret 并重启 cookie 服务",
-                );
-                return;
-            }
-            Ok(Ok(false)) => return,
-            Ok(Err(err)) => {
-                if attempt == 3 {
-                    log(
-                        scope,
-                        &format!("自动更新 agentcookie shared_secret 失败（已重试 3 次）: {err:#}"),
-                    );
-                } else {
-                    tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt))).await;
-                }
-            }
-            Err(err) => {
-                if attempt == 3 {
-                    log(scope, &format!("自动更新 agentcookie shared_secret 任务失败: {err}"));
-                } else {
-                    tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt))).await;
-                }
-            }
-        }
-    }
-}
+/// 串行化多个 hub 任务对 config.toml / cookie 配置与服务文件的并发刷新。
+static CONFIG_AND_COOKIE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// 在阻塞线程池中持久化节点 token。
-async fn persist_node_token_async(path: Option<PathBuf>, token: String) -> Result<()> {
+/// 在阻塞线程池中持久化某个 hub 的节点 token（写回对应 `[[node.hubs]]` 条目）。
+async fn persist_hub_token_async(
+    path: Option<PathBuf>,
+    hub_name: String,
+    token: String,
+) -> Result<()> {
     let Some(path) = path else {
         return Ok(());
     };
-    tokio::task::spawn_blocking(move || crate::config::persist_node_token(&path, &token))
-        .await
-        .map_err(|err| anyhow!("保存节点 token 任务失败: {err}"))?
+    tokio::task::spawn_blocking(move || {
+        let _guard =
+            CONFIG_AND_COOKIE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::config::persist_hub_token(&path, &hub_name, &token)
+    })
+    .await
+    .map_err(|err| anyhow!("保存节点 token 任务失败: {err}"))?
+}
+
+/// `abx node` 运行参数中的一个上游 hub。
+#[derive(Debug, Clone)]
+pub struct NodeHubRuntime {
+    /// hub 配置名（同时用于写回 token、派生 `node_key` 与日志）。
+    pub name: String,
+    /// hub 地址。
+    pub address: SocketAddr,
+    /// 当前已持有的网络 token（未审批时为空）。
+    pub token: String,
+}
+
+struct NodeTarget {
+    name: String,
+    address: SocketAddr,
+    token: String,
+    node_key: Option<String>,
 }
 
 struct NodeState {
-    token: Arc<RwLock<String>>,
+    /// 每个已配置 hub 一个 token 槽位；直连 Connect 接受任意一个非空 token。
+    tokens: Vec<Arc<RwLock<String>>>,
     allowed_ports: Vec<u16>,
     auth: AuthLimiter,
     conn_limit: Arc<Semaphore>,
 }
 
-/// 运行普通 node 守护进程：监听直连请求，并主动连接 hub 注册/保持控制连接。
+/// 运行普通 node 守护进程：监听直连请求，并同时连接配置中的所有 hub。
 ///
 /// `allowed_ports` 是允许转发的本机 `127.0.0.1` 端口白名单。
+/// `hubs` 为空时仍正常监听，便于先 `abx init --as node` 再通过 `abx node hub add` 增量配置。
 ///
 /// # Errors
 ///
-/// token / `node_id` 为空、`advertise` 非法、监听绑定失败等返回错误。
+/// token / `node_id` 为空、`advertise` 非法、监听绑定失败或 cookie 转发端口绑定失败等返回错误。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_node(
     listen: SocketAddr,
     node_id: String,
-    token: String,
     node_key: String,
     advertise: Option<String>,
-    hub: SocketAddr,
+    hubs: Vec<NodeHubRuntime>,
     allowed_ports: Vec<u16>,
     config_path: Option<PathBuf>,
     cookie_home: Option<PathBuf>,
-    cookie_forward: Option<CookieForward>,
 ) -> Result<()> {
     if node_key.trim().is_empty() {
         return Err(anyhow!(
-            "缺少节点身份密钥：请执行 `abx init --as node --hub <HOST:PORT>` 自动生成 node_key"
+            "缺少节点身份密钥：请执行 `abx init`（默认 node 角色）自动生成 node_key"
         ));
     }
     if node_id.trim().is_empty() {
@@ -135,21 +116,30 @@ pub async fn run_node(
     if !local.ip().is_loopback() {
         log(&scope, "提示：监听非回环地址；协议为明文 TCP，请仅在可信局域网 / WireGuard 使用");
     }
-    if !token.trim().is_empty() && cookie_home.is_some() && config_path.is_some() {
-        refresh_cookie_secret(&scope, cookie_home.as_deref(), config_path.as_deref(), &token).await;
+    if hubs.is_empty() {
+        log(
+            &scope,
+            "尚未配置 hub；可执行 `abx node hub add <name> <host:port>` 添加，服务会继续监听",
+        );
     }
+    let targets = hubs
+        .into_iter()
+        .map(|hub| NodeTarget {
+            node_key: Some(super::enroll::derive_hub_node_key(&node_key, &hub.name)),
+            name: hub.name,
+            address: hub.address,
+            token: hub.token,
+        })
+        .collect();
     let shutdown = shutdown_signal();
-    serve_node_with_identity(
+    serve_node_multi(
         listener,
         node_id,
-        token,
-        Some(node_key),
         advertise,
-        hub,
+        targets,
         allowed_ports,
         config_path,
         cookie_home,
-        cookie_forward,
         shutdown,
     )
     .await
@@ -179,12 +169,12 @@ where
         allowed_ports,
         None,
         None,
-        None,
         shutdown,
     )
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_node_with_identity<F>(
     listener: TcpListener,
@@ -196,16 +186,49 @@ pub(super) async fn serve_node_with_identity<F>(
     allowed_ports: Vec<u16>,
     config_path: Option<PathBuf>,
     cookie_home: Option<PathBuf>,
-    cookie_forward: Option<CookieForward>,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()>,
+{
+    let target = NodeTarget {
+        name: "hub".to_string(),
+        address: hub,
+        token,
+        node_key: node_key.filter(|s| !s.trim().is_empty()),
+    };
+    serve_node_multi(
+        listener,
+        node_id,
+        advertise,
+        vec![target],
+        allowed_ports,
+        config_path,
+        cookie_home,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_node_multi<F>(
+    listener: TcpListener,
+    node_id: String,
+    advertise: Option<String>,
+    targets: Vec<NodeTarget>,
+    allowed_ports: Vec<u16>,
+    config_path: Option<PathBuf>,
+    cookie_home: Option<PathBuf>,
     shutdown: F,
 ) -> Result<()>
 where
     F: Future<Output = ()>,
 {
     let listen_port = listener.local_addr().context("获取监听地址失败")?.port();
-    let token_state = Arc::new(RwLock::new(token));
+    let token_slots: Vec<Arc<RwLock<String>>> =
+        targets.iter().map(|target| Arc::new(RwLock::new(target.token.clone()))).collect();
     let state = Arc::new(NodeState {
-        token: Arc::clone(&token_state),
+        tokens: token_slots.clone(),
         allowed_ports: allowed_ports.clone(),
         auth: AuthLimiter::new(),
         conn_limit: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
@@ -213,52 +236,62 @@ where
     let accept_task = tokio::spawn(async move {
         serve_node_listener(listener, state).await;
     });
-    let cookie_task = if let Some(forward) = cookie_forward {
-        let listener = TcpListener::bind(forward.listen)
+    // cookie sink 本地服务（仅本机回环，经节点网络隧道访问）
+    let mut sink_task = None;
+    if allowed_ports.contains(&COOKIE_SINK_PORT)
+        && let Some(home) = cookie_home.clone()
+    {
+        let sink_listener = TcpListener::bind(("127.0.0.1", COOKIE_SINK_PORT))
             .await
-            .with_context(|| format!("监听 cookie 转发地址 {} 失败", forward.listen))?;
-        let token_state = Arc::clone(&token_state);
-        Some(tokio::spawn(async move {
-            if let Err(err) = serve_local_forwarder_with_token_state(
-                listener,
-                hub,
-                token_state,
-                forward.target_node,
-                forward.target_port,
-                false,
-            )
-            .await
-            {
-                log("node", &format!("cookie 本地转发器退出: {err:#}"));
-            }
-        }))
-    } else {
-        None
-    };
+            .with_context(|| format!("监听 cookie sink 端口 127.0.0.1:{COOKIE_SINK_PORT} 失败"))?;
+        let fixed_tokens: Vec<String> = token_slots
+            .iter()
+            .filter_map(|slot| slot.read().ok().map(|v| v.clone()))
+            .filter(|v| !v.trim().is_empty())
+            .collect();
+        sink_task = Some(tokio::spawn(crate::cookie_sync::serve_cookie_sink(
+            sink_listener,
+            home,
+            config_path.clone(),
+            fixed_tokens,
+        )));
+    }
+    // cookie source 后台推送循环（按配置 cookie_sync=source 生效；每次循环实时读取配置）
+    if let (Some(home), Some(path)) = (cookie_home.clone(), config_path.clone()) {
+        tokio::spawn(crate::cookie_sync::run_source_worker(home, path));
+    }
     let relay_limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let hub_task = {
-        let advertise = advertise.filter(|s| !s.trim().is_empty());
-        tokio::spawn(async move {
+    let mut hub_tasks = Vec::new();
+    for (index, target) in targets.into_iter().enumerate() {
+        let token_slot = Arc::clone(&token_slots[index]);
+        let advertise = advertise.clone().filter(|s| !s.trim().is_empty());
+        let allowed = allowed_ports.clone();
+        let relay = Arc::clone(&relay_limit);
+        let config_path = config_path.clone();
+        let node_id = node_id.clone();
+        hub_tasks.push(tokio::spawn(async move {
             maintain_hub_connection(
-                hub,
+                target.name,
+                target.address,
                 node_id,
-                node_key.filter(|s| !s.trim().is_empty()),
-                token_state,
+                target.node_key,
+                token_slot,
                 listen_port,
                 advertise,
-                allowed_ports,
-                relay_limit,
+                allowed,
+                relay,
                 config_path,
-                cookie_home,
             )
             .await;
-        })
-    };
+        }));
+    }
     tokio::pin!(shutdown);
     shutdown.await;
     accept_task.abort();
-    hub_task.abort();
-    if let Some(task) = cookie_task {
+    for task in hub_tasks {
+        task.abort();
+    }
+    if let Some(task) = sink_task {
         task.abort();
     }
     Ok(())
@@ -302,8 +335,13 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
     };
     match first {
         NodeMessage::Connect { token, target_port } => {
-            let expected = state.token.read().map(|v| v.clone()).unwrap_or_default();
-            if !authenticate(&state.auth, &expected, peer.ip(), &token, &mut socket).await {
+            let expected: Vec<String> = state
+                .tokens
+                .iter()
+                .filter_map(|slot| slot.read().ok().map(|value| value.clone()))
+                .filter(|value| !value.trim().is_empty())
+                .collect();
+            if !authenticate_any(&state.auth, &expected, peer.ip(), &token, &mut socket).await {
                 return;
             }
             if target_port == 0 {
@@ -334,8 +372,9 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn maintain_hub_connection(
+    hub_name: String,
     hub_addr: SocketAddr,
     node_id: String,
     node_key: Option<String>,
@@ -345,9 +384,8 @@ async fn maintain_hub_connection(
     allowed_ports: Vec<u16>,
     relay_limit: Arc<Semaphore>,
     config_path: Option<PathBuf>,
-    cookie_home: Option<PathBuf>,
 ) {
-    let scope = format!("node {node_id}");
+    let scope = format!("node {node_id} → hub {hub_name}");
     let mut backoff = RECONNECT_MIN;
     loop {
         let started = Instant::now();
@@ -363,8 +401,12 @@ async fn maintain_hub_connection(
             .await
             {
                 Ok(token) => {
-                    if let Err(err) =
-                        persist_node_token_async(config_path.clone(), token.clone()).await
+                    if let Err(err) = persist_hub_token_async(
+                        config_path.clone(),
+                        hub_name.clone(),
+                        token.clone(),
+                    )
+                    .await
                     {
                         log(&scope, &format!("保存节点 token 失败，本轮不继续上线: {err:#}"));
                         Err(err)
@@ -372,17 +414,7 @@ async fn maintain_hub_connection(
                         if let Ok(mut guard) = token_state.write() {
                             (*guard).clone_from(&token);
                         }
-                        refresh_cookie_secret(
-                            &scope,
-                            cookie_home.as_deref(),
-                            config_path.as_deref(),
-                            &token,
-                        )
-                        .await;
-                        log(
-                            &scope,
-                            &format!("hub 已批准加入，已获取节点网络 token（节点 {node_id}）"),
-                        );
+                        log(&scope, "hub 已批准加入，已获取节点网络 token");
                         hub_session(
                             hub_addr,
                             &node_id,
@@ -416,8 +448,12 @@ async fn maintain_hub_connection(
                 log(&scope, &format!("hub 连接失败: {err:#}"));
                 // 网络 token 被轮换（例如 hub 吊销了其他节点）时，已批准节点用 node_key 自动重新获取。
                 if node_key.is_some() && err.downcast_ref::<TokenRejected>().is_some() {
-                    if let Err(persist_err) =
-                        persist_node_token_async(config_path.clone(), String::new()).await
+                    if let Err(persist_err) = persist_hub_token_async(
+                        config_path.clone(),
+                        hub_name.clone(),
+                        String::new(),
+                    )
+                    .await
                     {
                         log(&scope, &format!("清空旧节点 token 失败: {persist_err:#}"));
                     }

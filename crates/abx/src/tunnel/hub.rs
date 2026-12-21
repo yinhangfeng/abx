@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use abx_core::NodeMessage;
+use abx_core::config::COOKIE_SINK_PORT;
 use anyhow::{Context, Result, anyhow};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
@@ -186,38 +187,26 @@ async fn serve_hub_inner<F>(
 where
     F: Future<Output = ()>,
 {
+    let sink_config_path = token_path.clone();
+    let sink_enabled = allowed_ports.contains(&COOKIE_SINK_PORT);
     let state =
         Arc::new(HubState::new(hub_id, token, self_direct, allowed_ports, nodes_path, token_path));
-    let mut last_token = state.current_token();
-    let mut token_tick = tokio::time::interval(Duration::from_secs(2));
-    token_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    token_tick.tick().await;
+    let mut sink_task = None;
+    if sink_enabled && let Some(home) = cookie_home.clone() {
+        let sink_listener = TcpListener::bind(("127.0.0.1", COOKIE_SINK_PORT))
+            .await
+            .with_context(|| format!("监听 cookie sink 端口 127.0.0.1:{COOKIE_SINK_PORT} 失败"))?;
+        let current = state.current_token();
+        sink_task = Some(tokio::spawn(crate::cookie_sync::serve_cookie_sink(
+            sink_listener,
+            home,
+            sink_config_path,
+            vec![current],
+        )));
+    }
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            _ = token_tick.tick() => {
-                let current = state.current_token();
-                if current != last_token {
-                    last_token.clone_from(&current);
-                    if let (Some(home), Some(path)) =
-                        (cookie_home.clone(), state.token_path.clone())
-                    {
-                        let token = current.clone();
-                        tokio::spawn(async move {
-                            let result = tokio::task::spawn_blocking(move || {
-                                crate::cookie_sync::refresh_cookie_sync_for_token(&home, &path, &token)
-                            })
-                            .await;
-                            match result {
-                                Ok(Ok(true)) => log("hub", "检测到网络 token 轮换，已刷新 agentcookie shared_secret 并重启 cookie 服务"),
-                                Ok(Ok(false)) => {}
-                                Ok(Err(err)) => log("hub", &format!("网络 token 轮换后刷新 cookie 服务失败: {err:#}")),
-                                Err(err) => log("hub", &format!("网络 token 轮换后刷新 cookie 服务任务失败: {err}")),
-                            }
-                        });
-                    }
-                }
-            }
             () = &mut shutdown => {
                 log("hub", "收到退出信号，停止监听");
                 break;
@@ -243,6 +232,9 @@ where
                 }
             }
         }
+    }
+    if let Some(task) = sink_task {
+        task.abort();
     }
     // 通知已注册节点断开控制连接，触发客户端重连（进程正常退出/测试优雅关闭时）。
     let _ = state.shutdown_tx.send(true);

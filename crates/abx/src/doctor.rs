@@ -11,10 +11,9 @@ use crate::skill::{DEFAULT_SKILL_NAME, SKILL_MARKER, skill_file_path};
 use crate::sync::read_sidecar;
 use crate::system::System;
 use crate::templates::{
-    LAUNCH_AGENT_FILE, LAUNCH_AGENT_HUB_FILE, LAUNCH_AGENT_HUB_LABEL, LAUNCH_AGENT_LABEL,
-    LAUNCH_AGENT_NODE_FILE, LAUNCH_AGENT_NODE_LABEL, LAUNCH_AGENT_SINK_FILE,
-    LAUNCH_AGENT_SINK_LABEL, LAUNCH_AGENT_WATCH_FILE, LAUNCH_AGENT_WATCH_LABEL, PLIST_MARKER,
-    UNIT_ABX_HUB, UNIT_ABX_NODE, UNIT_ABX_WATCH, UNIT_AGENTCOOKIE_SINK,
+    LAUNCH_AGENT_HUB_FILE, LAUNCH_AGENT_HUB_LABEL, LAUNCH_AGENT_NODE_FILE, LAUNCH_AGENT_NODE_LABEL,
+    LAUNCH_AGENT_WATCH_FILE, LAUNCH_AGENT_WATCH_LABEL, PLIST_MARKER, UNIT_ABX_HUB, UNIT_ABX_NODE,
+    UNIT_ABX_WATCH,
 };
 
 /// 单项检查状态。
@@ -132,17 +131,18 @@ fn check_agentcookie(loaded: &LoadedConfig, sys: &dyn System, report: &mut Docto
 }
 
 fn check_sidecar(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
-    let path = loaded.sidecar_db();
-    if !sys.exists(path) {
+    let path = crate::cookie_sync::resolve_sidecar_path(loaded, None)
+        .unwrap_or_else(|_| loaded.sidecar_db().to_path_buf());
+    if !sys.exists(&path) {
         report.push(
             "sidecar",
             CheckStatus::Warn,
-            format!("不存在：{}（确认 agentcookie source/sink 已运行）", path.display()),
+            format!("不存在：{}（确认 abx node/hub 已运行且 source 已推送）", path.display()),
         );
         return;
     }
-    let mtime = sys.modified(path).map_or_else(|| "未知".to_string(), |t| t.to_string());
-    match read_sidecar(path) {
+    let mtime = sys.modified(&path).map_or_else(|| "未知".to_string(), |t| t.to_string());
+    match read_sidecar(&path) {
         Ok(rows) => report.push(
             "sidecar",
             CheckStatus::Ok,
@@ -195,8 +195,6 @@ fn check_registry(loaded: &LoadedConfig, report: &mut DoctorReport) {
 fn check_macos_launch_agent(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
     let dir = loaded.paths.home.join("Library/LaunchAgents");
     let services = [
-        (LAUNCH_AGENT_FILE, LAUNCH_AGENT_LABEL),
-        (LAUNCH_AGENT_SINK_FILE, LAUNCH_AGENT_SINK_LABEL),
         (LAUNCH_AGENT_WATCH_FILE, LAUNCH_AGENT_WATCH_LABEL),
         (LAUNCH_AGENT_HUB_FILE, LAUNCH_AGENT_HUB_LABEL),
         (LAUNCH_AGENT_NODE_FILE, LAUNCH_AGENT_NODE_LABEL),
@@ -253,7 +251,7 @@ fn check_macos_launch_agent(loaded: &LoadedConfig, sys: &dyn System, report: &mu
 fn check_linux_units(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
     let home = loaded.paths.home.as_path();
     let units_dir = home.join(".config/systemd/user");
-    let units = [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_WATCH, UNIT_ABX_HUB, UNIT_ABX_NODE];
+    let units = [UNIT_ABX_WATCH, UNIT_ABX_HUB, UNIT_ABX_NODE];
     let existing: Vec<&str> =
         units.iter().copied().filter(|u| sys.exists(&units_dir.join(u))).collect();
     if existing.is_empty() {
@@ -290,84 +288,83 @@ fn check_linux_units(loaded: &LoadedConfig, sys: &dyn System, report: &mut Docto
 fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
     let node = &loaded.config.node;
     let has_id = node.id.as_deref().is_some_and(|v| !v.trim().is_empty());
-    let has_hub = node.hub.as_deref().is_some_and(|v| !v.trim().is_empty());
-    if !has_id && !has_hub {
-        report.push(
-            "node",
-            CheckStatus::Warn,
-            "未配置节点网络（可运行 abx init --as hub/node 配置 [node]）",
-        );
-        return;
-    }
-    let has_token = !node.network_token.trim().is_empty();
     let has_node_key = node.node_key.as_deref().is_some_and(|v| !v.trim().is_empty());
-    if !has_token && !has_node_key {
+    let has_root_token = !node.network_token.trim().is_empty();
+    let hub_service_installed = if sys.is_macos() {
+        sys.exists(&loaded.paths.home.join("Library/LaunchAgents").join(LAUNCH_AGENT_HUB_FILE))
+    } else {
+        sys.exists(&loaded.paths.home.join(".config/systemd/user").join(UNIT_ABX_HUB))
+    };
+    if !has_id && node.hubs.is_empty() && !has_root_token && !has_node_key {
+        report.push("node", CheckStatus::Warn, "未配置节点网络（可运行 abx init 配置 [node]）");
+        return;
+    }
+    if !has_root_token && !has_node_key {
         report.push(
             "node",
             CheckStatus::Warn,
-            "节点网络缺少凭据（请执行 abx init --as node --hub ... 自动生成 node_key）",
+            "节点网络缺少凭据（请执行 abx init 自动生成 node_key）",
         );
         return;
     }
-    if has_id && !has_hub {
-        let hub_service_installed = if sys.is_macos() {
-            sys.exists(&loaded.paths.home.join("Library/LaunchAgents").join(LAUNCH_AGENT_HUB_FILE))
-        } else {
-            sys.exists(&loaded.paths.home.join(".config/systemd/user").join(UNIT_ABX_HUB))
-        };
-        if !hub_service_installed {
-            report.push(
-                "node",
-                CheckStatus::Warn,
-                format!(
-                    "id={} listen={} 缺少 [node].hub（若本机是 hub 角色可忽略；普通 node 请执行 abx init --as node --hub ...）",
-                    node.id.as_deref().unwrap_or("-"),
-                    node.listen
-                ),
-            );
-            return;
-        }
+    if node.hubs.is_empty() && !hub_service_installed {
+        report.push(
+            "node",
+            CheckStatus::Warn,
+            format!(
+                "id={} listen={} 尚未添加 hub（若本机是 hub 角色可忽略；普通 node 请执行 abx node hub add <name> <host:port>）",
+                node.id.as_deref().unwrap_or("-"),
+                node.listen
+            ),
+        );
+        return;
     }
+    let hubs_summary = if node.hubs.is_empty() {
+        "-（hub 自身或尚未添加 hub）".to_string()
+    } else {
+        node.hubs
+            .iter()
+            .map(|hub| {
+                format!(
+                    "{}@{} token={}",
+                    hub.name,
+                    hub.address,
+                    if hub.network_token.trim().is_empty() { "未配置" } else { "已配置" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let targets_summary = if node.cookie_targets.is_empty() {
+        "-".to_string()
+    } else {
+        node.cookie_targets
+            .iter()
+            .map(|target| {
+                format!(
+                    "{}=>{}@{}{}",
+                    target.name,
+                    target.node_id,
+                    target.hub,
+                    if target.enabled { "" } else { "(off)" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
     report.push(
         "node",
         CheckStatus::Ok,
         format!(
-            "id={} listen={} hub={} token={} node_key={} cookie_sync={} cookie_target={}",
+            "id={} listen={} hubs=[{}] cookie_targets=[{}] node_key={} cookie_sync={}",
             node.id.as_deref().unwrap_or("-"),
             node.listen,
-            node.hub.as_deref().unwrap_or("-（hub 自身）"),
-            if has_token { "已配置" } else { "未配置" },
+            hubs_summary,
+            targets_summary,
             if has_node_key { "已配置" } else { "未配置" },
             node.cookie_sync.as_str(),
-            node.cookie_target
         ),
     );
-}
-
-fn check_cookie_refresh(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
-    match crate::cookie_sync::read_cookie_refresh_status(&loaded.paths.cache_dir, sys) {
-        Some(status) if status.ok => {
-            let changed =
-                if status.changed { "已更新配置并重启服务" } else { "配置无变化" };
-            report.push(
-                "cookieRefresh",
-                CheckStatus::Ok,
-                format!("上次刷新成功（时间 {}，{changed}）", status.at),
-            );
-        }
-        Some(status) => report.push(
-            "cookieRefresh",
-            CheckStatus::Warn,
-            format!(
-                "上次刷新失败（时间 {}）：{}",
-                status.at,
-                status.error.as_deref().unwrap_or("未知错误")
-            ),
-        ),
-        None => {
-            report.push("cookieRefresh", CheckStatus::Ok, "暂无运行期刷新记录（尚未审批或未启动）");
-        }
-    }
 }
 
 fn check_skill(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
@@ -412,7 +409,6 @@ pub fn run_doctor_with(
     }
     check_node(loaded, sys, &mut report);
     check_skill(loaded, sys, &mut report);
-    check_cookie_refresh(loaded, sys, &mut report);
     report
 }
 
@@ -519,10 +515,10 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded(home.path());
         let mut files = BTreeMap::new();
-        let plist = home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE);
+        let plist = home.path().join("Library/LaunchAgents").join(LAUNCH_AGENT_WATCH_FILE);
         files.insert(plist, format!("{PLIST_MARKER}\n<plist/>"));
         let mut outputs = BTreeMap::new();
-        let key = format!("launchctl print gui/501/{LAUNCH_AGENT_LABEL}");
+        let key = format!("launchctl print gui/501/{LAUNCH_AGENT_WATCH_LABEL}");
         outputs.insert(
             key,
             CommandOutput {
@@ -544,14 +540,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded(home.path());
         let mut files = BTreeMap::new();
-        for unit in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_WATCH] {
+        for unit in [crate::templates::UNIT_AGENTCOOKIE_SINK, UNIT_ABX_WATCH] {
             files.insert(
                 home.path().join(".config/systemd/user").join(unit),
                 "# managed by abx\n".into(),
             );
         }
         let mut outputs = BTreeMap::new();
-        for unit in [UNIT_AGENTCOOKIE_SINK, UNIT_ABX_WATCH] {
+        for unit in [crate::templates::UNIT_AGENTCOOKIE_SINK, UNIT_ABX_WATCH] {
             outputs.insert(
                 format!("systemctl --user is-active {unit}"),
                 CommandOutput {
@@ -584,7 +580,7 @@ mod tests {
         let report = run_doctor_with(&loaded, None, &sys);
         let node = report.checks.iter().find(|c| c.name == "node").unwrap();
         assert_eq!(node.status, CheckStatus::Warn, "{}", node.detail);
-        assert!(node.detail.contains("缺少 [node].hub"), "{}", node.detail);
+        assert!(node.detail.contains("尚未添加 hub"), "{}", node.detail);
 
         sys.files.borrow_mut().insert(
             home.path().join(".config/systemd/user").join(UNIT_ABX_HUB),

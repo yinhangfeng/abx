@@ -1,6 +1,6 @@
 # 0013：由节点网络 token 自动派生 agentcookie shared_secret
 
-- 状态：已接受
+- 状态：已被 [0016](0016-native-cookie-sync.md) 取代
 - 日期：2026-12-21
 - 相关：`docs/adr/0012-unified-node-network-cookie-remote.md`、`crates/abx/src/{templates.rs,cookie_sync.rs,init.rs}`
 

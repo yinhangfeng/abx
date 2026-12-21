@@ -6,7 +6,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::LoadedConfig;
-use crate::cookie_sync::{CookieRefreshStatus, read_cookie_refresh_status};
+use crate::cookie_sync::{
+    CookieSourceStatus, collect_source_statuses, default_source, resolve_sidecar_path,
+};
 use crate::inject::read_state_cookies;
 use crate::registry::RegistryStore;
 use crate::skill::{DEFAULT_SKILL_NAME, SKILL_MARKER, skill_file_path};
@@ -92,6 +94,32 @@ pub struct SkillStatus {
     pub read_error: Option<String>,
 }
 
+/// 单个上游 hub 的配置摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeHubStatus {
+    /// hub 名称。
+    pub name: String,
+    /// hub 地址。
+    pub address: String,
+    /// 是否已获取该 hub 的 token（只报告布尔值）。
+    pub has_network_token: bool,
+}
+
+/// 单个 cookie 同步目标节点的配置摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeCookieTargetStatus {
+    /// 本机内唯一目标名称。
+    pub name: String,
+    /// 经哪个 hub 路由。
+    pub hub: String,
+    /// 目标节点 id（`hub` 表示 hub 自身）。
+    pub node_id: String,
+    /// 是否启用同步。
+    pub enabled: bool,
+}
+
 /// 节点网络配置摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -100,16 +128,16 @@ pub struct NodeStatus {
     pub id: Option<String>,
     /// 监听地址。
     pub listen: String,
-    /// 上游 hub 地址。
-    pub hub: Option<String>,
-    /// 是否已获取节点网络 token（只报告布尔值，不泄露 token）。
+    /// hub 角色自身的共享 token 是否已配置（普通 node 通常为空）。
     pub has_network_token: bool,
     /// 是否已生成 `node_key`（等待审批/自动申请加入的节点身份）。
     pub has_node_key: bool,
     /// cookie 同步角色。
     pub cookie_sync: abx_core::config::CookieSyncMode,
-    /// cookie source 的目标节点 id。
-    pub cookie_target: String,
+    /// 已配置的上游 hub 列表。
+    pub hubs: Vec<NodeHubStatus>,
+    /// 已配置的 cookie 同步目标节点列表。
+    pub cookie_targets: Vec<NodeCookieTargetStatus>,
 }
 
 /// `abx status` 汇总结果。
@@ -126,8 +154,10 @@ pub struct StatusReport {
     pub last_inject: Option<WatchState>,
     /// skill 状态。
     pub skill: SkillStatus,
-    /// 最近一次运行期 cookie 刷新状态。
-    pub cookie_refresh: Option<CookieRefreshStatus>,
+    /// 当前默认 cookie source（`None` 表示尚无默认 source 或使用旧 sidecar）。
+    pub default_cookie_source: Option<String>,
+    /// sink 上已收到的所有 cookie source。
+    pub cookie_sources: Vec<CookieSourceStatus>,
     /// 节点网络配置。
     pub node: NodeStatus,
 }
@@ -146,7 +176,8 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
         path: state_path,
     };
 
-    let sidecar_path = loaded.sidecar_db().to_path_buf();
+    let sidecar_path =
+        resolve_sidecar_path(loaded, None).unwrap_or_else(|_| loaded.sidecar_db().to_path_buf());
     let sidecar_exists = sys.exists(&sidecar_path);
     let sidecar_count =
         if sidecar_exists { read_sidecar(&sidecar_path).ok().map(|rows| rows.len()) } else { None };
@@ -185,11 +216,11 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
             installed: skill_installed,
             read_error: skill_read_error,
         },
-        cookie_refresh: read_cookie_refresh_status(&loaded.paths.cache_dir, sys),
+        default_cookie_source: default_source(loaded),
+        cookie_sources: collect_source_statuses(loaded, sys),
         node: NodeStatus {
             id: loaded.config.node.id.clone(),
             listen: loaded.config.node.listen.clone(),
-            hub: loaded.config.node.hub.clone(),
             has_network_token: !loaded.config.node.network_token.trim().is_empty(),
             has_node_key: loaded
                 .config
@@ -198,7 +229,29 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
                 .as_deref()
                 .is_some_and(|v| !v.trim().is_empty()),
             cookie_sync: loaded.config.node.cookie_sync,
-            cookie_target: loaded.config.node.cookie_target.clone(),
+            hubs: loaded
+                .config
+                .node
+                .hubs
+                .iter()
+                .map(|hub| NodeHubStatus {
+                    name: hub.name.clone(),
+                    address: hub.address.clone(),
+                    has_network_token: !hub.network_token.trim().is_empty(),
+                })
+                .collect(),
+            cookie_targets: loaded
+                .config
+                .node
+                .cookie_targets
+                .iter()
+                .map(|target| NodeCookieTargetStatus {
+                    name: target.name.clone(),
+                    hub: target.hub.clone(),
+                    node_id: target.node_id.clone(),
+                    enabled: target.enabled,
+                })
+                .collect(),
         },
     }
 }

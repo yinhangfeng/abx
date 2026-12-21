@@ -11,7 +11,7 @@ use crate::agent_browser::SessionQuerier;
 use crate::cdp::CookieInjector;
 use crate::config::LoadedConfig;
 use crate::registry::RegistryStore;
-use crate::sync::{SyncOptions, sync};
+use crate::sync::sync;
 
 /// 成功注入的一条目标记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -70,16 +70,30 @@ impl InjectReport {
     }
 }
 
-/// 读取当前 state 里的 cookie；`no_sync=false` 时先按 mtime 刷新 state。
+/// 读取默认 source 当前 state 里的 cookie；`no_sync=false` 时先按 mtime 刷新 state。
 ///
 /// # Errors
 ///
 /// 同步失败、state 不存在或 JSON 无法解析时返回错误。
 pub fn load_state_cookies(loaded: &LoadedConfig, no_sync: bool) -> Result<Vec<StateCookie>> {
+    load_state_cookies_for_source(loaded, no_sync, None)
+}
+
+/// 读取指定 source（`None` 为默认 source）的 state cookie；`no_sync=false` 时先刷新 state。
+///
+/// # Errors
+///
+/// source 非法、同步失败、state 不存在或 JSON 无法解析时返回错误。
+pub fn load_state_cookies_for_source(
+    loaded: &LoadedConfig,
+    no_sync: bool,
+    source: Option<&str>,
+) -> Result<Vec<StateCookie>> {
+    let options = crate::cookie_sync::sync_options_for_source(loaded, source, false)?;
     if !no_sync {
-        sync(&SyncOptions::from_loaded(loaded, false))?;
+        sync(&options)?;
     }
-    read_state_cookies(loaded.state_path())
+    read_state_cookies(&options.state_path)
 }
 
 /// 直接从 state 文件读取 cookie。
@@ -163,6 +177,8 @@ pub struct ManagedInjectOpts<'a> {
     pub active_sessions: &'a [String],
     /// 待注入的 cookie。
     pub cookies: &'a [StateCookie],
+    /// 当前 watcher/inject 对应的规范化 source key（None 为默认 source）。
+    pub cookie_source: Option<&'a str>,
     /// 查询 session 的 cdp-url。
     pub querier: &'a dyn SessionQuerier,
     /// 实际执行注入的注入器。
@@ -206,6 +222,10 @@ pub async fn inject_managed_sessions(
             report.skipped.push(SkippedEntry { session: name, reason: reason.to_string() });
             continue;
         }
+        if entry.cookie_source.as_deref() != opts.cookie_source {
+            report.skipped.push(SkippedEntry { session: name, reason: "other-source".to_string() });
+            continue;
+        }
         if opts.dry_run {
             result.would_inject.push(name);
             continue;
@@ -224,10 +244,13 @@ pub async fn inject_all_managed(
     loaded: &LoadedConfig,
     no_sync: bool,
     dry_run: bool,
+    source: Option<&str>,
     querier: &dyn SessionQuerier,
     injector: &dyn CookieInjector,
 ) -> Result<InjectReport> {
-    let cookies = load_state_cookies(loaded, no_sync)?;
+    let cookies = load_state_cookies_for_source(loaded, no_sync, source)?;
+    let cookie_source = crate::cookie_sync::normalized_source_key(loaded, source)?;
+    let cookie_source_ref = cookie_source.as_deref();
     let store = RegistryStore::new(loaded.paths.registry_path());
     let mut registry = store.load()?;
     let active = querier.list_sessions().context("列出 agent-browser 活跃 session 失败")?;
@@ -235,6 +258,7 @@ pub async fn inject_all_managed(
     let opts = ManagedInjectOpts {
         active_sessions: &active,
         cookies: &cookies,
+        cookie_source: cookie_source_ref,
         querier,
         injector,
         dry_run,

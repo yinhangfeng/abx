@@ -28,6 +28,9 @@ pub struct SessionEntry {
     pub kind: SessionKind,
     /// 最近一次更新时间（Unix 秒）。
     pub updated_at: u64,
+    /// 使用的非默认 cookie source；`None` 表示默认 source。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_source: Option<String>,
 }
 
 impl SessionEntry {
@@ -106,9 +109,29 @@ impl Registry {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
-    /// 写入（或覆盖）一条 session 记录。同名 session 后写覆盖前写。
+    /// 写入（或覆盖）一条 session 记录（默认 source）。同名 session 后写覆盖前写。
     pub fn set(&mut self, name: &str, kind: SessionKind, cookie_sync: bool, now: u64) {
-        self.sessions.insert(name.to_string(), SessionEntry { cookie_sync, kind, updated_at: now });
+        self.set_with_source(name, kind, cookie_sync, None, now);
+    }
+
+    /// 写入（或覆盖）一条 session 记录并记录其使用的非默认 cookie source。
+    pub fn set_with_source(
+        &mut self,
+        name: &str,
+        kind: SessionKind,
+        cookie_sync: bool,
+        cookie_source: Option<&str>,
+        now: u64,
+    ) {
+        self.sessions.insert(
+            name.to_string(),
+            SessionEntry {
+                cookie_sync,
+                kind,
+                updated_at: now,
+                cookie_source: cookie_source.map(str::to_string),
+            },
+        );
     }
 
     /// 删除一条 session 记录。
@@ -168,6 +191,10 @@ mod tests {
         assert_eq!(json["sessions"]["worktree-1"]["cookieSync"], true);
         assert_eq!(json["sessions"]["worktree-1"]["kind"], "managed");
         assert_eq!(json["sessions"]["worktree-1"]["updatedAt"], 1_766_000_000_u64);
+        assert!(json["sessions"]["worktree-1"].get("cookieSource").is_none());
+        registry.set_with_source("worktree-2", SessionKind::Managed, true, Some("mac-2"), 1);
+        let json: serde_json::Value = serde_json::from_str(&registry.to_json().unwrap()).unwrap();
+        assert_eq!(json["sessions"]["worktree-2"]["cookieSource"], "mac-2");
     }
 
     #[test]

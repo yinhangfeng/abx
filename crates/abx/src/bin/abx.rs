@@ -9,7 +9,8 @@ use abx::agent_browser::AgentBrowser;
 use abx::cdp::CdpInjector;
 use abx::config::LoadedConfig;
 use abx::inject::{
-    InjectReport, inject_all_managed, inject_cdp_endpoint, inject_session, load_state_cookies,
+    InjectReport, inject_all_managed, inject_cdp_endpoint, inject_session,
+    load_state_cookies_for_source,
 };
 use abx_core::parse_host_port;
 use anyhow::Error;
@@ -50,6 +51,85 @@ enum HubAction {
     Nodes,
 }
 
+/// `abx node hub` 子命令：管理 node 连接的多个 hub（仅连接关系，cookie 目标独立管理）。
+#[derive(Debug, Subcommand)]
+enum NodeHubAction {
+    /// 添加一个上游 hub（默认同时启用向 hub 自身的 cookie 同步，可随后单独关闭）。
+    Add {
+        /// 本机内唯一的 hub 名称（用于 CLI 选择、服务名与派生密钥）。
+        name: String,
+        /// hub 地址（`host:port`）。
+        address: String,
+    },
+    /// 列出已配置的 hub。
+    List {
+        /// 输出 JSON envelope。
+        #[arg(long)]
+        json: bool,
+    },
+    /// 移除一个 hub（同时移除经由它路由的 cookie 同步目标）。
+    Remove {
+        /// hub 名称。
+        name: String,
+    },
+    /// 开启/关闭向某个 hub 自身的 cookie 同步（默认目标节点的快捷方式）。
+    Cookie {
+        /// hub 名称。
+        name: String,
+        /// `on` 或 `off`。
+        #[arg(value_name = "on|off")]
+        mode: String,
+    },
+}
+
+/// `abx node cookie` 子命令：管理 source 节点向哪些目标节点同步 cookie。
+#[derive(Debug, Subcommand)]
+enum NodeCookieAction {
+    /// 列出所有 cookie 同步目标节点。
+    List {
+        /// 输出 JSON envelope。
+        #[arg(long)]
+        json: bool,
+    },
+    /// 添加一个目标节点（任意节点均可作为目标，经其所属 hub 路由）。
+    Add {
+        /// 本机内唯一的目标名称（用于配置目录与服务名）。
+        name: String,
+        /// 目标节点，格式 `<hub>/<node_id>`；`<hub>/hub` 表示 hub 自身。
+        target: String,
+    },
+    /// 移除一个目标节点（同时停用并清理其 source 服务）。
+    Remove {
+        /// 目标名称。
+        name: String,
+    },
+    /// 开启向该目标节点的 cookie 同步。
+    On {
+        /// 目标名称。
+        name: String,
+    },
+    /// 关闭向该目标节点的 cookie 同步。
+    Off {
+        /// 目标名称。
+        name: String,
+    },
+}
+
+/// `abx node` 子命令。
+#[derive(Debug, Subcommand)]
+enum NodeAction {
+    /// 管理 node 连接的 hub。
+    Hub {
+        #[command(subcommand)]
+        action: NodeHubAction,
+    },
+    /// 管理 cookie 同步的目标节点。
+    Cookie {
+        #[command(subcommand)]
+        action: NodeCookieAction,
+    },
+}
+
 /// abx 子命令。
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -70,16 +150,10 @@ enum Command {
         /// 直连公告地址（缺省由 hub 使用来源 IP + 监听端口推断）。
         #[arg(long, value_name = "HOST:PORT")]
         advertise: Option<String>,
-        /// node 要加入的 hub 地址。
-        #[arg(long, value_name = "HOST:PORT")]
-        hub: Option<String>,
         /// 覆盖自动选择的 cookie 同步角色：`source` / `sink` / `off`
         /// （默认 hub 和 Linux node 为 sink，macOS node 为 source）。
         #[arg(long, value_name = "ROLE")]
         cookie_sync: Option<String>,
-        /// cookie source 的转发目标节点 id（缺省 `hub`，即 hub 自身）。
-        #[arg(long, value_name = "NODE_ID")]
-        cookie_target: Option<String>,
     },
     /// 运行 hub 节点（管理命令：`abx hub pending|approve|revoke|nodes`）。
     Hub {
@@ -96,8 +170,11 @@ enum Command {
         #[arg(long, value_name = "HOST:PORT")]
         advertise: Option<String>,
     },
-    /// 运行普通 node：监听直连请求并主动连接 hub 注册。
+    /// 运行普通 node：监听直连请求并同时连接所有已配置 hub（`abx node hub ...` 管理 hub）。
     Node {
+        /// 管理子命令；省略时作为守护进程运行 node。
+        #[command(subcommand)]
+        action: Option<NodeAction>,
         /// 节点 id（缺省取配置 `[node].id`）。
         #[arg(long, value_name = "ID")]
         id: Option<String>,
@@ -107,9 +184,6 @@ enum Command {
         /// 注册给 hub 的直连地址（缺省取配置 `[node].advertise`）。
         #[arg(long, value_name = "HOST:PORT")]
         advertise: Option<String>,
-        /// hub 地址（缺省取配置 `[node].hub`）。
-        #[arg(long, value_name = "HOST:PORT")]
-        hub: Option<String>,
     },
     /// 将本地端口经节点网络转发到目标 node 的指定端口。
     Connect {
@@ -122,8 +196,8 @@ enum Command {
         /// 本地监听地址（缺省 `127.0.0.1:0`，由系统分配端口并打印实际地址）。
         #[arg(long, value_name = "HOST:PORT")]
         local: Option<String>,
-        /// hub 地址（缺省取配置 `[node].hub`）。
-        #[arg(long, value_name = "HOST:PORT")]
+        /// hub 名称或地址（仅配置一个 hub 时可省略）。
+        #[arg(long, value_name = "NAME|HOST:PORT")]
         hub: Option<String>,
         /// 处理一个连接后退出（测试/一次性用途）。
         #[arg(long)]
@@ -135,8 +209,11 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// 从 agentcookie sidecar 生成 storageState。
+    /// 从 sink 的 sidecar 生成 storageState。
     Sync {
+        /// 指定 cookie source（缺省使用 sink 的默认 source）。
+        #[arg(long, value_name = "SOURCE")]
+        source: Option<String>,
         /// 无条件重建。
         #[arg(long)]
         force: bool,
@@ -146,6 +223,9 @@ enum Command {
     },
     /// 常驻监听 sidecar 变化，并给 managed session 增量重注入 cookie。
     Watch {
+        /// 只监听指定 source 的快照（缺省使用默认 source）。
+        #[arg(long, value_name = "SOURCE")]
+        source: Option<String>,
         /// 轮询间隔（毫秒）。
         #[arg(long, value_name = "MS")]
         interval: Option<u64>,
@@ -158,6 +238,9 @@ enum Command {
     },
     /// 手动向指定 session / CDP 端点 / 全部 managed session 注入一次。
     Inject {
+        /// 使用指定 source 的快照（缺省使用默认 source）。
+        #[arg(long, value_name = "SOURCE")]
+        source: Option<String>,
         /// 目标 agent-browser session 名。
         #[arg(long, conflicts_with_all = ["cdp", "all_managed"])]
         session: Option<String>,
@@ -225,35 +308,25 @@ fn main() -> ExitCode {
     };
     match command {
         Command::Hub { action, id, listen, advertise } => cmd_hub(action, id, listen, advertise),
-        Command::Node { id, listen, advertise, hub } => cmd_node(id, listen, advertise, hub),
+        Command::Node { action, id, listen, advertise } => match action {
+            Some(NodeAction::Hub { action }) => cmd_node_hub(action),
+            Some(NodeAction::Cookie { action }) => cmd_node_cookie(action),
+            None => cmd_node(id, listen, advertise),
+        },
         Command::Connect { node, remote, local, hub, once } => {
             cmd_connect(node, remote, local, hub, once)
         }
-        Command::Sync { force, json } => cmd_sync(force, json),
-        Command::Init {
-            r#as,
-            dry_run,
-            node_id,
-            listen,
-            advertise,
-            hub,
-            cookie_sync,
-            cookie_target,
-        } => cmd_init(InitCli {
-            r#as,
-            dry_run,
-            node_id,
-            listen,
-            advertise,
-            hub,
-            cookie_sync,
-            cookie_target,
-        }),
+        Command::Sync { source, force, json } => cmd_sync(source.as_deref(), force, json),
+        Command::Init { r#as, dry_run, node_id, listen, advertise, cookie_sync } => {
+            cmd_init(InitCli { r#as, dry_run, node_id, listen, advertise, cookie_sync })
+        }
         Command::Uninstall { dry_run } => cmd_uninstall(dry_run),
         Command::Agentcookie { args } => cmd_agentcookie(&args),
-        Command::Watch { interval, dry_run, json } => cmd_watch(interval, dry_run, json),
-        Command::Inject { session, cdp, all_managed, no_sync, dry_run, json } => {
-            cmd_inject(InjectCli { session, cdp, all_managed, no_sync, dry_run, json })
+        Command::Watch { source, interval, dry_run, json } => {
+            cmd_watch(source.as_deref(), interval, dry_run, json)
+        }
+        Command::Inject { source, session, cdp, all_managed, no_sync, dry_run, json } => {
+            cmd_inject(InjectCli { source, session, cdp, all_managed, no_sync, dry_run, json })
         }
         Command::Skill { command } => cmd_skill(command),
         Command::Doctor { json } => cmd_doctor(json),
@@ -337,13 +410,6 @@ fn cmd_hub(
         Ok(runtime) => runtime,
         Err(code) => return code,
     };
-    if let Err(err) = abx::cookie_sync::refresh_cookie_sync_for_token(
-        &loaded.paths.home,
-        &loaded.paths.config_path,
-        &token,
-    ) {
-        eprintln!("abx hub: 同步 agentcookie shared_secret 失败（继续启动 hub）: {err:#}");
-    }
     let allowed_ports = loaded.config.allowed_target_ports();
     let nodes_path = loaded.paths.hub_nodes_path();
     let token_path = Some(loaded.paths.config_path.clone());
@@ -369,23 +435,10 @@ fn cmd_hub(
 }
 
 fn refresh_hub_cookie_after_rotation(loaded: &LoadedConfig) {
-    println!("已轮换网络 token；其他已批准节点会在重连后自动重新获取 token");
-    let new_token = std::fs::read_to_string(&loaded.paths.config_path)
-        .ok()
-        .and_then(|text| abx_core::config::Config::parse(&text).ok())
-        .map(|cfg| cfg.node.network_token.trim().to_string())
-        .unwrap_or_default();
-    if new_token.is_empty() {
-        eprintln!(
-            "警告: token 已轮换，但读取新配置中的 network_token 失败；hub 的运行中进程会在检测到配置变化后刷新 cookie 服务，也可重启 abx hub 或重新执行 abx init"
-        );
-    } else if let Err(err) = abx::cookie_sync::refresh_cookie_sync_for_token(
-        &loaded.paths.home,
-        &loaded.paths.config_path,
-        &new_token,
-    ) {
-        eprintln!("警告: 已轮换 token，但更新 hub 的 agentcookie shared_secret 失败: {err:#}");
-    }
+    let _ = loaded;
+    println!(
+        "已轮换网络 token；其他已批准节点会在重连后自动重新获取 token，原生 cookie 同步会直接使用新 token 加解密（无需刷新额外服务）"
+    );
 }
 
 fn cmd_hub_action(loaded: &LoadedConfig, action: HubAction) -> ExitCode {
@@ -474,12 +527,8 @@ fn cmd_hub_action(loaded: &LoadedConfig, action: HubAction) -> ExitCode {
     }
 }
 
-fn cmd_node(
-    id: Option<String>,
-    listen: Option<String>,
-    advertise: Option<String>,
-    hub: Option<String>,
-) -> ExitCode {
+#[allow(clippy::too_many_lines)]
+fn cmd_node(id: Option<String>, listen: Option<String>, advertise: Option<String>) -> ExitCode {
     let loaded = match abx::config::load() {
         Ok(loaded) => loaded,
         Err(err) => return report_error(false, &err),
@@ -494,23 +543,13 @@ fn cmd_node(
         Err(code) => return code,
     };
     let listen_text = listen.unwrap_or_else(|| loaded.config.node.listen.clone());
-    let token = loaded.config.node.network_token.clone();
     let node_key = loaded.config.node.node_key.clone().unwrap_or_default();
     if node_key.trim().is_empty() {
         eprintln!(
-            "abx node: 缺少节点身份密钥，请执行 `abx init --as node --hub <HOST:PORT>` 自动生成 node_key"
+            "abx node: 缺少节点身份密钥，请执行 `abx init`（默认 node 角色）自动生成 node_key"
         );
         return ExitCode::from(2);
     }
-    let hub_text = match require_flag_or_config(
-        "abx node",
-        hub,
-        loaded.config.node.hub.as_deref(),
-        "--hub 或配置 [node].hub",
-    ) {
-        Ok(value) => value,
-        Err(code) => return code,
-    };
     let advertise =
         advertise.or_else(|| loaded.config.node.advertise.clone()).filter(|v| !v.trim().is_empty());
     let listen_hp = match parse_host_port(&listen_text) {
@@ -520,20 +559,13 @@ fn cmd_node(
             return ExitCode::from(2);
         }
     };
-    let cookie_forward =
-        if loaded.config.node.cookie_sync == abx_core::config::CookieSyncMode::Source {
-            let target_node = {
-                let target = loaded.config.node.cookie_target.trim();
-                if target.is_empty() { "hub".to_string() } else { target.to_string() }
-            };
-            Some((
-                abx_core::config::COOKIE_FORWARD_LISTEN.to_string(),
-                target_node,
-                abx_core::config::COOKIE_SINK_PORT,
-            ))
-        } else {
-            None
-        };
+    let hub_specs: Vec<HubRuntimeSpec> = loaded
+        .config
+        .node
+        .hubs
+        .iter()
+        .map(|hub| (hub.name.clone(), hub.address.clone(), hub.network_token.clone()))
+        .collect();
     let runtime = match runtime_or_exit("abx node") {
         Ok(runtime) => runtime,
         Err(code) => return code,
@@ -543,26 +575,22 @@ fn cmd_node(
     let cookie_home = abx::config::home_dir().ok();
     let result = runtime.block_on(async move {
         let addr = abx::tunnel::resolve_socket_addr(&listen_hp.to_string()).await?;
-        let hub_addr = abx::tunnel::resolve_socket_addr(&hub_text).await?;
-        let cookie_forward = match cookie_forward {
-            Some((listen, target_node, target_port)) => Some(abx::tunnel::CookieForward {
-                listen: abx::tunnel::resolve_socket_addr(&listen).await?,
-                target_node,
-                target_port,
-            }),
-            None => None,
-        };
+        let mut runtime_hubs = Vec::with_capacity(hub_specs.len());
+        for (name, address, token) in hub_specs {
+            let hub_addr = abx::tunnel::resolve_socket_addr(&address)
+                .await
+                .map_err(|err| anyhow::anyhow!("解析 hub `{name}` 地址 `{address}` 失败: {err}"))?;
+            runtime_hubs.push(abx::tunnel::NodeHubRuntime { name, address: hub_addr, token });
+        }
         abx::tunnel::run_node(
             addr,
             node_id,
-            token,
             node_key,
             advertise,
-            hub_addr,
+            runtime_hubs,
             allowed_ports,
             config_path,
             cookie_home,
-            cookie_forward,
         )
         .await
     });
@@ -572,6 +600,469 @@ fn cmd_node(
     }
 }
 
+fn parse_on_off(raw: &str, what: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        other => Err(format!("无效的 {what} 取值 `{other}`（可选：on、off）")),
+    }
+}
+
+type HubRuntimeSpec = (String, String, String);
+
+fn unique_cookie_target_name(node: &abx_core::config::NodeConfig, base: &str) -> String {
+    if node.cookie_target_by_name(base).is_none() {
+        return base.to_string();
+    }
+    let mut counter = 2usize;
+    loop {
+        let candidate = format!("{base}-{counter}");
+        if node.cookie_target_by_name(&candidate).is_none() {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn find_default_hub_cookie_target(
+    node: &abx_core::config::NodeConfig,
+    hub_name: &str,
+) -> Option<usize> {
+    node.cookie_targets.iter().position(|target| target.hub == hub_name && target.node_id == "hub")
+}
+
+fn restart_node_service_after_config_change(sys: &dyn abx::system::System, home: &std::path::Path) {
+    let uid = sys.uid().unwrap_or(501);
+    if sys.is_macos() {
+        let plist = home.join("Library/LaunchAgents").join(abx::templates::LAUNCH_AGENT_NODE_FILE);
+        if !sys.exists(&plist) {
+            println!("提示: 尚未安装 abx-node 服务；运行 `abx node` 或先执行 `abx init`");
+            return;
+        }
+        let target = format!("gui/{uid}/{}", abx::templates::LAUNCH_AGENT_NODE_LABEL);
+        match sys.run("launchctl", &["kickstart", "-k", &target]) {
+            Ok(out) if out.success => println!("已重启 abx-node 服务以应用新配置"),
+            Ok(out) => eprintln!(
+                "警告: 重启 abx-node 失败（{}）；请手工执行: launchctl kickstart -k {target}",
+                out.stderr.trim()
+            ),
+            Err(err) => eprintln!("警告: 无法执行 launchctl（{err:#}）"),
+        }
+    } else {
+        let unit = home.join(".config/systemd/user").join(abx::templates::UNIT_ABX_NODE);
+        if !sys.exists(&unit) {
+            println!("提示: 尚未安装 abx-node.service；运行 `abx node` 或先执行 `abx init`");
+            return;
+        }
+        match sys.run("systemctl", &["--user", "restart", abx::templates::UNIT_ABX_NODE]) {
+            Ok(out) if out.success => println!("已重启 abx-node 服务以应用新配置"),
+            Ok(out) => eprintln!(
+                "警告: 重启 abx-node 失败（{}）；请手工执行: systemctl --user restart {}",
+                out.stderr.trim(),
+                abx::templates::UNIT_ABX_NODE
+            ),
+            Err(err) => eprintln!("警告: 无法执行 systemctl（{err:#}）"),
+        }
+    }
+}
+
+fn apply_hub_config_change(
+    _loaded: &LoadedConfig,
+    sys: &dyn abx::system::System,
+) -> Result<(), Error> {
+    let reloaded = abx::config::load()?;
+    let summary = abx::init::refresh_cookie_configuration(&reloaded, sys, false)?;
+    for action in &summary.actions {
+        println!("{action}");
+    }
+    for warning in &summary.warnings {
+        eprintln!("警告: {warning}");
+    }
+    restart_node_service_after_config_change(sys, &reloaded.paths.home);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    let sys = abx::system::RealSystem;
+    match action {
+        NodeHubAction::List { json } => {
+            if json {
+                let envelope = serde_json::json!({
+                    "ok": true,
+                    "data": {
+                        "id": loaded.config.node.id,
+                        "hubs": loaded.config.node.hubs.iter().map(|hub| {
+                            serde_json::json!({
+                                "name": hub.name,
+                                "address": hub.address,
+                                "hasToken": !hub.network_token.trim().is_empty(),
+                            })
+                        }).collect::<Vec<_>>(),
+                    }
+                });
+                println!("{envelope}");
+            } else if loaded.config.node.hubs.is_empty() {
+                println!("尚未配置 hub。执行 `abx node hub add <name> <host:port>` 添加。");
+            } else {
+                println!("NAME             ADDRESS                  TOKEN");
+                for hub in &loaded.config.node.hubs {
+                    println!(
+                        "{:<16} {:<24} {}",
+                        hub.name,
+                        hub.address,
+                        if hub.network_token.trim().is_empty() { "待审批" } else { "已获取" },
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        NodeHubAction::Add { name, address } => {
+            let name = name.trim().to_string();
+            if let Err(err) = abx::templates::validate_hub_name(&name) {
+                eprintln!("abx node hub add: {err}");
+                return ExitCode::from(2);
+            }
+            if loaded.config.node.hubs.iter().any(|hub| hub.name == name) {
+                eprintln!("abx node hub add: 已存在同名 hub `{name}`");
+                return ExitCode::from(2);
+            }
+            let address = address.trim().to_string();
+            match parse_host_port(&address) {
+                Ok(hp) if hp.port != 0 => {}
+                Ok(_) => {
+                    eprintln!("abx node hub add: 无效的 hub 地址 `{address}`：端口不能为 0");
+                    return ExitCode::from(2);
+                }
+                Err(err) => {
+                    eprintln!("abx node hub add: 无效的 hub 地址 `{address}`：{err}");
+                    return ExitCode::from(2);
+                }
+            }
+            let target_name = unique_cookie_target_name(&loaded.config.node, &name);
+            let hub = abx_core::config::NodeHub {
+                name: name.clone(),
+                address: address.clone(),
+                network_token: String::new(),
+            };
+            let target = abx_core::config::NodeCookieTarget {
+                name: target_name.clone(),
+                hub: name.clone(),
+                node_id: "hub".to_string(),
+                enabled: true,
+            };
+            let config_path = loaded.paths.config_path.clone();
+            let apply = abx::config::update_node_config(&config_path, |node| {
+                node.hubs.push(hub.clone());
+                node.cookie_targets.push(target.clone());
+                Ok(())
+            });
+            if let Err(err) = apply {
+                return report_error(false, &err);
+            }
+            println!("已添加 hub `{name}` → {address}");
+            if loaded.config.node.cookie_sync == abx_core::config::CookieSyncMode::Source {
+                println!(
+                    "已默认启用向该 hub 自身同步 cookie（目标 `{target_name}`）；可用 `abx node cookie off {target_name}` 关闭，或用 `abx node cookie add <name> {name}/<node_id>` 追加其他目标节点"
+                );
+            } else {
+                println!(
+                    "已保存默认 cookie 目标 `{target_name}`（{name} 自身）；当前 cookie_sync={} 不推送 cookie，额外目标可用 `abx node cookie add <name> {name}/<node_id>` 添加，切换到 source 后生效",
+                    loaded.config.node.cookie_sync.as_str(),
+                );
+            }
+            if let Err(err) = apply_hub_config_change(&loaded, &sys) {
+                eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
+            }
+            println!(
+                "节点将自动向该 hub 申请加入；请在 hub 上执行 `abx hub approve {}`（可在 `abx status` 查看 token 状态）",
+                loaded.config.node.id.as_deref().unwrap_or("<node-id>")
+            );
+            ExitCode::SUCCESS
+        }
+        NodeHubAction::Remove { name } => {
+            let name = name.trim().to_string();
+            if !loaded.config.node.hubs.iter().any(|hub| hub.name == name) {
+                eprintln!("abx node hub remove: 不存在 hub `{name}`");
+                return ExitCode::from(2);
+            }
+            let removed_targets = loaded
+                .config
+                .node
+                .cookie_targets
+                .iter()
+                .filter(|target| target.hub == name)
+                .count();
+            let config_path = loaded.paths.config_path.clone();
+            if let Err(err) = abx::config::update_node_config(&config_path, |node| {
+                node.hubs.retain(|hub| hub.name != name);
+                node.cookie_targets.retain(|target| target.hub != name);
+                Ok(())
+            }) {
+                return report_error(false, &err);
+            }
+            println!("已移除 hub `{name}`（同时移除 {removed_targets} 个经由它的 cookie 目标）");
+            if let Err(err) = apply_hub_config_change(&loaded, &sys) {
+                eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
+            }
+            ExitCode::SUCCESS
+        }
+        NodeHubAction::Cookie { name, mode } => {
+            let name = name.trim().to_string();
+            let enabled = match parse_on_off(&mode, "mode") {
+                Ok(value) => value,
+                Err(err) => {
+                    eprintln!("abx node hub cookie: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            if !loaded.config.node.hubs.iter().any(|hub| hub.name == name) {
+                eprintln!("abx node hub cookie: 不存在 hub `{name}`");
+                return ExitCode::from(2);
+            }
+            let existing = find_default_hub_cookie_target(&loaded.config.node, &name);
+            if existing.is_none() && !enabled {
+                eprintln!(
+                    "abx node hub cookie: hub `{name}` 当前没有默认目标；可用 `abx node cookie list` 查看并用 `abx node cookie off <目标名>` 关闭"
+                );
+                return ExitCode::from(2);
+            }
+            let config_path = loaded.paths.config_path.clone();
+            let new_target_name = unique_cookie_target_name(&loaded.config.node, &name);
+            if let Err(err) = abx::config::update_node_config(&config_path, |node| {
+                if let Some(index) = find_default_hub_cookie_target(node, &name) {
+                    node.cookie_targets[index].enabled = enabled;
+                } else {
+                    node.cookie_targets.push(abx_core::config::NodeCookieTarget {
+                        name: new_target_name.clone(),
+                        hub: name.clone(),
+                        node_id: "hub".to_string(),
+                        enabled,
+                    });
+                }
+                Ok(())
+            }) {
+                return report_error(false, &err);
+            }
+            println!(
+                "已将 hub `{name}` 自身（默认 cookie 目标）的同步设为 {}",
+                if enabled { "on" } else { "off" }
+            );
+            if let Err(err) = apply_hub_config_change(&loaded, &sys) {
+                eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_node_cookie(action: NodeCookieAction) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    let sys = abx::system::RealSystem;
+    match action {
+        NodeCookieAction::List { json } => {
+            if json {
+                let envelope = serde_json::json!({
+                    "ok": true,
+                    "data": {
+                        "id": loaded.config.node.id,
+                        "role": loaded.config.node.cookie_sync.as_str(),
+                        "targets": loaded.config.node.cookie_targets.iter().map(|target| {
+                            serde_json::json!({
+                                "name": target.name,
+                                "hub": target.hub,
+                                "nodeId": target.node_id,
+                                "enabled": target.enabled,
+                            })
+                        }).collect::<Vec<_>>(),
+                    }
+                });
+                println!("{envelope}");
+            } else if loaded.config.node.cookie_targets.is_empty() {
+                println!(
+                    "尚未配置 cookie 目标节点。执行 `abx node cookie add <name> <hub>/<node_id>` 添加。"
+                );
+            } else {
+                println!("NAME             HUB            NODE               ENABLED");
+                for target in &loaded.config.node.cookie_targets {
+                    println!(
+                        "{:<16} {:<14} {:<18} {}",
+                        target.name,
+                        target.hub,
+                        target.node_id,
+                        if target.enabled { "on" } else { "off" },
+                    );
+                }
+                if loaded.config.node.cookie_sync != abx_core::config::CookieSyncMode::Source {
+                    println!(
+                        "提示: 当前 cookie_sync={}；目标节点仅在 source 角色下生效",
+                        loaded.config.node.cookie_sync.as_str()
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        NodeCookieAction::Add { name, target } => {
+            let name = name.trim().to_string();
+            if let Err(err) = abx::templates::validate_cookie_target_name(&name) {
+                eprintln!("abx node cookie add: {err}");
+                return ExitCode::from(2);
+            }
+            if loaded.config.node.cookie_target_by_name(&name).is_some() {
+                eprintln!("abx node cookie add: 已存在同名目标 `{name}`");
+                return ExitCode::from(2);
+            }
+            let raw = target.trim();
+            let Some((hub_selector, node_id)) = raw.split_once('/') else {
+                eprintln!(
+                    "abx node cookie add: 目标格式应为 `<hub>/<node_id>`（例如 `win11/n37`）"
+                );
+                return ExitCode::from(2);
+            };
+            let (hub_selector, node_id) = (hub_selector.trim(), node_id.trim());
+            if let Err(err) = abx::tunnel::enroll::validate_node_id(node_id) {
+                eprintln!("abx node cookie add: {err}");
+                return ExitCode::from(2);
+            }
+            let Some(hub) = loaded
+                .config
+                .node
+                .hubs
+                .iter()
+                .find(|hub| hub.name == hub_selector || hub.address == hub_selector)
+            else {
+                eprintln!(
+                    "abx node cookie add: 未找到 hub `{hub_selector}`（请先执行 `abx node hub add <name> <host:port>`）"
+                );
+                return ExitCode::from(2);
+            };
+            let hub_name = hub.name.clone();
+            let new_target = abx_core::config::NodeCookieTarget {
+                name: name.clone(),
+                hub: hub_name.clone(),
+                node_id: node_id.to_string(),
+                enabled: true,
+            };
+            let config_path = loaded.paths.config_path.clone();
+            let target_for_update = new_target.clone();
+            if let Err(err) = abx::config::update_node_config(&config_path, |node| {
+                node.cookie_targets.push(target_for_update.clone());
+                Ok(())
+            }) {
+                return report_error(false, &err);
+            }
+            println!(
+                "已添加 cookie 目标 `{name}` → {node_id}@{hub_name}（经节点网络推送，默认开启）"
+            );
+            if loaded.config.node.cookie_sync != abx_core::config::CookieSyncMode::Source {
+                println!(
+                    "提示: 当前 cookie_sync={}；目标配置已保存，切换到 source 后生效",
+                    loaded.config.node.cookie_sync.as_str()
+                );
+            }
+            if let Err(err) = apply_hub_config_change(&loaded, &sys) {
+                eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
+            }
+            ExitCode::SUCCESS
+        }
+        NodeCookieAction::Remove { name } => {
+            let name = name.trim().to_string();
+            if loaded.config.node.cookie_target_by_name(&name).is_none() {
+                eprintln!("abx node cookie remove: 不存在目标 `{name}`");
+                return ExitCode::from(2);
+            }
+            let config_path = loaded.paths.config_path.clone();
+            if let Err(err) = abx::config::update_node_config(&config_path, |node| {
+                node.cookie_targets.retain(|target| target.name != name);
+                Ok(())
+            }) {
+                return report_error(false, &err);
+            }
+            println!("已移除 cookie 目标 `{name}`");
+            if let Err(err) = apply_hub_config_change(&loaded, &sys) {
+                eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
+            }
+            ExitCode::SUCCESS
+        }
+        NodeCookieAction::On { name } => toggle_cookie_target(&name, true),
+        NodeCookieAction::Off { name } => toggle_cookie_target(&name, false),
+    }
+}
+
+fn toggle_cookie_target(name: &str, enabled: bool) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    let sys = abx::system::RealSystem;
+    let name = name.trim().to_string();
+    if loaded.config.node.cookie_target_by_name(&name).is_none() {
+        eprintln!("abx node cookie: 不存在目标 `{name}`");
+        return ExitCode::from(2);
+    }
+    let config_path = loaded.paths.config_path.clone();
+    let target_name = name.clone();
+    if let Err(err) = abx::config::update_node_config(&config_path, |node| {
+        if let Some(target) =
+            node.cookie_targets.iter_mut().find(|target| target.name == target_name)
+        {
+            target.enabled = enabled;
+        }
+        Ok(())
+    }) {
+        return report_error(false, &err);
+    }
+    println!("已将 cookie 目标 `{name}` 设为 {}", if enabled { "on" } else { "off" });
+    if let Err(err) = apply_hub_config_change(&loaded, &sys) {
+        eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
+    }
+    ExitCode::SUCCESS
+}
+
+/// 从多 hub 配置中选择一个 hub：`--hub` 可传名称或地址；仅一个 hub 时可省略。
+fn select_hub<'a>(
+    scope: &str,
+    config: &'a abx_core::config::NodeConfig,
+    selector: Option<&str>,
+) -> Result<&'a abx_core::config::NodeHub, ExitCode> {
+    if let Some(selector) = selector.map(str::trim).filter(|v| !v.is_empty()) {
+        return config
+            .hubs
+            .iter()
+            .find(|hub| hub.name == selector || hub.address == selector)
+            .ok_or_else(|| {
+                eprintln!(
+                    "{scope}: 未找到名为或地址为 `{selector}` 的 hub（运行 abx node hub list 查看）"
+                );
+                ExitCode::from(2)
+            });
+    }
+    match config.hubs.as_slice() {
+        [] => {
+            eprintln!("{scope}: 尚未配置 hub，请先执行 `abx node hub add <name> <host:port>`");
+            Err(ExitCode::from(2))
+        }
+        [only] => Ok(only),
+        many => {
+            let names: Vec<&str> = many.iter().map(|hub| hub.name.as_str()).collect();
+            eprintln!(
+                "{scope}: 配置了多个 hub（{}），请用 --hub <名称> 指定其中一个",
+                names.join(", ")
+            );
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
 fn cmd_connect(
     node: String,
     remote: Option<u16>,
@@ -600,24 +1091,17 @@ fn cmd_connect(
             return ExitCode::from(2);
         }
     };
-    let hub_text = match require_flag_or_config(
-        "abx connect",
-        hub,
-        loaded.config.node.hub.as_deref(),
-        "--hub 或配置 [node].hub",
-    ) {
-        Ok(value) => value,
+    let selected_hub = match select_hub("abx connect", &loaded.config.node, hub.as_deref()) {
+        Ok(hub) => hub,
         Err(code) => return code,
     };
-    let token = match require_flag_or_config(
-        "abx connect",
-        None,
-        Some(loaded.config.node.network_token.as_str()),
-        "配置 [node].network_token（先执行 abx init 并等待 hub 审批）",
-    ) {
-        Ok(value) => value,
-        Err(code) => return code,
-    };
+    let hub_text = selected_hub.address.clone();
+    let token = selected_hub.network_token.trim().to_string();
+    let hub_name = selected_hub.name.clone();
+    if token.is_empty() {
+        eprintln!("abx connect: hub `{}` 尚未获批（等待 hub 审批并获取 token）", selected_hub.name);
+        return ExitCode::from(2);
+    }
     let runtime = match runtime_or_exit("abx connect") {
         Ok(runtime) => runtime,
         Err(code) => return code,
@@ -630,7 +1114,7 @@ fn cmd_connect(
             .map_err(|err| anyhow::anyhow!("监听本地地址 {local_addr} 失败: {err}"))?;
         let bound =
             listener.local_addr().map_err(|err| anyhow::anyhow!("获取本地监听地址失败: {err}"))?;
-        println!("listening on {bound} → node {node}:{remote_port}（hub {hub_addr}）");
+        println!("listening on {bound} → node {node}:{remote_port}（hub {hub_name} @ {hub_addr}）");
         abx::tunnel::serve_local_forwarder(listener, hub_addr, token, node, remote_port, once).await
     });
     match result {
@@ -639,12 +1123,15 @@ fn cmd_connect(
     }
 }
 
-fn cmd_sync(force: bool, json: bool) -> ExitCode {
+fn cmd_sync(source: Option<&str>, force: bool, json: bool) -> ExitCode {
     let loaded = match abx::config::load() {
         Ok(loaded) => loaded,
         Err(err) => return report_error(json, &err),
     };
-    let options = abx::sync::SyncOptions::from_loaded(&loaded, force);
+    let options = match abx::cookie_sync::sync_options_for_source(&loaded, source, force) {
+        Ok(options) => options,
+        Err(err) => return report_error(json, &err),
+    };
     let outcome = match abx::sync::sync(&options) {
         Ok(outcome) => outcome,
         Err(err) => return report_error(json, &err),
@@ -680,6 +1167,7 @@ fn async_runtime() -> Result<tokio::runtime::Runtime, String> {
 
 #[allow(clippy::struct_excessive_bools)]
 struct InjectCli {
+    source: Option<String>,
     session: Option<String>,
     cdp: Option<String>,
     all_managed: bool,
@@ -689,7 +1177,7 @@ struct InjectCli {
 }
 
 fn cmd_inject(cli: InjectCli) -> ExitCode {
-    let InjectCli { session, cdp, all_managed, no_sync, dry_run, json } = cli;
+    let InjectCli { source, session, cdp, all_managed, no_sync, dry_run, json } = cli;
     let targets =
         usize::from(session.is_some()) + usize::from(cdp.is_some()) + usize::from(all_managed);
     if targets != 1 {
@@ -709,7 +1197,7 @@ fn cmd_inject(cli: InjectCli) -> ExitCode {
     runtime.block_on(async move {
         let injector = CdpInjector;
         if let Some(cdp) = cdp {
-            let cookies = match load_state_cookies(&loaded, no_sync) {
+            let cookies = match load_state_cookies_for_source(&loaded, no_sync, source.as_deref()) {
                 Ok(cookies) => cookies,
                 Err(err) => return report_error(json, &err),
             };
@@ -722,7 +1210,7 @@ fn cmd_inject(cli: InjectCli) -> ExitCode {
             Err(err) => return report_error(json, &err),
         };
         if let Some(session) = session {
-            let cookies = match load_state_cookies(&loaded, no_sync) {
+            let cookies = match load_state_cookies_for_source(&loaded, no_sync, source.as_deref()) {
                 Ok(cookies) => cookies,
                 Err(err) => return report_error(json, &err),
             };
@@ -730,7 +1218,9 @@ fn cmd_inject(cli: InjectCli) -> ExitCode {
             inject_session(&querier, &session, &cookies, &injector, &mut report).await;
             return finish_inject(&report, json);
         }
-        match inject_all_managed(&loaded, no_sync, dry_run, &querier, &injector).await {
+        match inject_all_managed(&loaded, no_sync, dry_run, source.as_deref(), &querier, &injector)
+            .await
+        {
             Ok(report) => finish_inject(&report, json),
             Err(err) => report_error(json, &err),
         }
@@ -769,11 +1259,14 @@ fn finish_inject(report: &InjectReport, json: bool) -> ExitCode {
     if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
-fn cmd_watch(interval: Option<u64>, dry_run: bool, json: bool) -> ExitCode {
+fn cmd_watch(source: Option<&str>, interval: Option<u64>, dry_run: bool, json: bool) -> ExitCode {
     let loaded: LoadedConfig = match abx::config::load() {
         Ok(loaded) => loaded,
         Err(err) => return report_error(json, &err),
     };
+    if let Err(err) = abx::cookie_sync::sync_options_for_source(&loaded, source, false) {
+        return report_error(json, &err);
+    }
     let interval_ms = interval.unwrap_or(loaded.config.watch.interval_ms);
     let querier = match AgentBrowser::resolve(&loaded) {
         Ok(querier) => querier,
@@ -791,6 +1284,7 @@ fn cmd_watch(interval: Option<u64>, dry_run: bool, json: bool) -> ExitCode {
         interval_ms,
         dry_run,
         json,
+        source,
         &querier,
         &injector,
     )) {
@@ -815,9 +1309,7 @@ struct InitCli {
     node_id: Option<String>,
     listen: Option<String>,
     advertise: Option<String>,
-    hub: Option<String>,
     cookie_sync: Option<String>,
-    cookie_target: Option<String>,
 }
 
 fn cmd_init(cli: InitCli) -> ExitCode {
@@ -831,9 +1323,7 @@ fn cmd_init(cli: InitCli) -> ExitCode {
         node_id: cli.node_id,
         listen: cli.listen,
         advertise: cli.advertise,
-        hub: cli.hub,
         cookie_sync: cli.cookie_sync,
-        cookie_target: cli.cookie_target,
     };
     match abx::init::run_init(&loaded, &opts, &abx::system::RealSystem) {
         Ok(_summary) => ExitCode::SUCCESS,
@@ -939,27 +1429,47 @@ fn cmd_status(json: bool) -> ExitCode {
                 report.skill.path.display()
             );
         }
-        if let Some(status) = &report.cookie_refresh {
+        println!(
+            "cookieSources: default={} total={}",
+            report.default_cookie_source.as_deref().unwrap_or("-"),
+            report.cookie_sources.len()
+        );
+        for source in &report.cookie_sources {
             println!(
-                "cookieRefresh: {} at={} changed={}{}",
-                if status.ok { "成功" } else { "失败" },
-                status.at,
-                status.changed,
-                status.error.as_deref().map(|err| format!(" error={err}")).unwrap_or_default()
+                "  source {}{}: updated_at={} db={}",
+                source.id,
+                if source.default { "（默认）" } else { "" },
+                source.updated_at.map_or_else(|| "-".to_string(), |t| t.to_string()),
+                source.sidecar_db.display()
             );
-        } else {
-            println!("cookieRefresh: -");
         }
         println!(
-            "node: id={} listen={} hub={} token={} node_key={} cookie_sync={} cookie_target={}",
+            "node: id={} listen={} hubs={} cookie_targets={} token={} node_key={} cookie_sync={}",
             report.node.id.as_deref().unwrap_or("-"),
             report.node.listen,
-            report.node.hub.as_deref().unwrap_or("-"),
+            report.node.hubs.len(),
+            report.node.cookie_targets.len(),
             if report.node.has_network_token { "已配置" } else { "未配置" },
             if report.node.has_node_key { "已配置" } else { "未配置" },
-            report.node.cookie_sync.as_str(),
-            report.node.cookie_target
+            report.node.cookie_sync.as_str()
         );
+        for hub in &report.node.hubs {
+            println!(
+                "  hub {}: address={} token={}",
+                hub.name,
+                hub.address,
+                if hub.has_network_token { "已配置" } else { "未配置" }
+            );
+        }
+        for target in &report.node.cookie_targets {
+            println!(
+                "  cookie -> {}: {}@{} enabled={}",
+                target.name,
+                target.node_id,
+                target.hub,
+                if target.enabled { "on" } else { "off" },
+            );
+        }
     }
     ExitCode::SUCCESS
 }

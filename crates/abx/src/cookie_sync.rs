@@ -1,300 +1,1196 @@
-//! 节点网络 token 变化后，同步 agentcookie 的 `security.shared_secret` 并重启对应服务。
+//! abx 原生 cookie 同步：source 用本机 `agentcookie export` 读取 Chrome cookie，
+//! 通过 abx 节点网络加密推送到 sink；sink 按 source 保存独立 sidecar 并记录默认 source。
 //!
-//! agentcookie v1.11 的正式凭据是配对密钥（`peer.hostname` + `keys/`），同时保留
-//! `security.shared_secret` 作为兼容路径（要求至少 32 字节）。abx 由节点网络共享
-//! token 派生该密钥，避免每台机器手工复制；审批通过或 token 轮换后自动更新 YAML。
+//! agentcookie 只作为本机读取器，不再配置 source/sink 守护进程或 `shared_secret`。
 
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
-use abx_core::config::{Config, CookieSyncMode};
-use anyhow::{Result, anyhow};
+use abx_core::config::{COOKIE_SINK_PORT, Config, CookieSyncMode};
+use abx_core::state::CHROME_EPOCH_OFFSET_SECS;
+use anyhow::{Context, Result, anyhow};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
+use crate::config::LoadedConfig;
 use crate::sync::unix_now;
 use crate::system::System;
-use crate::templates::{self, DEFAULT_CHROME_DB_REL};
+use crate::templates::DEFAULT_CHROME_DB_REL;
 
-/// 使用真实系统刷新本机 cookie 同步配置（供 `abx node` / `abx hub` 运行期调用）。
+/// 原生 cookie 同步协议版本。
+pub const COOKIE_SYNC_VERSION: u32 = 1;
+/// 单次快照帧上限（明文 JSON，32 MiB）。
+pub const MAX_COOKIE_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// source 后台推送轮询间隔。
+const SOURCE_SCAN_INTERVAL: Duration = Duration::from_secs(3);
+const PUSH_TIMEOUT: Duration = Duration::from_secs(20);
+const SINK_IO_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// `agentcookie export` 输出的一条 cookie（字段与 Chromium 导出格式一致）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedCookie {
+    /// Cookie 名。
+    #[serde(default)]
+    pub name: String,
+    /// 明文值。
+    #[serde(default)]
+    pub value: String,
+    /// `host_key`（domain cookie 以 `.` 开头）。
+    #[serde(default)]
+    pub domain: String,
+    /// Cookie 路径。
+    #[serde(default)]
+    pub path: String,
+    /// 是否 Secure。
+    #[serde(default)]
+    pub secure: bool,
+    /// 是否 `HttpOnly`。
+    #[serde(default)]
+    pub http_only: bool,
+    /// `SameSite` 文本（严格/宽松/无）。
+    #[serde(default)]
+    pub same_site: Option<String>,
+    /// Unix 秒过期时间；会话 cookie 为 None。
+    #[serde(default)]
+    pub expiration_date: Option<f64>,
+}
+
+/// source → sink 的加密信封（作为长度前缀 JSON 传输）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieEnvelope {
+    /// 协议版本。
+    pub version: u32,
+    /// 源节点 id（同时参与 MAC 认证）。
+    pub source_id: String,
+    /// 16 字节随机 nonce 的 hex。
+    pub nonce: String,
+    /// 密文 hex。
+    pub ciphertext: String,
+    /// HMAC-SHA256 标签 hex。
+    pub tag: String,
+}
+
+/// sink 对一次推送的应答。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SinkReply {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    default: bool,
+    #[serde(default)]
+    cookies: usize,
+}
+
+/// 节点网络 token 轮换后兼容调用：原生同步按每次推送实时读取配置中的 token，无旧共享密钥需要刷新。
 ///
 /// # Errors
 ///
-/// 配置读取/解析失败、YAML 写入失败或重启 cookie 服务失败时返回错误。
+/// 配置读取/解析失败时返回错误。
+pub fn refresh_cookie_sync(home: &Path, config_path: &Path) -> Result<bool> {
+    let _ = home;
+    let text = std::fs::read_to_string(config_path)
+        .with_context(|| format!("读取配置文件失败: {}", config_path.display()))?;
+    Config::parse(&text).map_err(|err| anyhow!("{err}（文件: {}）", config_path.display()))?;
+    Ok(false)
+}
+
+/// 兼容旧调用签名。
+///
+/// # Errors
+///
+/// 同 [`refresh_cookie_sync`]。
 pub fn refresh_cookie_sync_for_token(
     home: &Path,
     config_path: &Path,
-    network_token: &str,
+    _network_token: &str,
 ) -> Result<bool> {
-    let sys = crate::system::RealSystem;
-    let result = refresh_with_system(home, config_path, network_token, &sys);
-    record_refresh_status(home, &sys, &result);
-    result
+    refresh_cookie_sync(home, config_path)
 }
 
-/// 最近一次运行期 cookie 刷新结果（供 `abx status` / `abx doctor` 展示）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CookieRefreshStatus {
-    /// 刷新完成时间（Unix 秒）。
-    pub at: i64,
-    /// 刷新是否成功。
-    pub ok: bool,
-    /// 配置是否发生变化（false 表示幂等跳过重启）。
-    pub changed: bool,
-    /// 失败原因（成功时为 None）。
-    pub error: Option<String>,
-}
-
-fn refresh_status_path(home: &Path) -> std::path::PathBuf {
-    home.join(".cache/abx/cookie-refresh.json")
-}
-
-fn record_refresh_status(home: &Path, sys: &dyn System, result: &Result<bool>) {
-    let (ok, changed, error) = match result {
-        Ok(changed) => (true, *changed, None),
-        Err(err) => (false, false, Some(format!("{err:#}"))),
-    };
-    let status = CookieRefreshStatus { at: unix_now(), ok, changed, error };
-    let Ok(json) = serde_json::to_string(&status) else {
-        return;
-    };
-    let path = refresh_status_path(home);
-    if let Some(parent) = path.parent()
-        && !sys.exists(parent)
+/// 校验 source id（节点 id）可安全作为目录名，且不能是 `default` 或 `.`/`..`。
+///
+/// # Errors
+///
+/// 当 id 为空、超过 64 字符、包含 `[A-Za-z0-9_.-]` 之外的字符，或以 `.` 开头时返回错误。
+pub fn validate_source_id(id: &str) -> Result<()> {
+    let id = id.trim();
+    if id.is_empty() || id.len() > 64 || id == "default" {
+        return Err(anyhow!("无效的 cookie source id `{id}`"));
+    }
+    if !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || id.starts_with('.')
     {
-        let _ = sys.create_dir_all(parent);
-    }
-    let _ = sys.write_file(&path, &json, 0o600);
-}
-
-/// 读取最近一次运行期 cookie 刷新状态；不存在或损坏时返回 None。
-#[must_use]
-pub fn read_cookie_refresh_status(
-    cache_dir: &Path,
-    sys: &dyn System,
-) -> Option<CookieRefreshStatus> {
-    let path = cache_dir.join("cookie-refresh.json");
-    let text = sys.read_to_string(&path).ok().flatten()?;
-    serde_json::from_str(&text).ok()
-}
-
-pub(crate) fn refresh_with_system(
-    home: &Path,
-    config_path: &Path,
-    network_token: &str,
-    sys: &dyn System,
-) -> Result<bool> {
-    let token = network_token.trim();
-    if token.is_empty() {
-        return Ok(false);
-    }
-    let text = sys
-        .read_to_string(config_path)?
-        .ok_or_else(|| anyhow!("配置文件不存在: {}", config_path.display()))?;
-    let config =
-        Config::parse(&text).map_err(|err| anyhow!("{err}（文件: {}）", config_path.display()))?;
-    let mode = config.node.cookie_sync;
-    if mode == CookieSyncMode::Source && !sys.is_macos() {
-        return Err(anyhow!("cookie source 仅支持 macOS（Google Chrome 所在机器）"));
-    }
-    let secret = templates::agentcookie_shared_secret(token);
-    let changed = match mode {
-        CookieSyncMode::Off => {
-            cleanup_cookie_services_off(home, sys)?;
-            return Ok(false);
-        }
-        CookieSyncMode::Source => {
-            let sink_url = format!("http://{}", abx_core::config::COOKIE_FORWARD_LISTEN);
-            let path = home.join(".config/agentcookie/source.yaml");
-            let chrome_db = home.join(DEFAULT_CHROME_DB_REL).to_string_lossy().into_owned();
-            let existing = sys.read_to_string(&path)?;
-            let (content, changed) =
-                templates::merge_source_yaml(existing.as_deref(), &sink_url, &chrome_db, &secret);
-            if changed {
-                write_cookie_yaml(sys, &path, existing.as_deref(), &content)?;
-            }
-            changed
-        }
-        CookieSyncMode::Sink => {
-            let listen = format!("127.0.0.1:{}", abx_core::config::COOKIE_SINK_PORT);
-            let path = home.join(".config/agentcookie/sink.yaml");
-            let existing = sys.read_to_string(&path)?;
-            let (content, changed) =
-                templates::merge_sink_yaml(existing.as_deref(), &listen, &secret);
-            if changed {
-                write_cookie_yaml(sys, &path, existing.as_deref(), &content)?;
-            }
-            changed
-        }
-    };
-    if changed {
-        restart_cookie_service(sys, home, mode)?;
-    }
-    Ok(changed)
-}
-
-fn write_cookie_yaml(
-    sys: &dyn System,
-    path: &Path,
-    existing: Option<&str>,
-    content: &str,
-) -> Result<()> {
-    if let Some(old) = existing {
-        let backup = unique_cookie_backup_path(sys, path);
-        sys.write_file(&backup, old, 0o600)?;
-    }
-    if let Some(parent) = path.parent()
-        && !sys.exists(parent)
-    {
-        sys.create_dir_all(parent)?;
-    }
-    sys.write_file(path, content, 0o600)
-}
-
-fn unique_cookie_backup_path(sys: &dyn System, path: &Path) -> std::path::PathBuf {
-    let ts = unix_now();
-    let dir = path.parent().unwrap_or_else(|| Path::new(""));
-    let name =
-        path.file_name().map_or_else(|| "backup".into(), |n| n.to_string_lossy().into_owned());
-    let mut candidate = dir.join(format!("{name}.bak.{ts}"));
-    let mut counter = 2u64;
-    while sys.exists(&candidate) {
-        candidate = dir.join(format!("{name}.bak.{ts}.{counter}"));
-        counter += 1;
-    }
-    candidate
-}
-
-/// `cookie_sync=off` 时停止并移除 abx 托管的旧 cookie 服务，避免同机残留仍在运行。
-fn cleanup_cookie_services_off(home: &Path, sys: &dyn System) -> Result<()> {
-    if sys.is_macos() {
-        let domain = format!("gui/{}", sys.uid().unwrap_or(501));
-        for (label, file) in [
-            (templates::LAUNCH_AGENT_LABEL, templates::LAUNCH_AGENT_FILE),
-            (templates::LAUNCH_AGENT_SINK_LABEL, templates::LAUNCH_AGENT_SINK_FILE),
-            (templates::LAUNCH_AGENT_WATCH_LABEL, templates::LAUNCH_AGENT_WATCH_FILE),
-        ] {
-            let path = home.join("Library/LaunchAgents").join(file);
-            let Some(text) = sys.read_to_string(&path)? else {
-                continue;
-            };
-            if !text.contains(templates::PLIST_MARKER) {
-                continue;
-            }
-            let target = format!("{domain}/{label}");
-            let _ = sys.run("launchctl", &["bootout", &target]);
-            let _ = sys.run("launchctl", &["disable", &target]);
-            sys.remove_file(&path)?;
-        }
-    } else {
-        let mut removed_any = false;
-        for unit in [templates::UNIT_AGENTCOOKIE_SINK, templates::UNIT_ABX_WATCH] {
-            let path = home.join(".config/systemd/user").join(unit);
-            let Some(text) = sys.read_to_string(&path)? else {
-                continue;
-            };
-            if !text.contains(templates::MANAGED_MARKER) {
-                continue;
-            }
-            let _ = sys.run("systemctl", &["--user", "stop", unit]);
-            let _ = sys.run("systemctl", &["--user", "disable", unit]);
-            sys.remove_file(&path)?;
-            removed_any = true;
-        }
-        if removed_any {
-            let _ = sys.run("systemctl", &["--user", "daemon-reload"]);
-        }
+        return Err(anyhow!("无效的 cookie source id `{id}`"));
     }
     Ok(())
 }
 
-fn restart_cookie_service(sys: &dyn System, home: &Path, mode: CookieSyncMode) -> Result<()> {
-    match mode {
-        CookieSyncMode::Off => Ok(()),
-        CookieSyncMode::Source => {
-            let plist = home.join("Library/LaunchAgents").join(templates::LAUNCH_AGENT_FILE);
-            reload_launch_agent(sys, templates::LAUNCH_AGENT_LABEL, &plist)
+/// sink 保存所有 source 的根目录：`<home>/.agentcookie/sources`。
+#[must_use]
+pub fn sources_dir(home: &Path) -> PathBuf {
+    home.join(".agentcookie").join("sources")
+}
+
+/// 某个 source 的 sidecar SQLite 路径：`<home>/.agentcookie/sources/<source>/cookies-plain.db`。
+#[must_use]
+pub fn source_sidecar_path(home: &Path, source_id: &str) -> PathBuf {
+    sources_dir(home).join(source_id).join("cookies-plain.db")
+}
+
+/// 默认 source 标记文件：`<home>/.agentcookie/sources/default`。
+#[must_use]
+pub fn default_source_path(home: &Path) -> PathBuf {
+    sources_dir(home).join("default")
+}
+
+/// 读取默认 source；不存在或内容非法时返回 None。
+#[must_use]
+pub fn read_default_source(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(default_source_path(home)).ok()?;
+    let id = text.trim();
+    validate_source_id(id).ok()?;
+    Some(id.to_string())
+}
+
+/// 若尚无默认 source，则把首个连上/推送的 source 持久化为默认（返回 true 表示本次写入）。
+///
+/// # Errors
+///
+/// 创建目录或写标记文件失败时返回错误。
+pub fn set_default_source_if_absent(home: &Path, source_id: &str) -> Result<bool> {
+    validate_source_id(source_id)?;
+    let dir = sources_dir(home);
+    std::fs::create_dir_all(&dir).with_context(|| format!("创建目录失败: {}", dir.display()))?;
+    restrict_dir(&dir);
+    let path = default_source_path(home);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            file.write_all(format!("{source_id}\n").as_bytes())?;
+            file.sync_all()?;
+            Ok(true)
         }
-        CookieSyncMode::Sink => {
-            if sys.is_macos() {
-                let plist =
-                    home.join("Library/LaunchAgents").join(templates::LAUNCH_AGENT_SINK_FILE);
-                reload_launch_agent(sys, templates::LAUNCH_AGENT_SINK_LABEL, &plist)
-            } else {
-                let unit = templates::UNIT_AGENTCOOKIE_SINK;
-                let enable = sys.run("systemctl", &["--user", "enable", unit])?;
-                if !enable.success {
-                    return Err(anyhow!(
-                        "启用 {unit} 失败: {}；请手工执行: systemctl --user enable {unit}",
-                        enable.stderr.trim()
-                    ));
-                }
-                let out = sys.run("systemctl", &["--user", "restart", unit])?;
-                if out.success {
-                    Ok(())
-                } else {
-                    Err(anyhow!(
-                        "启动/重启 {unit} 失败: {}；请手工执行: systemctl --user enable --now {unit}",
-                        out.stderr.trim()
-                    ))
-                }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("写入默认 source 失败: {}", path.display())),
+    }
+}
+
+/// 列出 sink 已收到快照的 source（按名字排序）。
+#[must_use]
+pub fn list_sources(home: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(sources_dir(home)) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if validate_source_id(&name).is_ok() && entry.path().join("cookies-plain.db").exists() {
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 读取默认 source；用于 `abx sync`/`watch`/`status`。
+#[must_use]
+pub fn default_source(loaded: &LoadedConfig) -> Option<String> {
+    read_default_source(&loaded.paths.home)
+}
+
+fn effective_explicit_source(source: Option<&str>) -> Result<Option<String>> {
+    match source.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(id) => {
+            validate_source_id(id)?;
+            Ok(Some(id.to_string()))
+        }
+        None => Ok(None),
+    }
+}
+
+/// 计算某次操作使用的 sidecar 路径。
+///
+/// - 显式 `source`：`sources/<source>/cookies-plain.db`；
+/// - 未指定且已有默认 source：`sources/<default>/cookies-plain.db`；
+/// - 未指定且尚无默认 source：回退旧的 `sidecar_db` 配置（兼容手工 sidecar）。
+///
+/// # Errors
+///
+/// `source` 非法时返回错误。
+pub fn resolve_sidecar_path(loaded: &LoadedConfig, source: Option<&str>) -> Result<PathBuf> {
+    if let Some(id) = effective_explicit_source(source)? {
+        return Ok(source_sidecar_path(&loaded.paths.home, &id));
+    }
+    if let Some(default) = default_source(loaded) {
+        return Ok(source_sidecar_path(&loaded.paths.home, &default));
+    }
+    Ok(loaded.sidecar_db().to_path_buf())
+}
+
+/// 用于注册表归属比较的规范化 source key：默认 source 统一为 None。
+///
+/// # Errors
+///
+/// `source` 非法时返回错误。
+pub fn normalized_source_key(
+    loaded: &LoadedConfig,
+    source: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(id) = effective_explicit_source(source)? else {
+        return Ok(None);
+    };
+    if default_source(loaded).as_deref() == Some(id.as_str()) { Ok(None) } else { Ok(Some(id)) }
+}
+
+/// 计算某次操作使用的 state 路径：默认 source 用配置的 `state_path`，其他 source 用 `<cache>/states/<id>.json`。
+///
+/// # Errors
+///
+/// `source` 非法时返回错误。
+pub fn resolve_state_path(loaded: &LoadedConfig, source: Option<&str>) -> Result<PathBuf> {
+    match normalized_source_key(loaded, source)? {
+        None => Ok(loaded.state_path().to_path_buf()),
+        Some(id) => Ok(loaded.paths.cache_dir.join("states").join(format!("{id}.json"))),
+    }
+}
+
+/// 构造本次同步选项（sidecar 与 state 都按 source 解析）。
+///
+/// # Errors
+///
+/// `source` 非法时返回错误。
+pub fn sync_options_for_source(
+    loaded: &LoadedConfig,
+    source: Option<&str>,
+    force: bool,
+) -> Result<crate::sync::SyncOptions> {
+    Ok(crate::sync::SyncOptions {
+        state_path: resolve_state_path(loaded, source)?,
+        sidecar_db: resolve_sidecar_path(loaded, source)?,
+        rules: loaded.rules.clone(),
+        max_cookies: loaded.max_cookies,
+        force,
+        now_unix_secs: unix_now(),
+    })
+}
+
+/// 把导出的 cookie 写入某个 source 的 sidecar SQLite（原子替换，0600）。
+///
+/// # Errors
+///
+/// 创建目录、SQLite 写入或 rename 失败时返回错误。
+pub fn write_source_sidecar(
+    home: &Path,
+    source_id: &str,
+    cookies: &[ExportedCookie],
+    now_unix_secs: i64,
+) -> Result<PathBuf> {
+    validate_source_id(source_id)?;
+    let path = source_sidecar_path(home, source_id);
+    let dir = path.parent().context("sidecar 路径缺少父目录")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("创建目录失败: {}", dir.display()))?;
+    restrict_dir(dir);
+    let tmp = dir.join(format!(
+        ".cookies-plain.db.tmp.{}.{}",
+        std::process::id(),
+        SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    let result = (|| -> Result<()> {
+        let conn = Connection::open(&tmp)
+            .with_context(|| format!("创建 sidecar 失败: {}", tmp.display()))?;
+        conn.execute_batch(
+            "CREATE TABLE cookies (
+                creation_utc INTEGER, host_key TEXT, top_frame_site_key TEXT, name TEXT,
+                value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER,
+                is_secure INTEGER, is_httponly INTEGER, last_access_utc INTEGER,
+                has_expires INTEGER, is_persistent INTEGER, priority INTEGER,
+                samesite INTEGER, source_scheme INTEGER, source_port INTEGER,
+                last_update_utc INTEGER, source_type INTEGER, has_cross_site_ancestor INTEGER
+            );",
+        )
+        .context("创建 cookies 表失败")?;
+        let now_micros = (i128::from(now_unix_secs) + CHROME_EPOCH_OFFSET_SECS) * 1_000_000;
+        let now_micros_text = now_micros.to_string();
+        for cookie in cookies {
+            let persistent = cookie.expiration_date.is_some();
+            let expires_text = cookie
+                .expiration_date
+                .map_or(0, |secs| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let secs = secs.floor() as i128;
+                    (secs + CHROME_EPOCH_OFFSET_SECS) * 1_000_000
+                })
+                .to_string();
+            let samesite = match cookie.same_site.as_deref().map(str::to_ascii_lowercase).as_deref()
+            {
+                Some("none") => 0,
+                Some("lax") => 1,
+                Some("strict") => 2,
+                _ => -1,
+            };
+            let path_value = if cookie.path.is_empty() { "/" } else { cookie.path.as_str() };
+            conn.execute(
+                "INSERT INTO cookies (creation_utc, host_key, name, value, path, expires_utc, \
+                 is_secure, is_httponly, last_access_utc, has_expires, is_persistent, samesite) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    now_micros_text,
+                    cookie.domain,
+                    cookie.name,
+                    cookie.value,
+                    path_value,
+                    expires_text,
+                    i64::from(cookie.secure),
+                    i64::from(cookie.http_only),
+                    now_micros_text,
+                    i64::from(persistent),
+                    i64::from(persistent),
+                    samesite,
+                ],
+            )
+            .context("写入 sidecar cookie 失败")?;
+        }
+        drop(conn);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, &path)
+            .with_context(|| format!("替换 sidecar 失败: {}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(path)
+}
+
+/// 读取默认 source 与磁盘上各 source 的摘要，供 `abx status` 展示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieSourceStatus {
+    /// source 节点 id。
+    pub id: String,
+    /// 是否为默认 source。
+    pub default: bool,
+    /// 最后一次快照时间（文件 mtime，Unix 秒）。
+    pub updated_at: Option<i64>,
+    /// sidecar 文件路径。
+    pub sidecar_db: PathBuf,
+}
+
+/// 列出所有 source（默认 source 排在最前）。
+#[must_use]
+pub fn collect_source_statuses(loaded: &LoadedConfig, sys: &dyn System) -> Vec<CookieSourceStatus> {
+    let home = &loaded.paths.home;
+    let default = default_source(loaded);
+    let mut ids = list_sources(home);
+    if let Some(default_id) = &default
+        && !ids.contains(default_id)
+    {
+        ids.push(default_id.clone());
+    }
+    ids.sort_by(|a, b| {
+        let a_def = default.as_deref() == Some(a.as_str());
+        let b_def = default.as_deref() == Some(b.as_str());
+        b_def.cmp(&a_def).then_with(|| a.cmp(b))
+    });
+    ids.into_iter()
+        .map(|id| {
+            let sidecar = source_sidecar_path(home, &id);
+            CookieSourceStatus {
+                default: default.as_deref() == Some(id.as_str()),
+                updated_at: sys.modified(&sidecar),
+                sidecar_db: sidecar,
+                id,
+            }
+        })
+        .collect()
+}
+
+fn restrict_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+// ---------------------------------------------------------------------------
+// 加密：SHA-256 CTR 样式密钥流 + HMAC-SHA256（encrypt-then-MAC）
+// ---------------------------------------------------------------------------
+
+fn sha256_bytes(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Result<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(anyhow!("hex 长度非法"));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = val(pair[0]).ok_or_else(|| anyhow!("hex 字符非法"))?;
+        let lo = val(pair[1]).ok_or_else(|| anyhow!("hex 字符非法"))?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn derive_key(token: &str, purpose: &[u8]) -> [u8; 32] {
+    sha256_bytes(&[b"abx-cookie-sync-v1\0", purpose, b"\0", token.as_bytes()])
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&sha256_bytes(&[key]));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = [0x36u8; 64];
+    let mut outer_pad = [0x5cu8; 64];
+    for i in 0..64 {
+        inner_pad[i] ^= block[i];
+        outer_pad[i] ^= block[i];
+    }
+    let inner_hash = sha256_bytes(&[&inner_pad, data]);
+    sha256_bytes(&[&outer_pad, &inner_hash])
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn xor_keystream(enc_key: &[u8; 32], nonce: &[u8], input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut counter = 0u32;
+    for chunk in input.chunks(32) {
+        let block = sha256_bytes(&[enc_key, nonce, &counter.to_be_bytes()]);
+        for (i, byte) in chunk.iter().enumerate() {
+            out.push(byte ^ block[i]);
+        }
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+fn mac_data(source_id: &str, nonce: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(source_id.len() + nonce.len() + ciphertext.len() + 16);
+    data.extend_from_slice(b"abx-cookie-sync-v1\0");
+    data.extend_from_slice(source_id.as_bytes());
+    data.push(0);
+    data.extend_from_slice(nonce);
+    data.extend_from_slice(ciphertext);
+    data
+}
+
+/// 使用节点网络 token 加密一份快照。
+///
+/// # Errors
+///
+/// 随机数生成失败时返回错误。
+pub fn encrypt_snapshot(token: &str, source_id: &str, plaintext: &[u8]) -> Result<CookieEnvelope> {
+    validate_source_id(source_id)?;
+    if token.trim().is_empty() {
+        return Err(anyhow!("缺少用于加密 cookie 快照的网络 token"));
+    }
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|err| anyhow!("生成 nonce 失败: {err}"))?;
+    let enc_key = derive_key(token, b"enc");
+    let mac_key = derive_key(token, b"mac");
+    let ciphertext = xor_keystream(&enc_key, &nonce, plaintext);
+    let tag = hmac_sha256(&mac_key, &mac_data(source_id, &nonce, &ciphertext));
+    Ok(CookieEnvelope {
+        version: COOKIE_SYNC_VERSION,
+        source_id: source_id.to_string(),
+        nonce: hex_encode(&nonce),
+        ciphertext: hex_encode(&ciphertext),
+        tag: hex_encode(&tag),
+    })
+}
+
+/// 尝试用任意一个候选 token 解密信封；全部失败时返回认证错误。
+///
+/// # Errors
+///
+/// 版本不支持、字段非法或所有 token 认证失败时返回错误。
+pub fn decrypt_snapshot(
+    tokens: &[String],
+    envelope: &CookieEnvelope,
+) -> Result<Vec<ExportedCookie>> {
+    if envelope.version != COOKIE_SYNC_VERSION {
+        return Err(anyhow!("不支持的 cookie 同步版本 {}", envelope.version));
+    }
+    validate_source_id(&envelope.source_id)?;
+    let nonce = hex_decode(&envelope.nonce)?;
+    if nonce.len() != 16 {
+        return Err(anyhow!("nonce 长度非法"));
+    }
+    let ciphertext = hex_decode(&envelope.ciphertext)?;
+    let tag = hex_decode(&envelope.tag)?;
+    if tag.len() != 32 {
+        return Err(anyhow!("认证标签长度非法"));
+    }
+    let data = mac_data(&envelope.source_id, &nonce, &ciphertext);
+    let mut last_error = None;
+    for token in tokens.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        let mac_key = derive_key(token, b"mac");
+        let expected = hmac_sha256(&mac_key, &data);
+        if !constant_time_eq(&expected, &tag) {
+            last_error = Some("cookie 快照认证失败（token 不匹配或内容被篡改）");
+            continue;
+        }
+        let enc_key = derive_key(token, b"enc");
+        let plaintext = xor_keystream(&enc_key, &nonce, &ciphertext);
+        let cookies: Vec<ExportedCookie> =
+            serde_json::from_slice(&plaintext).context("解析 cookie 快照 JSON 失败")?;
+        return Ok(cookies);
+    }
+    Err(anyhow!(last_error.unwrap_or("没有可用于解密 cookie 快照的 token")))
+}
+
+// ---------------------------------------------------------------------------
+// 网络传输
+// ---------------------------------------------------------------------------
+
+async fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
+    if payload.len() > MAX_COOKIE_FRAME_BYTES {
+        return Err(anyhow!(
+            "cookie 快照过大（{} 字节，上限 {} 字节）",
+            payload.len(),
+            MAX_COOKIE_FRAME_BYTES
+        ));
+    }
+    let len = u32::try_from(payload.len()).map_err(|_| anyhow!("cookie 快照长度溢出"))?;
+    stream.write_all(&len.to_be_bytes()).await.context("发送 cookie 快照长度失败")?;
+    stream.write_all(payload).await.context("发送 cookie 快照失败")?;
+    stream.flush().await.ok();
+    Ok(())
+}
+
+async fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await.context("读取 cookie 请求长度失败")?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_COOKIE_FRAME_BYTES {
+        return Err(anyhow!("cookie 请求长度非法: {len}"));
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.context("读取 cookie 请求体失败")?;
+    Ok(payload)
+}
+
+async fn read_reply_line(stream: &mut TcpStream) -> Result<String> {
+    let mut buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        stream.read_exact(&mut byte).await.context("读取 sink 应答失败")?;
+        buf.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+        if buf.len() > 4096 {
+            return Err(anyhow!("sink 应答过长"));
+        }
+    }
+    String::from_utf8(buf).context("sink 应答不是 UTF-8")
+}
+
+/// 经节点网络把一份快照加密推送到目标 sink 的 9998 端口。
+///
+/// # Errors
+///
+/// 隧道建立、加密、网络 IO 或 sink 返回错误时返回错误。
+pub async fn push_snapshot(
+    hub_addr: SocketAddr,
+    token: &str,
+    target_node: &str,
+    source_id: &str,
+    cookies: &[ExportedCookie],
+) -> Result<bool> {
+    push_snapshot_to(hub_addr, token, target_node, COOKIE_SINK_PORT, source_id, cookies).await
+}
+
+/// 同 [`push_snapshot`]，但显式指定目标 sink 端口（供测试与自定义端口使用）。
+///
+/// # Errors
+///
+/// 同 [`push_snapshot`]。
+pub async fn push_snapshot_to(
+    hub_addr: SocketAddr,
+    token: &str,
+    target_node: &str,
+    target_port: u16,
+    source_id: &str,
+    cookies: &[ExportedCookie],
+) -> Result<bool> {
+    let plaintext = serde_json::to_vec(cookies).context("序列化 cookie 快照失败")?;
+    let envelope = encrypt_snapshot(token, source_id, &plaintext)?;
+    let payload = serde_json::to_vec(&envelope).context("序列化 cookie 信封失败")?;
+    let mut stream = tokio::time::timeout(
+        PUSH_TIMEOUT,
+        crate::tunnel::open_tunnel(hub_addr, token, target_node, target_port),
+    )
+    .await
+    .context("打开 cookie 同步隧道超时")??;
+    tokio::time::timeout(PUSH_TIMEOUT, async {
+        write_frame(&mut stream, &payload).await?;
+        let reply_line = read_reply_line(&mut stream).await?;
+        let reply: SinkReply =
+            serde_json::from_str(reply_line.trim()).context("解析 sink 应答失败")?;
+        if reply.ok {
+            Ok(reply.default)
+        } else {
+            Err(anyhow!(
+                "sink 拒绝 cookie 快照: {}",
+                reply.error.unwrap_or_else(|| "未知错误".to_string())
+            ))
+        }
+    })
+    .await
+    .context("cookie 快照推送超时")?
+}
+
+/// 本地 sink 服务：接受经节点隧道到达的加密快照并写 per-source sidecar。
+///
+/// `config_path` 存在时每次请求实时读取配置中的 token（支持 token 轮换）；否则使用 `fixed_tokens`。
+pub async fn serve_cookie_sink(
+    listener: TcpListener,
+    home: PathBuf,
+    config_path: Option<PathBuf>,
+    fixed_tokens: Vec<String>,
+) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _peer)) => {
+                let home = home.clone();
+                let config_path = config_path.clone();
+                let fixed_tokens = fixed_tokens.clone();
+                tokio::spawn(async move {
+                    if let Err(err) =
+                        handle_sink_connection(stream, &home, config_path.as_deref(), &fixed_tokens)
+                            .await
+                    {
+                        crate::tunnel::log("cookie-sink", &format!("处理推送失败: {err:#}"));
+                    }
+                });
+            }
+            Err(err) => {
+                crate::tunnel::log("cookie-sink", &format!("accept 失败: {err}"));
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
     }
 }
 
-fn reload_launch_agent(sys: &dyn System, label: &str, plist: &Path) -> Result<()> {
-    let domain = format!("gui/{}", sys.uid().unwrap_or(501));
-    let target = format!("{domain}/{label}");
-    let _ = sys.run("launchctl", &["bootout", &target]);
-    let _ = sys.run("launchctl", &["enable", &target]);
-    let plist_str = plist.to_string_lossy().into_owned();
-    let mut last_error = String::new();
-    for attempt in 0..3 {
-        match sys.run("launchctl", &["bootstrap", &domain, &plist_str]) {
-            Ok(out) if out.success => return Ok(()),
-            Ok(out) => last_error = out.stderr.trim().to_string(),
-            Err(err) => {
-                return Err(anyhow!(
-                    "无法执行 launchctl（{err:#}）；请手工执行: launchctl bootstrap {domain} \"{}\"",
-                    plist.display()
-                ));
+async fn handle_sink_connection(
+    mut stream: TcpStream,
+    home: &Path,
+    config_path: Option<&Path>,
+    fixed_tokens: &[String],
+) -> Result<()> {
+    let reply = tokio::time::timeout(SINK_IO_TIMEOUT, async {
+        let payload = read_frame(&mut stream).await?;
+        let envelope: CookieEnvelope =
+            serde_json::from_slice(&payload).context("解析 cookie 信封 JSON 失败")?;
+        let tokens = collect_decrypt_tokens(config_path, fixed_tokens);
+        let cookies = decrypt_snapshot(&tokens, &envelope)?;
+        let source_id = envelope.source_id.clone();
+        let home_for_write = home.to_path_buf();
+        let cookies_for_write = cookies.clone();
+        tokio::task::spawn_blocking(move || {
+            let now = unix_now();
+            write_source_sidecar(&home_for_write, &source_id, &cookies_for_write, now)?;
+            set_default_source_if_absent(&home_for_write, &source_id)?;
+            Ok::<String, anyhow::Error>(source_id)
+        })
+        .await
+        .context("写 sidecar 任务失败")??;
+        let default = read_default_source(home).as_deref() == Some(envelope.source_id.as_str());
+        Ok::<SinkReply, anyhow::Error>(SinkReply {
+            ok: true,
+            error: None,
+            default,
+            cookies: cookies.len(),
+        })
+    })
+    .await
+    .context("处理 cookie 推送超时")
+    .and_then(|r| r)
+    .unwrap_or_else(|err| SinkReply {
+        ok: false,
+        error: Some(format!("{err:#}")),
+        default: false,
+        cookies: 0,
+    });
+    let mut line = serde_json::to_string(&reply).context("序列化 sink 应答失败")?;
+    line.push('\n');
+    let _ = stream.write_all(line.as_bytes()).await;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+fn collect_decrypt_tokens(config_path: Option<&Path>, fixed_tokens: &[String]) -> Vec<String> {
+    if let Some(path) = config_path
+        && let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(cfg) = Config::parse(&text)
+    {
+        let mut tokens: Vec<String> = Vec::new();
+        let root = cfg.node.network_token.trim();
+        if !root.is_empty() {
+            tokens.push(root.to_string());
+        }
+        for hub in &cfg.node.hubs {
+            let token = hub.network_token.trim();
+            if !token.is_empty() && !tokens.iter().any(|t| t == token) {
+                tokens.push(token.to_string());
             }
         }
-        if attempt < 2 {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+        return tokens;
+    }
+    fixed_tokens.to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// source 后台 worker
+// ---------------------------------------------------------------------------
+
+/// source 侧后台推送循环：轮询本机 Chrome DB 变化 → `agentcookie export` → 推送给启用的目标。
+///
+/// 配置每次循环重新读取，因此 `abx node hub add` / `abx node cookie on|off` 或 token 审批后无需重启即可生效。
+pub async fn run_source_worker(home: PathBuf, config_path: PathBuf) {
+    let mut last_export_mtime: Option<SystemTime> = None;
+    let mut last_snapshot: Option<Vec<ExportedCookie>> = None;
+    let mut last_snapshot_hash = String::new();
+    let mut pushed: BTreeMap<String, String> = BTreeMap::new();
+    let mut last_error_log: Option<Instant> = None;
+    let mut retry_export = true;
+    loop {
+        if let Err(err) = source_worker_tick(
+            &home,
+            &config_path,
+            &mut last_export_mtime,
+            &mut last_snapshot,
+            &mut last_snapshot_hash,
+            &mut pushed,
+            &mut retry_export,
+        )
+        .await
+        {
+            let should_log =
+                last_error_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+            if should_log {
+                crate::tunnel::log("cookie-source", &format!("同步失败: {err:#}"));
+                last_error_log = Some(Instant::now());
+            }
+        }
+        tokio::time::sleep(SOURCE_SCAN_INTERVAL).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn source_worker_tick(
+    home: &Path,
+    config_path: &Path,
+    last_export_mtime: &mut Option<SystemTime>,
+    last_snapshot: &mut Option<Vec<ExportedCookie>>,
+    last_snapshot_hash: &mut String,
+    pushed: &mut BTreeMap<String, String>,
+    retry_export: &mut bool,
+) -> Result<()> {
+    let text = std::fs::read_to_string(config_path)
+        .with_context(|| format!("读取配置失败: {}", config_path.display()))?;
+    let cfg = Config::parse(&text).map_err(|err| anyhow!("{err}"))?;
+    if cfg.node.cookie_sync != CookieSyncMode::Source {
+        pushed.clear();
+        return Ok(());
+    }
+    let source_id = cfg
+        .node
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow!("[node].id 为空，无法作为 cookie source 推送"))?;
+    validate_source_id(source_id)?;
+    let chrome_db = home.join(DEFAULT_CHROME_DB_REL);
+    let chrome_mtime = std::fs::metadata(&chrome_db).and_then(|m| m.modified()).ok();
+    let needs_export = *retry_export
+        || (chrome_mtime.is_some() && *last_export_mtime != chrome_mtime)
+        || last_snapshot.is_none();
+    if needs_export {
+        if chrome_mtime.is_none() && last_snapshot.is_none() {
+            return Err(anyhow!("未找到 Chrome Cookies 数据库: {}", chrome_db.display()));
+        }
+        match export_local_cookies(home).await {
+            Ok(cookies) => {
+                let json = serde_json::to_vec(&cookies).context("序列化导出 cookie 失败")?;
+                *last_snapshot_hash = hex_encode(&sha256_bytes(&[&json]));
+                *last_snapshot = Some(cookies);
+                *last_export_mtime = chrome_mtime;
+                *retry_export = false;
+            }
+            Err(err) => {
+                *retry_export = true;
+                return Err(err);
+            }
         }
     }
-    Err(anyhow!(
-        "重启 {label} 失败: {last_error}；请手工执行: launchctl bootstrap {domain} \"{}\"",
-        plist.display()
-    ))
+    let Some(cookies) = last_snapshot.as_ref() else {
+        return Ok(());
+    };
+    if cookies.is_empty() && last_snapshot_hash.is_empty() {
+        return Ok(());
+    }
+    let mut seen_targets = BTreeSet::new();
+    for target in cfg.node.cookie_targets.iter().filter(|target| target.enabled) {
+        let Some(hub) = cfg.node.hub_by_name(&target.hub) else {
+            continue;
+        };
+        let token = hub.network_token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let target_key = target.name.clone();
+        let signature =
+            format!("{}|{}|{}|{}", hub.address, token, target.node_id.trim(), last_snapshot_hash);
+        seen_targets.insert(target_key.clone());
+        if pushed.get(&target_key).map(String::as_str) == Some(signature.as_str()) {
+            continue;
+        }
+        let hub_addr = match tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::tunnel::resolve_socket_addr(&hub.address),
+        )
+        .await
+        {
+            Ok(Ok(addr)) => addr,
+            Ok(Err(err)) => {
+                crate::tunnel::log(
+                    "cookie-source",
+                    &format!(
+                        "解析 hub `{}` 地址 `{}` 失败（跳过 `{}`，下轮重试）: {err:#}",
+                        hub.name, hub.address, target.name
+                    ),
+                );
+                continue;
+            }
+            Err(_) => {
+                crate::tunnel::log(
+                    "cookie-source",
+                    &format!(
+                        "解析 hub `{}` 地址 `{}` 超时（跳过 `{}`，下轮重试）",
+                        hub.name, hub.address, target.name
+                    ),
+                );
+                continue;
+            }
+        };
+        let result =
+            push_snapshot(hub_addr, token, target.node_id.trim(), source_id, cookies).await;
+        match result {
+            Ok(is_default) => {
+                crate::tunnel::log(
+                    "cookie-source",
+                    &format!(
+                        "已推送 {} 条 cookie → `{}`（{}@{}）{}",
+                        cookies.len(),
+                        target.name,
+                        target.node_id,
+                        hub.name,
+                        if is_default { "，sink 默认 source" } else { "" }
+                    ),
+                );
+                pushed.insert(target_key, signature);
+            }
+            Err(err) => {
+                pushed.remove(&target_key);
+                crate::tunnel::log(
+                    "cookie-source",
+                    &format!(
+                        "推送到 `{}`（{}@{}）失败: {err:#}",
+                        target.name, target.node_id, hub.name
+                    ),
+                );
+            }
+        }
+    }
+    pushed.retain(|key, _| seen_targets.contains(key));
+    Ok(())
+}
+
+/// 调用本机 agentcookie 二进制执行 `export` 并解析 JSON 数组。
+///
+/// # Errors
+///
+/// 找不到 agentcookie、进程失败、超时或输出不是合法 JSON 时返回错误。
+pub async fn export_local_cookies(home: &Path) -> Result<Vec<ExportedCookie>> {
+    let paths = abx_core::paths::Paths::resolve(home, |key| std::env::var(key).ok());
+    let get_env = |key: &str| std::env::var(key).ok();
+    let sys = crate::system::RealSystem;
+    let binary = crate::agentcookie::resolve_binary(&paths, &get_env, &sys).ok_or_else(|| {
+        anyhow!("未找到 agentcookie 二进制（请先执行 abx init 或设置 ABX_AGENTCOOKIE）")
+    })?;
+    let config_dir = home.join(".config/agentcookie");
+    let home_owned = home.to_path_buf();
+    let output = tokio::task::spawn_blocking(move || -> Result<std::process::Output> {
+        std::fs::create_dir_all(&config_dir).ok();
+        std::process::Command::new(&binary)
+            .arg("--config-dir")
+            .arg(&config_dir)
+            .arg("export")
+            .output()
+            .with_context(|| format!("执行 agentcookie export 失败: {}", binary.display()))
+    })
+    .await
+    .context("agentcookie export 任务失败")??;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "agentcookie export 退出码 {}: {}",
+            output.status.code().unwrap_or(-1),
+            stderr.trim()
+        ));
+    }
+    serde_json::from_slice::<Vec<ExportedCookie>>(&output.stdout).with_context(|| {
+        format!(
+            "解析 agentcookie export 输出失败（目录 {}）",
+            home_owned.join(".config/agentcookie").display()
+        )
+    })
+}
+
+/// 是否配置了可用的 source 目标（供 init/status 提示）。
+#[must_use]
+pub fn enabled_target_count(node: &abx_core::config::NodeConfig) -> usize {
+    node.cookie_targets.iter().filter(|target| target.enabled).count()
+}
+
+/// 读取 sidecar 行用于测试（保持公开方便集成测试构造检查）。
+///
+/// # Errors
+///
+/// 同 [`crate::sync::read_sidecar`]。
+pub fn read_source_rows(path: &Path) -> Result<Vec<abx_core::state::SidecarRow>> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT host_key, name, value, path, CAST(expires_utc AS TEXT), \
+         CAST(last_access_utc AS TEXT), is_secure, is_httponly, has_expires, \
+         is_persistent, samesite FROM cookies",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(abx_core::state::SidecarRow {
+            host_key: row.get::<_, String>(0)?,
+            name: row.get::<_, String>(1)?,
+            value: row.get::<_, String>(2)?,
+            path: row.get::<_, String>(3)?,
+            expires_utc: row.get::<_, Option<String>>(4)?,
+            last_access_utc: row.get::<_, Option<String>>(5)?,
+            is_secure: row.get::<_, i64>(6)? != 0,
+            is_httponly: row.get::<_, i64>(7)? != 0,
+            has_expires: row.get::<_, i64>(8)? != 0,
+            is_persistent: row.get::<_, i64>(9)? != 0,
+            samesite: row.get::<_, i64>(10)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn refresh_records_status_for_success_and_failure() {
-        let home = tempfile::tempdir().unwrap();
-        let config_path = home.path().join("config.toml");
-        std::fs::write(&config_path, "[node]\ncookie_sync = \"off\"\n").unwrap();
-        let changed =
-            refresh_cookie_sync_for_token(home.path(), &config_path, "token-123").unwrap();
-        assert!(!changed);
-        let status =
-            read_cookie_refresh_status(&home.path().join(".cache/abx"), &crate::system::RealSystem)
-                .unwrap();
-        assert!(status.ok);
-        assert!(!status.changed);
-        assert!(status.error.is_none());
+    fn sample_cookie() -> ExportedCookie {
+        ExportedCookie {
+            name: "sid".into(),
+            value: "secret".into(),
+            domain: ".example.com".into(),
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            same_site: Some("Lax".into()),
+            expiration_date: Some(1_900_000_000.0),
+        }
+    }
 
-        let missing = home.path().join("missing.toml");
-        assert!(refresh_cookie_sync_for_token(home.path(), &missing, "token-123").is_err());
-        let failed =
-            read_cookie_refresh_status(&home.path().join(".cache/abx"), &crate::system::RealSystem)
-                .unwrap();
-        assert!(!failed.ok);
-        assert!(failed.error.is_some());
+    #[test]
+    fn crypto_roundtrip_and_tamper_detection() {
+        let plaintext = serde_json::to_vec(&vec![sample_cookie()]).unwrap();
+        let env = encrypt_snapshot("tok-1", "mac-1", &plaintext).unwrap();
+        let decrypted = decrypt_snapshot(&["tok-1".to_string()], &env).unwrap();
+        assert_eq!(decrypted, vec![sample_cookie()]);
+
+        assert!(decrypt_snapshot(&["tok-2".to_string()], &env).is_err());
+        let mut tampered = env.clone();
+        tampered.ciphertext.replace_range(0..2, "00");
+        assert!(decrypt_snapshot(&["tok-1".to_string()], &tampered).is_err());
+        let mut bad_source = env.clone();
+        bad_source.source_id = "mac-2".into();
+        assert!(decrypt_snapshot(&["tok-1".to_string()], &bad_source).is_err());
+    }
+
+    #[test]
+    fn sidecar_write_and_read_roundtrip_preserves_cookie_fields() {
+        let home = tempfile::tempdir().unwrap();
+        let now = 1_800_000_000;
+        write_source_sidecar(home.path(), "mac-1", &[sample_cookie()], now).unwrap();
+        let path = source_sidecar_path(home.path(), "mac-1");
+        assert!(path.exists());
+        let rows = read_source_rows(&path).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.host_key, ".example.com");
+        assert_eq!(row.name, "sid");
+        assert_eq!(row.value, "secret");
+        assert!(row.is_secure && row.is_httponly && row.has_expires && row.is_persistent);
+        assert_eq!(row.samesite, 1);
+        let cookie = abx_core::state::row_to_state_cookie(row, now).unwrap();
+        assert_eq!(cookie.expires, 1_900_000_000);
+        assert_eq!(cookie.same_site, Some(abx_core::state::SameSite::Lax));
+
+        // session cookie（无 expirationDate）
+        let mut session = sample_cookie();
+        session.expiration_date = None;
+        write_source_sidecar(home.path(), "mac-1", &[session], now).unwrap();
+        let rows = read_source_rows(&path).unwrap();
+        assert!(!rows[0].has_expires && !rows[0].is_persistent);
+        let cookie = abx_core::state::row_to_state_cookie(&rows[0], now).unwrap();
+        assert_eq!(cookie.expires, -1);
+        assert!(cookie.session);
+    }
+
+    #[test]
+    fn first_source_becomes_default_and_other_sources_are_kept() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(set_default_source_if_absent(home.path(), "mac-1").unwrap());
+        assert!(!set_default_source_if_absent(home.path(), "mac-2").unwrap());
+        assert_eq!(read_default_source(home.path()).as_deref(), Some("mac-1"));
+        write_source_sidecar(home.path(), "mac-2", &[sample_cookie()], 100).unwrap();
+        write_source_sidecar(home.path(), "mac-1", &[], 100).unwrap();
+        assert_eq!(list_sources(home.path()), vec!["mac-1".to_string(), "mac-2".to_string()]);
+        assert!(validate_source_id("../evil").is_err());
+        assert!(validate_source_id("default").is_err());
+        assert!(validate_source_id("").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_local_cookies_parses_agentcookie_json() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let bin_dir = home.path().join(".local/share/abx/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let binary = bin_dir.join("agentcookie-v1.11.0");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\nprintf '%s' '[{\"name\":\"sid\",\"value\":\"v\",\"domain\":\".example.com\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"sameSite\":\"Lax\",\"expirationDate\":1900000000}]'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cookies = export_local_cookies(home.path()).await.unwrap();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].name, "sid");
+        assert_eq!(cookies[0].same_site.as_deref(), Some("Lax"));
+        assert_eq!(cookies[0].expiration_date, Some(1_900_000_000.0));
+    }
+
+    #[test]
+    fn resolve_paths_uses_per_source_state_and_default_state() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = crate::config::load_from(home.path(), &|_| None).unwrap();
+        // 无默认 source 时回退旧 sidecar
+        assert_eq!(
+            resolve_sidecar_path(&loaded, None).unwrap(),
+            home.path().join(".agentcookie/cookies-plain.db")
+        );
+        assert!(set_default_source_if_absent(home.path(), "mac-1").unwrap());
+        assert_eq!(
+            resolve_sidecar_path(&loaded, None).unwrap(),
+            source_sidecar_path(home.path(), "mac-1")
+        );
+        assert_eq!(
+            resolve_sidecar_path(&loaded, Some("mac-2")).unwrap(),
+            source_sidecar_path(home.path(), "mac-2")
+        );
+        assert_eq!(resolve_state_path(&loaded, None).unwrap(), loaded.state_path());
+        assert_eq!(
+            resolve_state_path(&loaded, Some("mac-1")).unwrap(),
+            loaded.state_path(),
+            "显式指定默认 source 仍复用默认 state"
+        );
+        assert_eq!(
+            resolve_state_path(&loaded, Some("mac-2")).unwrap(),
+            home.path().join(".cache/abx/states/mac-2.json")
+        );
+        assert_eq!(normalized_source_key(&loaded, Some("mac-1")).unwrap(), None);
+        assert_eq!(
+            normalized_source_key(&loaded, Some("mac-2")).unwrap(),
+            Some("mac-2".to_string())
+        );
     }
 }

@@ -150,12 +150,17 @@ pub fn home_dir() -> Result<PathBuf> {
     Err(anyhow!("无法确定用户主目录（HOME 未设置）"))
 }
 
-/// 将 hub 下发的节点网络 token 原子写回配置文件（保留其他配置段，权限 0600）。
+/// 以原子方式修改 `[node]` 配置并写回文件（保留其他配置段与注释，权限 0600）。
+///
+/// 配置文件不存在时以默认模板为底稿。
 ///
 /// # Errors
 ///
-/// 读取/解析现有配置或写入失败时返回错误。
-pub fn persist_node_token(path: &Path, token: &str) -> Result<()> {
+/// 读取/解析现有配置、修改回调或写入失败时返回错误。
+pub fn update_node_config<F>(path: &Path, update: F) -> Result<()>
+where
+    F: FnOnce(&mut abx_core::config::NodeConfig) -> Result<()>,
+{
     use crate::system::{RealSystem, System};
     use crate::templates::{default_config_toml, merge_node_config};
 
@@ -168,9 +173,38 @@ pub fn persist_node_token(path: &Path, token: &str) -> Result<()> {
     };
     let mut config =
         Config::parse(&existing).map_err(|e| anyhow!("{e}（文件: {}）", path.display()))?;
-    config.node.network_token = token.to_string();
+    update(&mut config.node)?;
     let merged = merge_node_config(&existing, &config.node);
     RealSystem.write_file(path, &merged, 0o600)
+}
+
+/// 将某个 hub 审批下发的网络 token 原子写回对应 `[[node.hubs]]` 条目。
+///
+/// # Errors
+///
+/// 读取/解析配置、找不到 hub 或写入失败时返回错误。
+pub fn persist_hub_token(path: &Path, hub_name: &str, token: &str) -> Result<()> {
+    update_node_config(path, |node| {
+        let hub = node
+            .hubs
+            .iter_mut()
+            .find(|hub| hub.name == hub_name)
+            .ok_or_else(|| anyhow!("配置中不存在 hub `{hub_name}`"))?;
+        hub.network_token = token.to_string();
+        Ok(())
+    })
+}
+
+/// 将 hub 角色下发的网络共享 token 写回 `[node].network_token`。
+///
+/// # Errors
+///
+/// 读取/解析现有配置或写入失败时返回错误。
+pub fn persist_node_token(path: &Path, token: &str) -> Result<()> {
+    update_node_config(path, |node| {
+        node.network_token = token.to_string();
+        Ok(())
+    })
 }
 
 /// 轮换配置文件中的节点网络共享 token（用于 `abx hub revoke` 立即失效被吊销节点的旧 token）。

@@ -858,87 +858,18 @@ async fn register_rejects_unapproved_node_even_with_valid_shared_token() {
 }
 
 #[tokio::test]
-async fn cookie_forwarder_routes_through_node_network_to_hub_alias() {
-    let (echo_addr, echo_task) = echo_server().await;
-    let dir = tempfile::tempdir().unwrap();
-    let nodes_path = dir.path().join("hub-nodes.json");
-    let registry = approved_registry(&["cookie-src"], Some(nodes_path.clone()));
-    let hub_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
-    let hub_addr = hub_listener.local_addr().unwrap();
-    let hub_task = tokio::spawn(async move {
-        let _ = serve_hub_with_registry(
-            hub_listener,
-            "hub".to_string(),
-            "secret".to_string(),
-            Some(hub_addr.to_string()),
-            vec![echo_addr.port()],
-            registry,
-            None,
-            std::future::pending::<()>(),
-        )
-        .await;
-    });
-
-    // 取一个空闲本地端口作为 cookie source 的本地转发入口。
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let forward_listen = probe.local_addr().unwrap();
-    drop(probe);
-
-    let node_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
-    let node_addr = node_listener.local_addr().unwrap();
-    let key = "c".repeat(64);
-    let node_task = tokio::spawn(async move {
-        let _ = serve_node_with_identity(
-            node_listener,
-            "cookie-src".to_string(),
-            "secret".to_string(),
-            Some(key),
-            Some(node_addr.to_string()),
-            hub_addr,
-            vec![],
-            None,
-            None,
-            Some(CookieForward {
-                listen: forward_listen,
-                target_node: "hub".to_string(),
-                target_port: echo_addr.port(),
-            }),
-            std::future::pending::<()>(),
-        )
-        .await;
-    });
-    wait_online_within(hub_addr, "secret", "cookie-src", Duration::from_secs(3)).await;
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        if TcpStream::connect(forward_listen).await.is_ok() {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "等待 cookie 本地转发入口监听超时");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let stream = TcpStream::connect(forward_listen).await.unwrap();
-    echo_roundtrip(stream, b"cookie-payload").await;
-
-    node_task.abort();
-    hub_task.abort();
-    echo_task.abort();
-}
-
-#[tokio::test]
 async fn node_without_token_enrolls_persists_token_and_comes_online_after_approval() {
     let dir = tempfile::tempdir().unwrap();
     let nodes_path = dir.path().join("hub-nodes.json");
     let config_path = dir.path().join("config.toml");
     let key = "d".repeat(64);
-    std::fs::write(
-        &config_path,
-        format!("[node]\nlisten = \"127.0.0.1:7940\"\nnode_key = \"{key}\"\n"),
-    )
-    .unwrap();
-
     let hub_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
     let hub_addr = hub_listener.local_addr().unwrap();
+    std::fs::write(
+        &config_path,
+        format!("[node]\nlisten = \"127.0.0.1:7940\"\nnode_key = \"{key}\"\n\n[[node.hubs]]\nname = \"hub\"\naddress = \"{hub_addr}\"\nnetwork_token = \"\"\n"),
+    )
+    .unwrap();
     let hub_task = tokio::spawn(async move {
         let _ = serve_hub_with_registry(
             hub_listener,
@@ -966,7 +897,6 @@ async fn node_without_token_enrolls_persists_token_and_comes_online_after_approv
             vec![],
             Some(config_path_for_node),
             None,
-            None,
             std::future::pending::<()>(),
         )
         .await;
@@ -989,7 +919,7 @@ async fn node_without_token_enrolls_persists_token_and_comes_online_after_approv
     // 节点拿到 token 后应写回配置并保留 node_key。
     let config =
         abx_core::config::Config::parse(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-    assert_eq!(config.node.network_token, "secret");
+    assert_eq!(config.node.hubs[0].network_token, "secret");
     assert_eq!(config.node.node_key.as_deref().map(str::len), Some(64));
     node_task.abort();
     hub_task.abort();
@@ -1003,14 +933,13 @@ async fn token_rotation_disconnects_node_and_it_re_enrolls_with_node_key() {
     let node_config = dir.path().join("node.toml");
     let key = "e".repeat(64);
     std::fs::write(&hub_config, "[node]\nnetwork_token = \"old-token\"\n").unwrap();
-    std::fs::write(
-        &node_config,
-        format!("[node]\nlisten = \"127.0.0.1:7940\"\nnode_key = \"{key}\"\n"),
-    )
-    .unwrap();
-
     let hub_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
     let hub_addr = hub_listener.local_addr().unwrap();
+    std::fs::write(
+        &node_config,
+        format!("[node]\nlisten = \"127.0.0.1:7940\"\nnode_key = \"{key}\"\n\n[[node.hubs]]\nname = \"hub\"\naddress = \"{hub_addr}\"\nnetwork_token = \"\"\n"),
+    )
+    .unwrap();
     let hub_task = {
         let nodes_path = nodes_path.clone();
         let hub_config = hub_config.clone();
@@ -1043,7 +972,6 @@ async fn token_rotation_disconnects_node_and_it_re_enrolls_with_node_key() {
                 vec![],
                 Some(node_config),
                 None,
-                None,
                 std::future::pending::<()>(),
             )
             .await;
@@ -1070,7 +998,7 @@ async fn token_rotation_disconnects_node_and_it_re_enrolls_with_node_key() {
         let config =
             abx_core::config::Config::parse(&std::fs::read_to_string(&node_config).unwrap())
                 .unwrap();
-        if config.node.network_token == "new-token" {
+        if config.node.hubs[0].network_token == "new-token" {
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "等待节点重新入网写入新 token 超时");
@@ -1079,4 +1007,118 @@ async fn token_rotation_disconnects_node_and_it_re_enrolls_with_node_key() {
     wait_online_within(hub_addr, "new-token", "leaf-rot", Duration::from_secs(3)).await;
     node_task.abort();
     hub_task.abort();
+}
+
+#[tokio::test]
+async fn native_cookie_sync_pushes_multiple_sources_through_node_network() {
+    use crate::cookie_sync::{
+        ExportedCookie, default_source_path, push_snapshot_to, read_default_source,
+        read_source_rows, serve_cookie_sink, source_sidecar_path,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sink_home = dir.path().join("sink-home");
+    std::fs::create_dir_all(&sink_home).unwrap();
+    let sink_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_listener.local_addr().unwrap();
+    let sink_task = tokio::spawn(serve_cookie_sink(
+        sink_listener,
+        sink_home.clone(),
+        None,
+        vec!["secret".to_string()],
+    ));
+
+    let hub_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let nodes_path = dir.path().join("hub-nodes.json");
+    let registry = approved_registry(&["sink-node"], Some(nodes_path));
+    let hub_task = tokio::spawn(async move {
+        let _ = serve_hub_with_registry(
+            hub_listener,
+            "hub".to_string(),
+            "secret".to_string(),
+            Some(hub_addr.to_string()),
+            vec![sink_addr.port()],
+            registry,
+            None,
+            std::future::pending::<()>(),
+        )
+        .await;
+    });
+
+    let node_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let node_addr = node_listener.local_addr().unwrap();
+    let node_task = tokio::spawn(async move {
+        let _ = serve_node_with_identity(
+            node_listener,
+            "sink-node".to_string(),
+            "secret".to_string(),
+            None,
+            Some(node_addr.to_string()),
+            hub_addr,
+            vec![sink_addr.port()],
+            None,
+            None,
+            std::future::pending::<()>(),
+        )
+        .await;
+    });
+    wait_online_within(hub_addr, "secret", "sink-node", Duration::from_secs(3)).await;
+
+    let mac1 = ExportedCookie {
+        name: "sid".into(),
+        value: "from-mac-1".into(),
+        domain: ".example.com".into(),
+        path: "/".into(),
+        secure: true,
+        http_only: true,
+        same_site: Some("Lax".into()),
+        expiration_date: Some(1_900_000_000.0),
+    };
+    let mac2 = ExportedCookie { value: "from-mac-2".into(), ..mac1.clone() };
+
+    let is_default = push_snapshot_to(
+        hub_addr,
+        "secret",
+        "sink-node",
+        sink_addr.port(),
+        "mac-1",
+        std::slice::from_ref(&mac1),
+    )
+    .await
+    .unwrap();
+    assert!(is_default);
+    assert_eq!(read_default_source(&sink_home).as_deref(), Some("mac-1"));
+    let rows = read_source_rows(&source_sidecar_path(&sink_home, "mac-1")).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value, "from-mac-1");
+
+    // 第二个 source 推同一个 sink：仍保存独立 sidecar，但默认 source 保持首个。
+    let is_default = push_snapshot_to(
+        hub_addr,
+        "secret",
+        "sink-node",
+        sink_addr.port(),
+        "mac-2",
+        std::slice::from_ref(&mac2),
+    )
+    .await
+    .unwrap();
+    assert!(!is_default);
+    assert_eq!(read_default_source(&sink_home).as_deref(), Some("mac-1"));
+    let rows1 = read_source_rows(&source_sidecar_path(&sink_home, "mac-1")).unwrap();
+    let rows2 = read_source_rows(&source_sidecar_path(&sink_home, "mac-2")).unwrap();
+    assert_eq!(rows1[0].value, "from-mac-1");
+    assert_eq!(rows2[0].value, "from-mac-2");
+    assert!(default_source_path(&sink_home).exists());
+
+    // 空快照也应替换该 source 的 sidecar（传播删除/退出登录）。
+    push_snapshot_to(hub_addr, "secret", "sink-node", sink_addr.port(), "mac-2", &[])
+        .await
+        .unwrap();
+    assert_eq!(read_source_rows(&source_sidecar_path(&sink_home, "mac-2")).unwrap().len(), 0);
+
+    node_task.abort();
+    hub_task.abort();
+    sink_task.abort();
 }

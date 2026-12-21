@@ -15,6 +15,8 @@ use abx_core::wrapper::{
 };
 
 const HELP: &str = "\
+--- abw 扩展 ---
+
 abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）
 
 用法:
@@ -27,21 +29,23 @@ abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）
                             并在注册表把该 session 标记为 disabled（watcher 不碰）
                             也可用环境变量 ABX_NO_COOKIE_SYNC=1
   --strict-cookie-sync      state 同步失败时中止（默认只告警并继续启动）
+  --cookie-source <SOURCE>  使用 sink 上指定 source 的 cookie（默认用 sink 的默认 source；
+                            也可用环境变量 ABX_COOKIE_SOURCE；非默认 source 的 state 独立存放）
   --remote [PORT|HOST:PORT] 连接 Mac Chrome：展开为 --cdp <PORT> --pin-tab
                             （默认端口取配置 remote.port / ABX_REMOTE_PORT / 9222）
-  --node <ID[:PORT]>        经 abx 节点网络连接远端节点 Chrome：先建立本地转发，
+  --node [<HUB>/]<ID[:PORT]> 经 abx 节点网络连接远端节点 Chrome：先建立本地转发，
                             再展开为 --cdp <本地端口> --pin-tab
-                            （hub / token 取配置 [node].hub / [node].network_token，
-                            端口缺省取 remote.port / 9222；不能与 --remote /
-                            --cdp / --auto-connect / --pin-tab 同时使用）
-  -h, --help                显示本帮助
+                            （只配置一个 hub 时可省略 <HUB>/，多 hub 时用它选择
+                            经哪个已配置 hub 路由；端口缺省取 remote.port / 9222；
+                            不能与 --remote / --cdp / --auto-connect / --pin-tab 同时使用）
+  -h, --help                显示 agent-browser --help 与 abw 扩展（本页）
   -V, --version             显示 abw 版本
 
 子命令:
   skill install|uninstall   管理改版 agent-browser skill（见 abw skill --help）
 
-其余参数（包括 --session、--state、--cdp、--auto-connect、--help 等）原样透传给
-agent-browser；`--` 之后的内容一律透传。信息命令 `abw skills get core` /
+其余参数（包括 --session、--state、--cdp、--auto-connect 以及 `<子命令> --help` 等）
+原样透传给 agent-browser；`--` 之后的内容一律透传。信息命令 `abw skills get core` /
 `abw session id --scope worktree` 不刷新 state、不注入 --state。
 ";
 
@@ -59,18 +63,34 @@ abw skill — 管理 abw 改版 agent-browser skill
       显示本帮助
 ";
 
+fn print_help(exit: ExitCode) -> ExitCode {
+    let loaded = load_config_lenient();
+    match AgentBrowser::resolve(&loaded) {
+        Ok(browser) => match browser.run_output(&["--help"]) {
+            Ok(browser_help) => {
+                print!("{browser_help}");
+                if !browser_help.ends_with('\n') {
+                    println!();
+                }
+                println!();
+            }
+            Err(err) => eprintln!("abw: 警告：无法获取 agent-browser --help: {err:#}"),
+        },
+        Err(err) => eprintln!("abw: 警告：{err:#}"),
+    }
+    print!("{HELP}");
+    exit
+}
+
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
-        print!("{HELP}");
-        return ExitCode::from(2);
+        return print_help(ExitCode::from(2));
     }
     if argv.len() == 1 {
         match argv[0].as_str() {
-            "-h" | "--help" => {
-                print!("{HELP}");
-                return ExitCode::SUCCESS;
-            }
+            "-h" | "--help" => return print_help(ExitCode::SUCCESS),
             "-V" | "--version" => {
                 println!("abw {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
@@ -93,6 +113,21 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let loaded = load_config_lenient();
+    let cookie_source = match resolve_cookie_source(&parsed) {
+        Ok(source) => source,
+        Err(err) => {
+            eprintln!("abw: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let sync_options =
+        match abx::cookie_sync::sync_options_for_source(&loaded, cookie_source.as_deref(), false) {
+            Ok(options) => options,
+            Err(err) => {
+                eprintln!("abw: {err:#}");
+                return ExitCode::from(2);
+            }
+        };
     if let Some(node) = parsed.node.clone()
         && !is_info_command(&parsed.pass)
     {
@@ -118,19 +153,28 @@ fn main() -> ExitCode {
             return ExitCode::from(127);
         }
     };
-    let mut plan = make_plan(&loaded, &parsed);
+    let state_path_text = sync_options.state_path.to_string_lossy().into_owned();
+    let mut plan = make_plan(&loaded, &parsed, &state_path_text);
     // 同一 session 已在运行时不要重复传 --state：agent-browser 会重置当前页面。
     if plan.inject_state
         && let Some(session) = plan.session.as_deref()
         && browser.list_sessions().is_ok_and(|sessions| sessions.iter().any(|s| s == session))
     {
-        let state_path = loaded.state_path().to_string_lossy().into_owned();
-        plan.argv = strip_state_injection(&plan.argv, &state_path);
+        plan.argv = strip_state_injection(&plan.argv, &state_path_text);
         plan.inject_state = false;
     }
     if plan.refresh_state {
-        match abx::sync::sync(&abx::sync::SyncOptions::from_loaded(&loaded, false)) {
-            Ok(_) => {}
+        match abx::sync::sync(&sync_options) {
+            Ok(outcome) => {
+                if cookie_source.is_some() && !outcome.sidecar_exists {
+                    eprintln!(
+                        "abw: cookie source `{}` 尚无快照（{} 不存在）",
+                        cookie_source.as_deref().unwrap_or_default(),
+                        sync_options.sidecar_db.display()
+                    );
+                    return ExitCode::from(1);
+                }
+            }
             Err(err) => {
                 if parsed.strict_cookie_sync {
                     eprintln!("abw: 刷新 cookie state 失败: {err:#}");
@@ -140,21 +184,24 @@ fn main() -> ExitCode {
             }
         }
     }
-    if plan.inject_state && !loaded.state_path().exists() {
+    if plan.inject_state && !sync_options.state_path.exists() {
         if let Some(pos) = plan.argv.iter().position(|arg| arg == "--state") {
             plan.argv.drain(pos..pos + 2);
         }
         plan.inject_state = false;
         eprintln!(
             "abw: 警告：state 文件不存在（{}），本次不注入 --state；请先运行 abx sync",
-            loaded.state_path().display()
+            sync_options.state_path.display()
         );
     }
     if plan.register
         && !plan.info_only
         && let Some(session) = &plan.session
     {
-        update_registry(&loaded, session, plan.mode);
+        let normalized = abx::cookie_sync::normalized_source_key(&loaded, cookie_source.as_deref())
+            .ok()
+            .flatten();
+        update_registry(&loaded, session, plan.mode, normalized.as_deref());
     }
     run_browser(&browser, &plan)
 }
@@ -314,29 +361,48 @@ fn prepare_node_forward(
     node: &abx_core::wrapper::NodeSpec,
     parsed: &mut WrapperArgs,
 ) -> Result<(), String> {
-    let hub = loaded
-        .config
-        .node
-        .hub
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            "使用 --node 需要先配置 hub（[node].hub 或环境变量 ABX_NODE_HUB）".to_string()
-        })?;
-    let token = loaded.config.node.network_token.trim();
+    let hubs = &loaded.config.node.hubs;
+    let hub = if let Some(selector) = node.hub.as_deref() {
+        hubs.iter()
+            .find(|hub| hub.name == selector || hub.address == selector)
+            .ok_or_else(|| {
+                format!(
+                    "未找到 hub `{selector}`（可用 abx node hub list 查看；--node 写法为 <hub>/<node>）"
+                )
+            })?
+    } else {
+        match hubs.as_slice() {
+            [] => {
+                return Err(
+                    "使用 --node 需要先添加 hub（abx node hub add <name> <host:port>）".to_string()
+                );
+            }
+            [only] => only,
+            many => {
+                let names: Vec<&str> = many.iter().map(|hub| hub.name.as_str()).collect();
+                return Err(format!(
+                    "配置了多个 hub（{}），请用 --node <hub>/{} 指定（例如 {}:{}）",
+                    names.join(", "),
+                    node.node_id,
+                    many[0].name,
+                    node.node_id
+                ));
+            }
+        }
+    };
+    let token = hub.network_token.trim();
     if token.is_empty() {
-        return Err(
-            "使用 --node 需要节点已加入网络（[node].network_token 尚未获取；请先完成 hub 审批）"
-                .to_string(),
-        );
+        return Err(format!(
+            "使用 --node 需要 hub `{}` 已完成审批并获取 token（等待 hub 管理员执行 abx hub approve）",
+            hub.name
+        ));
     }
     let target_port = node.port_or(loaded.config.remote.port);
     if target_port == 0 {
         return Err("目标端口不能为 0（检查 --node <id:port> 与 remote.port）".to_string());
     }
     let local_port = abx::tunnel::spawn_forwarder_thread(
-        hub.to_string(),
+        hub.address.clone(),
         token.to_string(),
         node.node_id.clone(),
         target_port,
@@ -347,23 +413,44 @@ fn prepare_node_forward(
     Ok(())
 }
 
-fn make_plan(loaded: &LoadedConfig, parsed: &WrapperArgs) -> Plan {
+fn resolve_cookie_source(parsed: &WrapperArgs) -> Result<Option<String>, String> {
+    let raw = parsed
+        .cookie_source
+        .clone()
+        .or_else(|| std::env::var("ABX_COOKIE_SOURCE").ok())
+        .filter(|value| !value.trim().is_empty());
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let id = raw.trim();
+    if id == "default" {
+        return Ok(None);
+    }
+    abx::cookie_sync::validate_source_id(id).map_err(|err| err.to_string())?;
+    Ok(Some(id.to_string()))
+}
+
+fn make_plan(loaded: &LoadedConfig, parsed: &WrapperArgs, state_path: &str) -> Plan {
     let env_no_cookie_sync = std::env::var("ABX_NO_COOKIE_SYNC").is_ok_and(|v| is_truthy(&v));
     let env_state_set = std::env::var_os("AGENT_BROWSER_STATE").is_some_and(|v| !v.is_empty());
     let env_session = std::env::var("AGENT_BROWSER_SESSION").ok();
-    let state_path = loaded.state_path().to_string_lossy().into_owned();
     let input = PlanInput {
         args: parsed,
         env_no_cookie_sync,
         env_state_set,
         env_session: env_session.as_deref(),
-        state_path: &state_path,
+        state_path,
         remote_port: loaded.config.remote.port,
     };
     build_plan(&input)
 }
 
-fn update_registry(loaded: &LoadedConfig, session: &str, mode: LaunchMode) {
+fn update_registry(
+    loaded: &LoadedConfig,
+    session: &str,
+    mode: LaunchMode,
+    cookie_source: Option<&str>,
+) {
     let store = RegistryStore::new(loaded.paths.registry_path());
     let mut registry = match store.load() {
         Ok(registry) => registry,
@@ -374,7 +461,7 @@ fn update_registry(loaded: &LoadedConfig, session: &str, mode: LaunchMode) {
     };
     let (kind, cookie_sync) = mode.registry_entry();
     let now = u64::try_from(abx::sync::unix_now()).unwrap_or(0);
-    registry.set(session, kind, cookie_sync, now);
+    registry.set_with_source(session, kind, cookie_sync, cookie_source, now);
     if let Err(err) = store.save(&registry) {
         eprintln!("abw: 警告：写入 session 注册表失败（忽略）: {err:#}");
     }

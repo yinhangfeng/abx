@@ -153,16 +153,18 @@ pub struct NodeConfig {
     pub listen: String,
     /// 注册给 hub 的直连地址（留空时 hub 使用连接来源 IP + listen 端口）。
     pub advertise: Option<String>,
-    /// 上游 hub 地址（`abx node` 使用；`abx hub` 忽略）。
-    pub hub: Option<String>,
-    /// 节点网络共享令牌（由 hub 审批后自动下发并写回，无需手工配置）。
+    /// hub 角色自身使用的网络共享令牌（由 `abx init --as hub` 生成；node 角色使用各 hub 条目自己的 token）。
     pub network_token: String,
-    /// 本机节点私钥（首次 `abx init --as node` 自动生成，用于向 hub 申请加入与身份校验）。
+    /// 本机节点身份根密钥（`abx init` 自动生成；每个 hub 使用独立派生的申请密钥）。
     pub node_key: Option<String>,
     /// 是否参与 cookie 同步（source / sink / off）。
     pub cookie_sync: CookieSyncMode,
-    /// cookie source 的目标节点 id；`hub` 表示 hub 自身。
-    pub cookie_target: String,
+    /// 连接的多个 hub；node 初始化与连接 hub 解耦，默认初始化为空。
+    #[serde(default)]
+    pub hubs: Vec<NodeHub>,
+    /// cookie source 要推送到的目标节点（任意节点可经其所属 hub 接收）。
+    #[serde(default)]
+    pub cookie_targets: Vec<NodeCookieTarget>,
     /// 除 `remote.port` 与 cookie sink 端口外额外允许经节点网络转发的目标端口。
     pub allowed_ports: Vec<u16>,
 }
@@ -173,13 +175,77 @@ impl Default for NodeConfig {
             id: None,
             listen: DEFAULT_NODE_LISTEN.to_string(),
             advertise: None,
-            hub: None,
             network_token: String::new(),
             node_key: None,
             cookie_sync: CookieSyncMode::Off,
-            cookie_target: "hub".to_string(),
+            hubs: Vec::new(),
+            cookie_targets: Vec::new(),
             allowed_ports: Vec::new(),
         }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_cookie_node_id() -> String {
+    "hub".to_string()
+}
+
+/// 一个已配置的上游 hub（只描述连接关系；cookie 同步目标在 [`NodeCookieTarget`] 中独立配置）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeHub {
+    /// 本机内唯一名称（用于 CLI 选择 hub、生成服务名与独立派生密钥）。
+    pub name: String,
+    /// hub 地址（`host:port`）。
+    pub address: String,
+    /// 该 hub 审批后独立下发的网络 token。
+    pub network_token: String,
+}
+
+/// source 节点向某个目标节点推送 cookie 的配置。
+///
+/// 任意两个节点之间都可以经节点网络同步 cookie，因此同步关系定义在源节点上：
+/// 源节点决定是否（以及向哪些目标节点）推送 cookie。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeCookieTarget {
+    /// 本机内唯一名称（用于 CLI 选择）。
+    pub name: String,
+    /// 经由哪个已配置 hub 路由到目标节点。
+    pub hub: String,
+    /// 目标节点 id；`"hub"` 表示该 hub 自身。
+    #[serde(default = "default_cookie_node_id")]
+    pub node_id: String,
+    /// 是否启用向该节点同步 cookie（默认开启，可单独关闭）。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for NodeCookieTarget {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            hub: String::new(),
+            node_id: default_cookie_node_id(),
+            enabled: true,
+        }
+    }
+}
+
+impl NodeConfig {
+    /// 按名称查找已配置 hub。
+    #[must_use]
+    pub fn hub_by_name(&self, name: &str) -> Option<&NodeHub> {
+        self.hubs.iter().find(|hub| hub.name == name)
+    }
+
+    /// 按名称查找 cookie 同步目标。
+    #[must_use]
+    pub fn cookie_target_by_name(&self, name: &str) -> Option<&NodeCookieTarget> {
+        self.cookie_targets.iter().find(|target| target.name == name)
     }
 }
 
@@ -213,7 +279,7 @@ impl Config {
     ///
     /// 支持的变量：`ABX_STATE_PATH`、`ABX_SIDECAR_DB`、`ABX_AGENT_BROWSER`、
     /// `ABX_REMOTE_PORT`、`ABX_WATCH_INTERVAL_MS`、`ABX_NODE_ID`、
-    /// `ABX_NODE_LISTEN`、`ABX_NODE_ADVERTISE`、`ABX_NODE_HUB`。
+    /// `ABX_NODE_LISTEN`、`ABX_NODE_ADVERTISE`。
     ///
     /// # Errors
     ///
@@ -246,9 +312,6 @@ impl Config {
         }
         if let Some(v) = lookup("ABX_NODE_ADVERTISE") {
             self.node.advertise = Some(v);
-        }
-        if let Some(v) = lookup("ABX_NODE_HUB") {
-            self.node.hub = Some(v);
         }
         Ok(())
     }
@@ -402,7 +465,8 @@ mod tests {
         assert_eq!(cfg.remote.port, 9222);
         assert_eq!(cfg.cookie.max, 3000);
         assert_eq!(cfg.node.cookie_sync, CookieSyncMode::Off);
-        assert_eq!(cfg.node.cookie_target, "hub");
+        assert_eq!(cfg.node.hubs.len(), 0);
+        assert_eq!(cfg.node.cookie_targets.len(), 0);
         assert_eq!(cfg.domain_allowlist.len(), 0);
         assert_eq!(cfg.domain_blocklist.len(), 0);
         assert!(cfg.domain_rules().unwrap().allows("example.com"));
@@ -428,7 +492,17 @@ max = 100
 
 [node]
 cookie_sync = "sink"
-cookie_target = "mac-1"
+
+[[node.hubs]]
+name = "win11"
+address = "10.0.0.1:7940"
+network_token = "tok-1"
+
+[[node.cookie_targets]]
+name = "n37"
+hub = "win11"
+node_id = "n37"
+enabled = false
 "#;
         let cfg = Config::parse(toml).unwrap();
         assert_eq!(
@@ -443,7 +517,17 @@ cookie_target = "mac-1"
         assert_eq!(cfg.remote.port, 9333);
         assert_eq!(cfg.cookie.max, 100);
         assert_eq!(cfg.node.cookie_sync, CookieSyncMode::Sink);
-        assert_eq!(cfg.node.cookie_target, "mac-1");
+        assert_eq!(cfg.node.hubs.len(), 1);
+        let hub = &cfg.node.hubs[0];
+        assert_eq!(hub.name, "win11");
+        assert_eq!(hub.address, "10.0.0.1:7940");
+        assert_eq!(hub.network_token, "tok-1");
+        assert_eq!(cfg.node.cookie_targets.len(), 1);
+        let target = &cfg.node.cookie_targets[0];
+        assert_eq!(target.name, "n37");
+        assert_eq!(target.hub, "win11");
+        assert_eq!(target.node_id, "n37");
+        assert!(!target.enabled);
     }
 
     #[test]
@@ -465,7 +549,6 @@ cookie_target = "mac-1"
             ("ABX_AGENT_BROWSER", "/opt/agent-browser"),
             ("ABX_REMOTE_PORT", "9444"),
             ("ABX_WATCH_INTERVAL_MS", "1500"),
-            ("ABX_NODE_HUB", "hub:7940"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -479,7 +562,7 @@ cookie_target = "mac-1"
         );
         assert_eq!(cfg.remote.port, 9444);
         assert_eq!(cfg.watch.interval_ms, 1500);
-        assert_eq!(cfg.node.hub.as_deref(), Some("hub:7940"));
+        assert_eq!(cfg.node.hubs.len(), 0);
     }
 
     #[test]
@@ -567,16 +650,26 @@ cookie_target = "mac-1"
         assert_eq!(default_node.allowed_target_ports(), vec![9222]);
 
         let cfg = Config::parse(
-            "[remote]\nport = 9333\n[node]\nid = \"mac-1\"\nlisten = \"0.0.0.0:7940\"\nadvertise = \"10.0.0.2:7940\"\nhub = \"10.0.0.1:7940\"\nnetwork_token = \"t\"\ncookie_sync = \"sink\"\ncookie_target = \"mac-2\"\nallowed_ports = [9223, 9333, 0]\n",
+            "[remote]\nport = 9333\n[node]\nid = \"mac-1\"\nlisten = \"0.0.0.0:7940\"\nadvertise = \"10.0.0.2:7940\"\nnetwork_token = \"t\"\ncookie_sync = \"sink\"\nallowed_ports = [9223, 9333, 0]\n[[node.hubs]]\nname = \"win11\"\naddress = \"10.0.0.1:7940\"\nnetwork_token = \"t1\"\n[[node.hubs]]\nname = \"lan\"\naddress = \"10.0.0.3:7940\"\nnetwork_token = \"t2\"\n[[node.cookie_targets]]\nname = \"lan-a\"\nhub = \"lan\"\nnode_id = \"mac-2\"\n[[node.cookie_targets]]\nname = \"win11\"\nhub = \"win11\"\n",
         )
         .unwrap();
         assert_eq!(cfg.node.id.as_deref(), Some("mac-1"));
         assert_eq!(cfg.node.listen, "0.0.0.0:7940");
         assert_eq!(cfg.node.advertise.as_deref(), Some("10.0.0.2:7940"));
-        assert_eq!(cfg.node.hub.as_deref(), Some("10.0.0.1:7940"));
         assert_eq!(cfg.node.network_token, "t");
         assert_eq!(cfg.node.cookie_sync, CookieSyncMode::Sink);
-        assert_eq!(cfg.node.cookie_target, "mac-2");
+        assert_eq!(cfg.node.hubs.len(), 2);
+        assert_eq!(cfg.node.hubs[0].name, "win11");
+        assert_eq!(cfg.node.hubs[0].address, "10.0.0.1:7940");
+        assert_eq!(cfg.node.hubs[0].network_token, "t1");
+        assert_eq!(cfg.node.hubs[1].name, "lan");
+        assert_eq!(cfg.node.hubs[1].network_token, "t2");
+        assert_eq!(cfg.node.cookie_targets.len(), 2);
+        assert_eq!(cfg.node.cookie_targets[0].name, "lan-a");
+        assert_eq!(cfg.node.cookie_targets[0].hub, "lan");
+        assert_eq!(cfg.node.cookie_targets[0].node_id, "mac-2");
+        assert!(cfg.node.cookie_targets[0].enabled, "enabled 缺省应为 true");
+        assert_eq!(cfg.node.cookie_targets[1].node_id, "hub", "node_id 缺省应为 hub");
         assert_eq!(cfg.node.allowed_ports, vec![9223, 9333, 0]);
         assert_eq!(cfg.allowed_target_ports(), vec![9223, 9333, 9998]);
 
@@ -585,7 +678,6 @@ cookie_target = "mac-1"
             ("ABX_NODE_ID", "from-env"),
             ("ABX_NODE_LISTEN", "127.0.0.1:8888"),
             ("ABX_NODE_ADVERTISE", "host:8888"),
-            ("ABX_NODE_HUB", "hub:7940"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -594,8 +686,8 @@ cookie_target = "mac-1"
         assert_eq!(cfg.node.id.as_deref(), Some("from-env"));
         assert_eq!(cfg.node.listen, "127.0.0.1:8888");
         assert_eq!(cfg.node.advertise.as_deref(), Some("host:8888"));
-        assert_eq!(cfg.node.hub.as_deref(), Some("hub:7940"));
-        // 旧的手工 token 环境变量已被移除
+        assert_eq!(cfg.node.hubs.len(), 0);
+        // 旧的手工 token 与单 hub 环境变量已被移除
         let mut cfg = Config::default();
         cfg.apply_env(|k| {
             (k == "ABX_NODE_TOKEN" || k == "ABX_NODE_KEY").then(|| "secret".to_string())

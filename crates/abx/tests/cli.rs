@@ -61,7 +61,6 @@ fn abx(home: &Path) -> Command {
         "ABX_NODE_ID",
         "ABX_NODE_LISTEN",
         "ABX_NODE_ADVERTISE",
-        "ABX_NODE_HUB",
     ] {
         cmd.env_remove(key);
     }
@@ -139,6 +138,36 @@ fn abw_help_lists_wrapper_flags() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("--no-cookie-sync"));
     assert!(stdout.contains("--remote"));
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_help_prints_agent_browser_help_then_extension() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let fake = home.path().join("fake-agent-browser");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then printf 'FAKE_AGENT_BROWSER_HELP\\n'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    for flag in ["--help", "-h"] {
+        let out = abw(home.path()).env("ABX_AGENT_BROWSER", &fake).arg(flag).output().unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let browser_pos = stdout
+            .find("FAKE_AGENT_BROWSER_HELP")
+            .unwrap_or_else(|| panic!("缺少 agent-browser 帮助: {stdout}"));
+        let ext_pos =
+            stdout.find("--- abw 扩展 ---").unwrap_or_else(|| panic!("缺少 abw 扩展: {stdout}"));
+        assert!(browser_pos < ext_pos, "agent-browser 帮助应在扩展之前: {stdout}");
+        assert!(stdout.contains("--node"), "{stdout}");
+        assert!(!home.path().join(".cache/abx/state.json").exists(), "--help 不应刷新 state");
+        assert!(!home.path().join(".cache/abx/sessions.json").exists(), "--help 不应写注册表");
+        assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
 }
 
 #[test]
@@ -371,7 +400,6 @@ fn abw(home: &Path) -> Command {
         "ABX_NODE_ID",
         "ABX_NODE_LISTEN",
         "ABX_NODE_ADVERTISE",
-        "ABX_NODE_HUB",
         "AGENT_BROWSER_SESSION",
         "AGENT_BROWSER_STATE",
         "ABX_NO_COOKIE_SYNC",
@@ -612,22 +640,112 @@ fn abw_skips_shim_pointing_to_itself_when_resolving_from_path() {
     assert_eq!(read_argv(home.path()).last().map(String::as_str), Some("https://x"));
 }
 
+#[cfg(unix)]
 #[test]
-fn init_dry_run_plans_without_writing_files() {
+fn abw_cookie_source_selects_non_default_source_state_and_registry() {
     let home = tempfile::tempdir().unwrap();
-    let out = abx(home.path())
-        .args(["init", "--as", "node", "--hub", "10.66.0.5:7940", "--dry-run"])
+    let fake = home.path().join("fake-agent-browser");
+    write_fake_browser(&fake);
+    let sources_dir = home.path().join(".agentcookie/sources");
+    create_sidecar(
+        &sources_dir.join("mac-1/cookies-plain.db"),
+        &[(".example.com", "sid", "default-cookie", 1)],
+    );
+    create_sidecar(
+        &sources_dir.join("mac-2/cookies-plain.db"),
+        &[(".example.com", "sid", "second-cookie", 1)],
+    );
+    fs::write(sources_dir.join("default"), "mac-1\n").unwrap();
+
+    // 非默认 source：独立 state 路径，并在注册表记录 cookieSource。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--cookie-source", "mac-2", "--session", "s2", "open", "https://x"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let argv = read_argv(home.path());
+    let state_pos = argv.iter().position(|a| a == "--state").unwrap();
+    let state_path = Path::new(&argv[state_pos + 1]);
+    assert_eq!(state_path, home.path().join(".cache/abx/states/mac-2.json"));
+    let state_text = fs::read_to_string(state_path).unwrap();
+    assert!(state_text.contains("second-cookie"), "{state_text}");
+    assert!(!state_text.contains("default-cookie"), "{state_text}");
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s2"]["cookieSource"], "mac-2");
+
+    // 默认 source：沿用 state.json，不记录 cookieSource。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--session", "s1", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let argv = read_argv(home.path());
+    let state_pos = argv.iter().position(|a| a == "--state").unwrap();
+    assert_eq!(Path::new(&argv[state_pos + 1]), home.path().join(".cache/abx/state.json"));
+    let registry = read_registry(home.path());
+    assert!(registry["sessions"]["s1"].get("cookieSource").is_none());
+
+    // 环境变量 ABX_COOKIE_SOURCE 等价于 --cookie-source。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .env("ABX_COOKIE_SOURCE", "mac-2")
+        .args(["--session", "s3", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(read_registry(home.path())["sessions"]["s3"]["cookieSource"], "mac-2");
+
+    // 不存在的显式 source 应失败，而不是悄悄用默认 source。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--cookie-source", "missing", "--session", "sx", "open"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("尚无快照"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // abx sync --source 可直接重建指定 source 的 state。
+    fs::remove_file(home.path().join(".cache/abx/states/mac-2.json")).unwrap();
+    let out = abx(home.path()).args(["sync", "--source", "mac-2", "--json"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["data"]["rebuilt"], true);
+    assert!(home.path().join(".cache/abx/states/mac-2.json").exists());
+
+    // status 汇总默认 source 与所有 source。
+    let out = abx(home.path()).args(["status", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["data"]["defaultCookieSource"], "mac-1");
+    assert_eq!(status["data"]["cookieSources"].as_array().unwrap().len(), 2);
+    assert_eq!(status["data"]["cookieSources"][0]["id"], "mac-1");
+    assert_eq!(status["data"]["cookieSources"][0]["default"], true);
+}
+
+#[test]
+fn init_dry_run_plans_without_writing_files() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).args(["init", "--as", "node", "--dry-run"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("[dry-run]"), "{stdout}");
+    assert!(stdout.contains("尚未配置 hub"), "{stdout}");
     if cfg!(target_os = "macos") {
-        assert!(stdout.contains("LaunchAgent 将写入但暂不启动"), "{stdout}");
         assert!(stdout.contains("launchctl bootstrap"), "{stdout}");
     } else {
         assert!(stdout.contains("systemctl --user daemon-reload"), "{stdout}");
-        assert!(stdout.contains("将暂不启动 agentcookie-sink.service"), "{stdout}");
+        assert!(stdout.contains("不再安装 agentcookie-sink 服务"), "{stdout}");
     }
     assert!(!home.path().join(".config/abx/config.toml").exists());
     assert!(!home.path().join(".config/agentcookie/sink.yaml").exists());
@@ -642,61 +760,197 @@ fn init_hub_dry_run_uses_defaults_without_required_flags() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("0.0.0.0:7940"), "{stdout}");
     assert!(stdout.contains("hub 将自动生成 32 字节随机网络 token"), "{stdout}");
-    assert!(stdout.contains("abx init --as node --hub"), "{stdout}");
+    assert!(stdout.contains("abx node hub add"), "{stdout}");
     assert!(!home.path().join(".config/abx/config.toml").exists());
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     let home = tempfile::tempdir().unwrap();
     let fake_agentcookie = home.path().join("agentcookie-bin");
     fs::write(&fake_agentcookie, "#!/bin/sh\nexit 0\n").unwrap();
     let out = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["init", "--as", "node", "--hub", "10.66.0.5:7940"])
+        .args(["init", "--as", "node", "--id", "mac-1"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let config_text = fs::read_to_string(home.path().join(".config/abx/config.toml")).unwrap();
     assert!(config_text.contains("# managed by abx"));
+    assert!(!config_text.contains("[[node.hubs]]"), "{config_text}");
+
+    let add_hub = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "hub", "add", "win11", "10.66.0.5:7940"])
+        .output()
+        .unwrap();
+    assert!(add_hub.status.success(), "stderr: {}", String::from_utf8_lossy(&add_hub.stderr));
+    let list = abx(home.path()).args(["node", "hub", "list", "--json"]).output().unwrap();
+    assert!(list.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["data"]["hubs"][0]["name"], "win11");
+    assert_eq!(json["data"]["hubs"][0]["address"], "10.66.0.5:7940");
+    assert_eq!(json["data"]["hubs"][0]["hasToken"], false);
+    assert!(json["data"]["hubs"][0].get("cookieSync").is_none());
+
+    // hub add 默认创建一个指向 hub 自身的 cookie 目标，可按目标关闭/开启/增删。
+    let cookie_list = abx(home.path()).args(["node", "cookie", "list", "--json"]).output().unwrap();
+    assert!(cookie_list.status.success());
+    let cookie_json: serde_json::Value = serde_json::from_slice(&cookie_list.stdout).unwrap();
+    assert_eq!(cookie_json["ok"], true);
+    assert_eq!(cookie_json["data"]["targets"][0]["name"], "win11");
+    assert_eq!(cookie_json["data"]["targets"][0]["hub"], "win11");
+    assert_eq!(cookie_json["data"]["targets"][0]["nodeId"], "hub");
+    assert_eq!(cookie_json["data"]["targets"][0]["enabled"], true);
+    assert!(cookie_json["data"]["targets"][0].get("listenPort").is_none());
+
+    let add_target = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "cookie", "add", "peer", "win11/n37"])
+        .output()
+        .unwrap();
+    assert!(add_target.status.success(), "stderr: {}", String::from_utf8_lossy(&add_target.stderr));
+    let list_after_add =
+        abx(home.path()).args(["node", "cookie", "list", "--json"]).output().unwrap();
+    let cookie_json: serde_json::Value = serde_json::from_slice(&list_after_add.stdout).unwrap();
+    assert_eq!(cookie_json["data"]["targets"].as_array().unwrap().len(), 2);
+    assert_eq!(cookie_json["data"]["targets"][1]["name"], "peer");
+    assert_eq!(cookie_json["data"]["targets"][1]["nodeId"], "n37");
+
+    let off_default = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "hub", "cookie", "win11", "off"])
+        .output()
+        .unwrap();
+    assert!(
+        off_default.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&off_default.stderr)
+    );
+    let list_after_off =
+        abx(home.path()).args(["node", "cookie", "list", "--json"]).output().unwrap();
+    let cookie_json: serde_json::Value = serde_json::from_slice(&list_after_off.stdout).unwrap();
+    assert_eq!(cookie_json["data"]["targets"][0]["enabled"], false);
+
+    let on_default = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "hub", "cookie", "win11", "on"])
+        .output()
+        .unwrap();
+    assert!(on_default.status.success(), "stderr: {}", String::from_utf8_lossy(&on_default.stderr));
+
+    let off_peer = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "cookie", "off", "peer"])
+        .output()
+        .unwrap();
+    assert!(off_peer.status.success(), "stderr: {}", String::from_utf8_lossy(&off_peer.stderr));
+    let on_peer = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "cookie", "on", "peer"])
+        .output()
+        .unwrap();
+    assert!(on_peer.status.success(), "stderr: {}", String::from_utf8_lossy(&on_peer.stderr));
+    let remove_peer = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "cookie", "remove", "peer"])
+        .output()
+        .unwrap();
+    assert!(
+        remove_peer.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&remove_peer.stderr)
+    );
+    let list_after_remove =
+        abx(home.path()).args(["node", "cookie", "list", "--json"]).output().unwrap();
+    let cookie_json: serde_json::Value = serde_json::from_slice(&list_after_remove.stdout).unwrap();
+    assert_eq!(cookie_json["data"]["targets"].as_array().unwrap().len(), 1);
+
+    // 可同时连接多个 hub：每个 hub 各自默认生成一个指向自身的 cookie 目标。
+    let add_second_hub = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "hub", "add", "lan", "10.66.0.6:7940"])
+        .output()
+        .unwrap();
+    assert!(
+        add_second_hub.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add_second_hub.stderr)
+    );
+    let hubs_json = abx(home.path()).args(["node", "hub", "list", "--json"]).output().unwrap();
+    let hubs_value: serde_json::Value = serde_json::from_slice(&hubs_json.stdout).unwrap();
+    assert_eq!(hubs_value["data"]["hubs"].as_array().unwrap().len(), 2);
+    assert_eq!(hubs_value["data"]["hubs"][1]["name"], "lan");
+    let targets_json =
+        abx(home.path()).args(["node", "cookie", "list", "--json"]).output().unwrap();
+    let targets_value: serde_json::Value = serde_json::from_slice(&targets_json.stdout).unwrap();
+    assert_eq!(targets_value["data"]["targets"].as_array().unwrap().len(), 2);
+    assert_eq!(targets_value["data"]["targets"][1]["hub"], "lan");
+    assert_eq!(targets_value["data"]["targets"][1]["enabled"], true);
+
+    // 移除 hub 时级联清理经由它的 cookie 目标。
+    let remove_second_hub = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "hub", "remove", "lan"])
+        .output()
+        .unwrap();
+    assert!(
+        remove_second_hub.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&remove_second_hub.stderr)
+    );
+    let hubs_json = abx(home.path()).args(["node", "hub", "list", "--json"]).output().unwrap();
+    let hubs_value: serde_json::Value = serde_json::from_slice(&hubs_json.stdout).unwrap();
+    assert_eq!(hubs_value["data"]["hubs"].as_array().unwrap().len(), 1);
+    let targets_json =
+        abx(home.path()).args(["node", "cookie", "list", "--json"]).output().unwrap();
+    let targets_value: serde_json::Value = serde_json::from_slice(&targets_json.stdout).unwrap();
+    assert_eq!(targets_value["data"]["targets"].as_array().unwrap().len(), 1);
 
     if cfg!(target_os = "macos") {
-        let source_yaml =
-            fs::read_to_string(home.path().join(".config/agentcookie/source.yaml")).unwrap();
-        assert!(source_yaml.contains("url: \"http://127.0.0.1:9999\""), "{source_yaml}");
-        let plist =
-            home.path().join("Library/LaunchAgents/com.yinhangfeng.agentcookie-source.plist");
-        assert!(plist.exists());
+        assert!(!home.path().join(".config/agentcookie/source.yaml").exists());
+        assert!(!home.path().join(".config/agentcookie/targets/win11/source.yaml").exists());
+        assert!(home.path().join(".config/agentcookie/blocklist.yaml").exists());
+        assert!(home.path().join("Library/LaunchAgents/com.yinhangfeng.abx-node.plist").exists());
+        assert!(
+            !home
+                .path()
+                .join("Library/LaunchAgents/com.yinhangfeng.agentcookie-source.win11.plist")
+                .exists()
+        );
     } else {
-        let sink_yaml =
-            fs::read_to_string(home.path().join(".config/agentcookie/sink.yaml")).unwrap();
-        assert!(sink_yaml.contains("live_cdp:"));
-        assert!(sink_yaml.contains("skip_chrome_sqlite: true"));
-        for unit in ["agentcookie-sink.service", "abx-watch.service", "abx-node.service"] {
+        assert!(!home.path().join(".config/agentcookie/sink.yaml").exists());
+        for unit in ["abx-watch.service", "abx-node.service"] {
             let path = home.path().join(".config/systemd/user").join(unit);
             let text = fs::read_to_string(&path).unwrap();
             assert!(text.contains("# managed by abx"), "{unit}");
         }
+        assert!(!home.path().join(".config/systemd/user/agentcookie-sink.service").exists());
     }
 
-    // 再次 init：幂等，不生成配置备份
+    // 再次 init：幂等、保留已有 hub、不生成配置备份
     let second = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["init", "--as", "node", "--hub", "10.66.0.5:7940"])
+        .args(["init", "--as", "node", "--id", "mac-1"])
         .output()
         .unwrap();
     assert!(second.status.success());
     let stdout = String::from_utf8_lossy(&second.stdout);
     if cfg!(target_os = "macos") {
-        assert!(stdout.contains("source.yaml 已指向节点网络转发入口"), "{stdout}");
+        assert!(stdout.contains("agentcookie 仅用于本机 Chrome 读取"), "{stdout}");
     } else {
-        assert!(stdout.contains("sink.yaml 已包含所需配置"), "{stdout}");
+        assert!(stdout.contains("systemd 单元已是最新"), "{stdout}");
     }
-    let config_dir_entries: Vec<String> = fs::read_dir(home.path().join(".config/agentcookie"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(!config_dir_entries.iter().any(|n| n.contains(".bak.")), "{config_dir_entries:?}");
+    let agentcookie_config = home.path().join(".config/agentcookie");
+    if agentcookie_config.exists() {
+        let config_dir_entries: Vec<String> = fs::read_dir(&agentcookie_config)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!config_dir_entries.iter().any(|n| n.contains(".bak.")), "{config_dir_entries:?}");
+    }
 
     // uninstall 清理 abx 生成的文件
     let un = abx(home.path()).arg("uninstall").output().unwrap();
@@ -705,8 +959,8 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     if cfg!(target_os = "macos") {
         assert!(!home.path().join(".config/agentcookie/source.yaml").exists());
         let plist =
-            home.path().join("Library/LaunchAgents/com.yinhangfeng.agentcookie-source.plist");
-        assert!(!plist.exists());
+            home.path().join("Library/LaunchAgents/com.yinhangfeng.agentcookie-source.win11.plist");
+        assert!(!plist.exists(), "uninstall 应清理旧 source LaunchAgent");
     } else {
         assert!(!home.path().join(".config/agentcookie/sink.yaml").exists());
         assert!(!home.path().join(".config/systemd/user/agentcookie-sink.service").exists());
@@ -937,14 +1191,14 @@ fn abw_help_and_node_requires_hub_config() {
     let out = abw(home.path()).args(["--node", "mac-1", "open", "https://x"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("ABX_NODE_HUB") || stderr.contains("[node].hub"), "{stderr}");
+    assert!(stderr.contains("abx node hub add"), "{stderr}");
 }
 
 #[test]
 fn init_node_role_dry_run_validates_and_plans_service() {
     let home = tempfile::tempdir().unwrap();
     let out = abx(home.path())
-        .args(["init", "--as", "node", "--dry-run", "--id", "mac-1", "--hub", "10.66.0.5:7940"])
+        .args(["init", "--as", "node", "--dry-run", "--id", "mac-1"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -1043,7 +1297,7 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     let cfg_dir = home.path().join(".config/abx");
     fs::create_dir_all(&cfg_dir).unwrap();
     let cfg = format!(
-        "[remote]\nport = {echo_port}\n\n[node]\nlisten = \"127.0.0.1:0\"\nhub = \"{hub_addr}\"\nallowed_ports = [{echo_port}]\nnetwork_token = \"secret\"\nnode_key = \"{}\"\n",
+        "[remote]\nport = {echo_port}\n\n[node]\nlisten = \"127.0.0.1:0\"\nnetwork_token = \"secret\"\nallowed_ports = [{echo_port}]\nnode_key = \"{}\"\n\n[[node.hubs]]\nname = \"win11\"\naddress = \"{hub_addr}\"\nnetwork_token = \"secret\"\n",
         "a".repeat(64)
     );
     fs::write(cfg_dir.join("config.toml"), cfg).unwrap();
@@ -1079,17 +1333,7 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
 
     let node = ChildGuard(
         abx(home.path())
-            .args([
-                "node",
-                "--id",
-                "mac-1",
-                "--listen",
-                &node_addr,
-                "--advertise",
-                &node_addr,
-                "--hub",
-                &hub_addr,
-            ])
+            .args(["node", "--id", "mac-1", "--listen", &node_addr, "--advertise", &node_addr])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

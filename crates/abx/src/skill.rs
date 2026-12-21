@@ -161,6 +161,7 @@ pub fn extension_section() -> &'static str {
 ### 默认 cookie 同步与关闭
 
 - 默认（`abw open ...`）：自动 `abx sync` 并在命令最前面注入 `--state`；session 记为 `managed`（`cookieSync=true`）。
+- 多个 source：用 `abw --cookie-source <source-id>` 或 `ABX_COOKIE_SOURCE=<source-id>` 选择非默认 source（首个成功推送到 sink 的 source 为默认）；该 session 注册 `cookieSource`，默认 watcher 不会注入，需另开 `abx watch --source <source-id>`。
 - 关闭同步：`abw --no-cookie-sync open ...` 或设置 `ABX_NO_COOKIE_SYNC=1`；不刷新、不注入 `--state`，该 session 记为
   `disabled`（`abx watch` 不会碰它）。
 - 自己管理 state：显式传 `--state <file>` 或设置 `AGENT_BROWSER_STATE` 时 abw 不覆盖、不刷新（也不会被 watcher 注入）。
@@ -180,22 +181,27 @@ pub fn extension_section() -> &'static str {
 ### 什么时候不要同步
 
 - 测试账号、公开浏览、临时验证等不需要登录态的场景：使用 `--no-cookie-sync`。
-- 连接外部浏览器的场景（`--cdp <port|url>`、`--auto-connect`、`--remote`）：abw 自动跳过 state 注入，session 记为
+- 连接外部浏览器的场景（`--cdp <port|url>`、`--auto-connect`、`--remote`、`--node`）：abw 自动跳过 state 注入，session 记为
   `external`，永不注入。
 
 ### 运行中刷新 cookie
 
-- `abx watch`：常驻监听 sidecar 变化，只给活跃的 `managed` session 增量注入。
+- `abx watch`：常驻监听默认 source 的 sidecar 变化，只给活跃且属于当前 source 的 `managed` session 增量注入；非默认 source 用 `abx watch --source <source-id>`。
 - 手动注入一次：`abx inject --session <name>`、`abx inject --cdp <url>`、`abx inject --all-managed`；
   加 `--dry-run`（`abx watch --dry-run`）只列出将注入的 session 与跳过原因，不发 CDP。
 
 ### 首次接入与节点网络
 
 - 固定地址机器（通常 Linux 服务器）初始化 hub：`abx init --as hub`。默认监听 `0.0.0.0:7940`，并默认启用
-  cookie sink（`127.0.0.1:9998`）；跨机访问需放行 TCP 7940（协议为明文，仅用于可信局域网 / WireGuard）。
-- 其他机器初始化为 node：`abx init --as node --hub <hub-host:7940>`。节点自动生成 `node_key` 并等待审批；
+  cookie sink（由 `abx hub` 自身监听 `127.0.0.1:9998` 并安装 `abx watch`）；跨机访问需放行 TCP 7940（协议为明文，仅用于可信局域网 / WireGuard）。
+- 其他机器先在本地初始化为 node（默认角色，无需 `--hub`）：`abx init --as node`；
+  再单独连接一个或多个 hub：`abx node hub add <名称> <hub-host>:7940`。节点自动生成 `node_key` 并等待审批；
   在 hub 上执行 `abx hub pending` 查看申请，再执行 `abx hub approve <节点id>`，节点会自动拿到 token 上线
-  （无需手工复制 token 或 shared_secret）。Linux node 默认 cookie sink，macOS node 默认 cookie source。
+  （无需手工复制 token 或 shared_secret）。Linux node 默认 cookie sink（内置 9998 sink + `abx watch`），macOS node 默认 cookie source
+  （本机 `agentcookie export`，由 `abx node` 内置 worker 加密推送，不安装 agentcookie 服务）。添加 hub 时默认自动开启向该 hub 自身同步 cookie；
+  可用 `abx node cookie list|add|on|off|remove` 管理任意目标节点（`<hub>/<node_id>`），或用 `abx node hub cookie <名称> on|off`
+  开关该 hub 自身的默认同步目标。多个 source 推同一 sink 时首个成功推送者为默认，其他 source 用
+  `abw --cookie-source <source-id>` / `ABX_COOKIE_SOURCE` 选择，`abx sync|watch|inject` 支持 `--source`。
 - 查看状态与排错：`abx hub nodes`、`abx status`、`abx doctor`（均支持 `--json`）。
 - 连接另一台机器的 Chrome：`abw --node <节点id[:port]> open https://example.com`，展开为本地转发 +
   `--cdp <本地端口> --pin-tab`；目标 Chrome 需先打开 `chrome://inspect/#remote-debugging` 并开启
@@ -205,15 +211,15 @@ pub fn extension_section() -> &'static str {
 
 ### 排错
 
-- `abx doctor`：检查 agent-browser / agentcookie 二进制、sidecar / state 新鲜度、systemd/LaunchAgent、注册表、节点网络与 skill。
+- `abx doctor`：检查 agent-browser、agentcookie（仅 source 需要）、默认 source sidecar / state 新鲜度、systemd/LaunchAgent、注册表、节点网络与 skill。
 - `abx status`：查看 state / sidecar 摘要、managed session 数与最后注入时间。
-- `abx agentcookie version`：确认托管的 agentcookie 可用（找不到时运行 `abx init`）。
+- `abx agentcookie version`：确认托管的 agentcookie 可用（source 节点找不到时运行 `abx init`；sink 节点不需要）。
 
 ### 局限
 
 - 只同步 cookie：不包含 localStorage / IndexedDB / 缓存；`--state` 只在浏览器首次启动时加载。
 - DBSC（设备绑定会话凭据）站点（如 Google）无法通过复制 cookie 获得登录态。
-- cookie source / sink 与节点网络由管理员通过 `abx init` 统一部署：Linux / hub 默认 cookie sink，macOS node 默认 cookie source。
+- cookie source / sink 与节点网络由管理员通过 `abx init` 统一部署：Linux / hub 默认 cookie sink，macOS node 默认 cookie source；快照经节点网络加密推送，无 agentcookie 远程同步或 `shared_secret`。不同 hub 下相同节点 id 会共用 sink 的 source 目录，建议全网节点 id 唯一。
 
 <!-- managed by abx -->
 "#
@@ -451,7 +457,9 @@ mod tests {
             "完成标准：",
             "npm install -g abx-cli",
             "abx init --as hub",
-            "abx init --as node --hub",
+            "abx init --as node",
+            "abx node hub add",
+            "abx node cookie",
             "abx hub approve",
             "abw --node",
             "chrome://inspect/#remote-debugging",

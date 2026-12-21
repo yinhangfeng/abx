@@ -87,6 +87,23 @@ pub enum EnrollmentDecision {
     Rejected(String),
 }
 
+/// 按 hub 名称从节点根密钥派生独立的申请密钥（同一 node 在不同 hub 使用不同身份，避免跨 hub 关联）。
+#[must_use]
+pub fn derive_hub_node_key(root_node_key: &str, hub_name: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"abx-hub-node-key-v1\0");
+    hasher.update(root_node_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(hub_name.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 /// 计算节点密钥摘要（hex）。
 #[must_use]
 pub fn key_hash(node_key: &str) -> String {

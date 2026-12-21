@@ -11,6 +11,8 @@ use crate::registry::SessionKind;
 pub const FLAG_NO_COOKIE_SYNC: &str = "--no-cookie-sync";
 /// `--strict-cookie-sync` 长选项。
 pub const FLAG_STRICT_COOKIE_SYNC: &str = "--strict-cookie-sync";
+/// `--cookie-source` 长选项：指定使用 sink 上某个非默认 source 的 cookie。
+pub const FLAG_COOKIE_SOURCE: &str = "--cookie-source";
 /// `--remote` 长选项。
 pub const FLAG_REMOTE: &str = "--remote";
 /// `--node` 长选项：经 abx 节点网络连接远端节点 Chrome。
@@ -33,11 +35,16 @@ pub enum WrapperError {
     /// `--node` 的取值非法。
     #[error("无效的 --node 取值 `{0}`（需要 node_id 或 node_id:port）")]
     InvalidNode(String),
+    /// `--cookie-source` 的取值非法。
+    #[error("无效的 --cookie-source 取值 `{0}`（需要 source id，仅允许字母、数字、-、_、.）")]
+    InvalidCookieSource(String),
 }
 
 /// `--node` 的取值：节点 id + 可选远端 Chrome 端口。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSpec {
+    /// 可选的 hub 名称（通过 `hub/node_id` 指定，多 hub 时必须指定）。
+    pub hub: Option<String>,
     /// 目标 node id。
     pub node_id: String,
     /// 目标节点上的 Chrome 调试端口（缺省使用配置 `remote.port`）。
@@ -45,17 +52,30 @@ pub struct NodeSpec {
 }
 
 impl NodeSpec {
-    /// 解析 `node_id` 或 `node_id:port`。
+    /// 解析 `[hub/]node_id` 或 `[hub/]node_id:port`。
     ///
     /// # Errors
     ///
-    /// node id 为空或端口非法时返回 [`WrapperError::InvalidNode`]。
+    /// hub 名称、node id 为空或端口非法时返回 [`WrapperError::InvalidNode`]。
     pub fn parse(raw: &str) -> Result<Self, WrapperError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(WrapperError::InvalidNode(raw.to_string()));
         }
-        let (id, port) = match trimmed.split_once(':') {
+        let (hub, rest) = match trimmed.split_once('/') {
+            Some((hub, rest)) => {
+                if hub.is_empty()
+                    || rest.is_empty()
+                    || rest.contains('/')
+                    || !is_valid_hub_name(hub)
+                {
+                    return Err(WrapperError::InvalidNode(raw.to_string()));
+                }
+                (Some(hub.to_string()), rest)
+            }
+            None => (None, trimmed),
+        };
+        let (id, port) = match rest.split_once(':') {
             Some((id, port_text)) => {
                 if id.contains(':') || port_text.is_empty() || port_text.contains(':') {
                     return Err(WrapperError::InvalidNode(raw.to_string()));
@@ -74,7 +94,7 @@ impl NodeSpec {
         if !is_valid_node_id(id) {
             return Err(WrapperError::InvalidNode(raw.to_string()));
         }
-        Ok(Self { node_id: id.to_string(), port })
+        Ok(Self { hub, node_id: id.to_string(), port })
     }
 
     /// 返回目标端口：显式端口优先，否则使用默认端口。
@@ -89,6 +109,13 @@ fn is_valid_node_id(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('-')
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_hub_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// `--remote` 的取值。
@@ -128,6 +155,8 @@ pub struct WrapperArgs {
     pub remote: Option<RemoteSpec>,
     /// `--node` 的取值（未出现为 `None`）。
     pub node: Option<NodeSpec>,
+    /// `--cookie-source` 的取值（未出现为 `None`）。
+    pub cookie_source: Option<String>,
     /// 透传给 agent-browser 的参数（已去掉 `--` 分隔符）。
     pub pass: Vec<String>,
 }
@@ -160,6 +189,21 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
             parsed.no_cookie_sync = true;
         } else if arg == FLAG_STRICT_COOKIE_SYNC {
             parsed.strict_cookie_sync = true;
+        } else if arg == FLAG_COOKIE_SOURCE {
+            let Some(next) = argv.get(i + 1) else {
+                return Err(WrapperError::InvalidCookieSource(String::new()));
+            };
+            if next.starts_with('-') || next == "default" || !is_valid_node_id(next) {
+                return Err(WrapperError::InvalidCookieSource(next.clone()));
+            }
+            parsed.cookie_source = Some(next.clone());
+            i += 2;
+            continue;
+        } else if let Some(value) = arg.strip_prefix("--cookie-source=") {
+            if value.is_empty() || value == "default" || !is_valid_node_id(value) {
+                return Err(WrapperError::InvalidCookieSource(value.to_string()));
+            }
+            parsed.cookie_source = Some(value.to_string());
         } else if arg == FLAG_NODE {
             let Some(next) = argv.get(i + 1) else {
                 return Err(WrapperError::InvalidNode(String::new()));
@@ -723,7 +767,7 @@ mod tests {
     #[test]
     fn node_flag_parses_and_builds_external_plan() {
         let parsed = parse_args(&args(&["--node", "mac-1", "open", "https://x"])).unwrap();
-        assert_eq!(parsed.node, Some(NodeSpec { node_id: "mac-1".into(), port: None }));
+        assert_eq!(parsed.node, Some(NodeSpec { hub: None, node_id: "mac-1".into(), port: None }));
         assert_eq!(parsed.pass, args(&["open", "https://x"]));
         let plan = build_plan(&input(&parsed, "/s.json"));
         assert_eq!(plan.mode, LaunchMode::External);
@@ -731,7 +775,10 @@ mod tests {
         assert!(!plan.refresh_state);
 
         let parsed = parse_args(&args(&["--node=mac-1:9333", "--session", "s", "open"])).unwrap();
-        assert_eq!(parsed.node, Some(NodeSpec { node_id: "mac-1".into(), port: Some(9333) }));
+        assert_eq!(
+            parsed.node,
+            Some(NodeSpec { hub: None, node_id: "mac-1".into(), port: Some(9333) })
+        );
         assert_eq!(parsed.pass, args(&["--session", "s", "open"]));
         assert_eq!(NodeSpec::parse("mac-1:9333").unwrap().port_or(9222), 9333);
         assert_eq!(NodeSpec::parse("mac-1").unwrap().port_or(9222), 9222);
@@ -739,6 +786,13 @@ mod tests {
         assert!(parse_args(&args(&["--node"])).is_err());
         assert!(NodeSpec::parse("mac-1:0").is_err());
         assert!(NodeSpec::parse(":9222").is_err());
+        let with_hub = NodeSpec::parse("win11/mac-1:9333").unwrap();
+        assert_eq!(
+            with_hub,
+            NodeSpec { hub: Some("win11".into()), node_id: "mac-1".into(), port: Some(9333) }
+        );
+        assert!(NodeSpec::parse("bad hub/mac-1").is_err());
+        assert!(NodeSpec::parse("win11/").is_err());
         // 畸形取值：非数字端口、多冒号、尾随冒号、选项样式 id/等号写法
         for bad in ["mac-1:abc", "mac-1:9333:9334", "mac-1:", "a b", "-h", "node/x", "节点"] {
             assert!(NodeSpec::parse(bad).is_err(), "应拒绝 `{bad}`");
@@ -747,8 +801,34 @@ mod tests {
         assert!(parse_args(&args(&["--node=mac-1:abc", "open"])).is_err());
         assert_eq!(
             NodeSpec::parse("hub-1.local:9222").unwrap(),
-            NodeSpec { node_id: "hub-1.local".into(), port: Some(9222) }
+            NodeSpec { hub: None, node_id: "hub-1.local".into(), port: Some(9222) }
         );
+    }
+
+    #[test]
+    fn cookie_source_flag_and_equals_are_consumed_and_validated() {
+        let parsed =
+            parse_args(&args(&["--cookie-source", "mac-2", "--session", "s", "open"])).unwrap();
+        assert_eq!(parsed.cookie_source.as_deref(), Some("mac-2"));
+        assert_eq!(parsed.pass, args(&["--session", "s", "open"]));
+        let parsed = parse_args(&args(&["--cookie-source=mac-3", "open"])).unwrap();
+        assert_eq!(parsed.cookie_source.as_deref(), Some("mac-3"));
+        assert_eq!(parsed.pass, args(&["open"]));
+        let parsed = parse_args(&args(&["--cookie-source", "open", "https://x"])).unwrap();
+        assert_eq!(parsed.cookie_source.as_deref(), Some("open"));
+        assert_eq!(parsed.pass, args(&["https://x"]));
+        for bad in [
+            "--cookie-source=../evil",
+            "--cookie-source=default",
+            "--cookie-source=",
+            "--cookie-source=-h",
+        ] {
+            assert!(parse_args(&args(&[bad, "open"])).is_err(), "应拒绝 {bad}");
+        }
+        // `--` 之后原样透传
+        let parsed = parse_args(&args(&["--", "--cookie-source", "mac-2", "open"])).unwrap();
+        assert!(parsed.cookie_source.is_none());
+        assert_eq!(parsed.pass, args(&["--", "--cookie-source", "mac-2", "open"]));
     }
 
     #[test]

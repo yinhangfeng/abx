@@ -25,18 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use client::{open_tunnel, serve_local_forwarder, spawn_forwarder_thread};
 pub use hub::run_hub;
-pub use node::run_node;
-
-/// cookie source 节点上的本地转发配置：把本地端口经节点网络转发到目标 sink 节点。
-#[derive(Debug, Clone)]
-pub struct CookieForward {
-    /// 本地监听地址（默认 `127.0.0.1:9999`）。
-    pub listen: SocketAddr,
-    /// 目标节点 id（`hub` 表示 hub 自身）。
-    pub target_node: String,
-    /// 目标端口（cookie sink 默认 9998）。
-    pub target_port: u16,
-}
+pub use node::{NodeHubRuntime, run_node};
 
 /// 控制连接握手超时。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -219,7 +208,7 @@ where
     let _ = write_message(writer, &NodeMessage::error_with_code(code, message)).await;
 }
 
-fn log(scope: &str, message: &str) {
+pub(crate) fn log(scope: &str, message: &str) {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     eprintln!("[{scope} {secs}] {message}");
 }
@@ -308,7 +297,18 @@ async fn authenticate(
     token: &str,
     socket: &mut TcpStream,
 ) -> bool {
-    if token_matches(expected, token) {
+    authenticate_any(auth, &[expected.to_string()], peer_ip, token, socket).await
+}
+
+/// 校验 token 是否匹配任意一个已配置 hub 的网络 token（多 hub 节点共享监听端口）。
+async fn authenticate_any(
+    auth: &AuthLimiter,
+    expected: &[String],
+    peer_ip: IpAddr,
+    token: &str,
+    socket: &mut TcpStream,
+) -> bool {
+    if expected.iter().any(|candidate| token_matches(candidate, token)) {
         auth.record_success(peer_ip);
         true
     } else {
