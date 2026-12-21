@@ -38,7 +38,7 @@ M0 遗留/注意：
 - `crates/abx/Cargo.toml` 目前只依赖 `clap`；`anyhow`、`tokio`、`abx-core`、`serde_json` 等按 M1 需求再逐个加入（workspace 里已声明版本，成员用 `.workspace = true`）。Cargo 1.100 会对未使用的依赖告警。
 - `abx` 子命令目前全部是 clap 骨架并返回退出码 1；M1 起逐个替换为真实实现。
 - 本地 n37 起初没有 `just` / `cargo-nextest` / `cargo-deny` / `typos` / `taplo`：`just install-tools` 可装，或直接跑 cargo 等价命令。开发机网络访问 `static.rust-lang.org` 可能超时，可用 `RUSTUP_DIST_SERVER=https://rsproxy.cn`；crates.io 慢时可用 `cargo --config 'source.crates-io.replace-with="rsproxy-sparse"' --config 'source.rsproxy-sparse.registry="sparse+https://rsproxy.cn/index/"' ...`（不要把这些个人镜像配置提交进仓库）。
-- npm 发布需要仓库 Secret `NPM_TOKEN`（npm 账号 token）；crates.io 发布需要仓库 Secret `CARGO_REGISTRY_TOKEN`（crates.io API token）。本地未登录 npm/crates.io。CI/release 工作流尚未在 GitHub 实际跑过。
+- npm 发布通过 GitHub Actions OIDC Trusted Publishing（需在 npm 为 `abx-cli` 及 4 个平台包配置 Trusted Publisher，workflow 为 `release.yml`，允许 `npm publish`）；crates.io 发布需要仓库 Secret `CARGO_REGISTRY_TOKEN`（crates.io API token）。本地未登录 npm/crates.io。CI/release 工作流尚未在 GitHub 实际跑过。
 
 ---
 
