@@ -13,9 +13,9 @@ use abx_core::config::CookieSyncMode;
 use abx_core::paths::Paths;
 use abx_core::wrapper::{
     COOKIE_SOURCE_LOCAL, CookieSource, FLAG_AUTO_CONNECT, FLAG_CDP, FLAG_STATE, LaunchMode, Plan,
-    PlanInput, RemoteSpec, SessionScope, WrapperArgs, build_plan, has_flag, is_info_command,
-    is_truthy, is_valid_hub_selector, parse_args, resolve_session_name, strip_state_injection,
-    validate_env_state_conflicts,
+    PlanInput, RemoteSpec, SessionScope, WrapperArgs, build_plan, has_flag, has_session_flag,
+    is_info_command, is_truthy, is_valid_hub_selector, parse_args, resolve_session_name,
+    strip_state_injection, validate_env_state_conflicts,
 };
 
 const HELP: &str = "\
@@ -266,16 +266,23 @@ fn main() -> ExitCode {
     };
     let state_path_text = state_path.to_string_lossy().into_owned();
     let env_session = std::env::var("AGENT_BROWSER_SESSION").ok();
-    let session_scope = match resolve_session_scope(&parsed) {
-        Ok(scope) => scope,
-        Err(err) => {
-            eprintln!("abw: {err}");
-            return ExitCode::from(2);
+    // 信息命令（skills get / session id / help）不参与 session-scope；环境变量里的
+    // 历史值或非法值不应影响这些只读命令。
+    let session_scope = if info_only {
+        None
+    } else {
+        match resolve_session_scope(&parsed) {
+            Ok(scope) => scope,
+            Err(err) => {
+                eprintln!("abw: {err}");
+                return ExitCode::from(2);
+            }
         }
     };
     let auto_session = if let Some(scope) =
         session_scope.filter(|scope| *scope != SessionScope::Off)
         && !info_only
+        && !has_session_flag(&parsed.pass)
         && resolve_session_name(&parsed.pass, env_session.as_deref()).is_none()
     {
         derive_scoped_session(&browser, scope)
@@ -977,13 +984,15 @@ fn derive_scoped_session(browser: &AgentBrowser, scope: SessionScope) -> Option<
                 Some(id.to_string())
             } else {
                 eprintln!(
-                    "abw: 警告：agent-browser 返回的 session id 非法（{id:?}），本次不启用自动 session"
+                    "abw: 警告：agent-browser 返回的 session id 非法（{id:?}），本次回退到默认 session（未做隔离）"
                 );
                 None
             }
         }
         Err(err) => {
-            eprintln!("abw: 警告：无法生成 {scope_name} session id（忽略）: {err:#}");
+            eprintln!(
+                "abw: 警告：无法生成 {scope_name} session id（本次回退到默认 session，未做隔离）: {err:#}"
+            );
             None
         }
     }

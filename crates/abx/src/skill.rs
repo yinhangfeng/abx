@@ -180,6 +180,7 @@ pub fn extension_section() -> &'static str {
   ```
 
 - 开启后若未显式传 `--session` / `AGENT_BROWSER_SESSION`，abw 会通过 agent-browser 的 `session id --scope <scope> --prefix abw-<scope>` 生成 session id（如 `abw-worktree-<hash>`）并自动注入 `--session <id>`；显式 `--session <name>` 或 `AGENT_BROWSER_SESSION` 优先级更高。
+- 推导失败或返回空/非法 id 时告警并回退默认 session（未隔离）；`--no-cookie-sync` / 显式 `--state` / 外部 Chrome 目标下仍套用 session 隔离，但分别记为 disabled / external 且不注入 Cookie。
 - 后续所有命令继续带同一个 `--session-scope`（或使用同一个 `--session`），`abx watch` 才能把新 cookie 增量注入到这个活跃 session。
 
 ### 什么时候不要同步

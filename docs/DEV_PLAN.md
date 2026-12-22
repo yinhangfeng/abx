@@ -212,7 +212,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 
 **M3.1 参数解析与目标解析**
 
-- `abw [--no-cookie-sync] [--remote [port|host:port]] <agent-browser 参数...>`，`--` 强制后续透传。
+- `abw [--no-cookie-sync] [--strict-cookie-sync] [--session-scope <worktree|cwd|git-root|off>] [--cookie-source <node-id|@local>] [--remote [port|host:port]] <agent-browser 参数...>`，`--` 强制后续透传。
 - 真实 `agent-browser` 解析顺序：`ABX_AGENT_BROWSER` → 配置 `agent_browser_path` → PATH 中 `agent-browser` → 报错（退出码 127，提示 `npm i -g agent-browser` 或设置 `ABX_AGENT_BROWSER`），并且必须跳过自己的 shim（若解析到的路径指向 abw 自身）。
 - 纯逻辑放 `abx-core::wrapper`（解析/参数拼装），单测覆盖所有参数组合。
 
@@ -225,14 +225,15 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 | 用户已显式传 `--state` / 设置 `AGENT_BROWSER_STATE` | 不覆盖、不刷新 state |
 | 透传参数含 `--cdp <v>` / `--auto-connect` | 跳过 state 注入与刷新；记录为 external |
 | `--remote [port]` | 展开为 `--cdp <port> --pin-tab`（缺省端口 = 配置 `remote.port` 或 `ABX_REMOTE_PORT` 或 9222）；不注入 state；记录为 external |
-| `--help` / `--version` | 纯信息命令，不刷新、不注入、不注册；`abw --help` 额外拼接 abw 扩展说明 |
+| `--session-scope <worktree|cwd|git-root|off>` / `ABX_SESSION_SCOPE=<scope>` | opt-in 按作用域生成并注入 `--session`；CLI 优先，`off` 关闭；外部目标/disabled 模式仍套用隔离但不注入 Cookie；推导失败回退默认 session；信息命令不解析环境变量 |
+| `--help` / `--version` / `skills ...` / `session id ...` | 纯信息命令，不刷新、不注入、不注册、不触发 session 自动推导；`abw --help` 额外拼接 abw 扩展说明 |
 
 - 直接 spawn agent-browser 并透传 stdio / 退出码（`std::process::Command` 或 `tokio::process`，继承 stdin/stdout/stderr）。
 - 验收：集成测试用假 `agent-browser` 脚本（打印收到的 argv 到文件后退出指定码）验证：默认注入 `--state`；`--no-cookie-sync` 不注入；显式 `--state` 不覆盖；`--remote`/`--cdp` 注入 `--cdp 9222 --pin-tab` 且不注入 `--state`；退出码透传；找不到 agent-browser 时 127 + 提示；递归保护。
 
 **M3.3 session 注册**
 
-- session 名解析：`--session <name>` > `AGENT_BROWSER_SESSION` > 默认 session（若无法确定则不注册，只做 state 注入）。
+- session 名解析：`--session <name>` > `AGENT_BROWSER_SESSION` > `--session-scope` / `ABX_SESSION_SCOPE` 自动生成的 session > 默认 session（若无法确定则不注册，只做 state 注入）；存在 `--session`/`--session=` 标志（含悬空）时不自动生成。
 - 每次 `abw` 调用（非纯信息命令）更新 `~/.cache/abx/sessions.json`：`managed`（cookieSync:true）/ `disabled`（cookieSync:false）/ `external`（kind:external）。
 - 注意 `abw --no-cookie-sync` 对已运行中的同名 session：不执行注入。
 - 验收：单元/集成测试验证注册表写入与覆盖规则。

@@ -189,6 +189,8 @@ abx inject --session "$SESSION" --no-sync       # 手动向单个 session 注入
 abx inject --all-managed --source mac-2 --dry-run  # 只列出将注入的 managed session
 ```
 
+`--session-scope` 也可用环境变量 `ABX_SESSION_SCOPE` 设置（`--session-scope off` 可覆盖关闭）；推导失败或返回非法 id 时会告警并回退默认 session（未隔离）。`--remote` / `--cdp` / `--no-cookie-sync` / 显式 `--state` 下同样套用 session 隔离，但不刷新/注入 Cookie（注册为 external / disabled）。
+
 6. 远程使用任意节点上的 Chrome：
 
 在目标机器 Chrome 打开 `chrome://inspect/#remote-debugging` 并开启「Allow remote debugging」，然后在任意节点执行：

@@ -44,6 +44,9 @@ pub enum WrapperError {
         "无效的 --cookie-source 取值 `{0}`（需要节点 id 或 @local；节点 id 仅允许字母、数字、-、_、.）"
     )]
     InvalidCookieSource(String),
+    /// `--session-scope` 缺少取值。
+    #[error("--session-scope 缺少取值（可选 worktree、cwd、git-root、off）")]
+    MissingSessionScope,
     /// `--session-scope` 的取值非法。
     #[error("无效的 --session-scope 取值 `{0}`（可选 worktree、cwd、git-root、off）")]
     InvalidSessionScope(String),
@@ -191,11 +194,11 @@ impl RemoteSpec {
 /// `--session-scope` 的取值：开启自动 session 推导时的作用域；`off` 表示显式关闭。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionScope {
-    /// 按当前 git worktree 生成（非 git 目录回退到 agent-browser 的 worktree 逻辑）。
+    /// 按当前 git worktree 生成（非 git 目录按 agent-browser 的 worktree 逻辑回退为 cwd 哈希）。
     Worktree,
     /// 按当前工作目录生成。
     Cwd,
-    /// 按当前 git 仓库根生成。
+    /// 按当前 git 仓库根生成（非 git 目录会由 agent-browser 报错，abw 告警并回退默认 session）。
     GitRoot,
     /// 关闭自动 session 推导（用于覆盖环境变量）。
     Off,
@@ -282,8 +285,10 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
         } else if arg == FLAG_STRICT_COOKIE_SYNC {
             parsed.strict_cookie_sync = true;
         } else if arg == FLAG_SESSION_SCOPE {
-            let Some(next) = argv.get(i + 1) else {
-                return Err(WrapperError::InvalidSessionScope(String::new()));
+            let Some(next) =
+                argv.get(i + 1).filter(|value| !value.starts_with('-') && !value.trim().is_empty())
+            else {
+                return Err(WrapperError::MissingSessionScope);
             };
             parsed.session_scope = Some(
                 SessionScope::parse(next)
@@ -292,6 +297,9 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
             i += 2;
             continue;
         } else if let Some(value) = arg.strip_prefix("--session-scope=") {
+            if value.trim().is_empty() {
+                return Err(WrapperError::MissingSessionScope);
+            }
             parsed.session_scope = Some(
                 SessionScope::parse(value)
                     .ok_or_else(|| WrapperError::InvalidSessionScope(value.to_string()))?,
@@ -476,7 +484,10 @@ fn flag_values<'a>(pass: &'a [String], flag: &str) -> Vec<&'a str> {
     let mut iter = before_double_dash(pass).peekable();
     while let Some(arg) = iter.next() {
         if arg == flag {
-            if let Some(value) = iter.peek() {
+            if let Some(value) = iter.peek()
+                && !value.is_empty()
+                && !value.starts_with('-')
+            {
                 out.push(value.as_str());
             }
         } else if let Some(value) = arg.strip_prefix(&prefix) {
@@ -510,6 +521,15 @@ pub fn is_info_command(pass: &[String]) -> bool {
         return true;
     }
     first.as_str() == "session" && before.get(1).is_some_and(|arg| arg.as_str() == "id")
+}
+
+/// 透传参数中（`--` 之前）是否显式出现 `--session` 或 `--session=...`（即使取值缺失或非法）。
+///
+/// 用于在自动推导作用域 session 前判断用户是否已经尝试指定 session，避免与悬空
+/// `--session` 拼出重复标志。
+#[must_use]
+pub fn has_session_flag(pass: &[String]) -> bool {
+    before_double_dash(pass).any(|arg| arg == FLAG_SESSION || arg.starts_with("--session="))
 }
 
 /// 解析 session 名：`--session <name>`（或 `--session=<name>`）> `AGENT_BROWSER_SESSION`。
@@ -616,7 +636,7 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
         };
     }
     let explicit_session = resolve_session_name(pass, input.env_session);
-    let auto_session = if explicit_session.is_none() {
+    let auto_session = if explicit_session.is_none() && !has_session_flag(pass) {
         input.auto_session.filter(|session| !session.is_empty())
     } else {
         None
@@ -780,9 +800,23 @@ mod tests {
             assert_eq!(parsed.session_scope, Some(SessionScope::parse(raw).unwrap()), "{raw}");
         }
         assert_eq!(SessionScope::parse("bogus"), None);
-        assert!(parse_args(&args(&["--session-scope", "bogus", "open"])).is_err());
-        assert!(parse_args(&args(&["--session-scope", "open"])).is_err());
-        assert!(parse_args(&args(&["--session-scope"])).is_err());
+        assert_eq!(
+            parse_args(&args(&["--session-scope", "bogus", "open"])),
+            Err(WrapperError::InvalidSessionScope("bogus".to_string()))
+        );
+        assert_eq!(
+            parse_args(&args(&["--session-scope", "open"])),
+            Err(WrapperError::InvalidSessionScope("open".to_string()))
+        );
+        assert_eq!(parse_args(&args(&["--session-scope"])), Err(WrapperError::MissingSessionScope));
+        assert_eq!(
+            parse_args(&args(&["--session-scope=", "open"])),
+            Err(WrapperError::MissingSessionScope)
+        );
+        assert_eq!(
+            parse_args(&args(&["--session-scope", "--remote", "9222", "open"])),
+            Err(WrapperError::MissingSessionScope)
+        );
 
         // 信息命令不注入自动 session
         let parsed =
@@ -807,6 +841,40 @@ mod tests {
         // `--` 之后的 --session 不算
         let pass4 = args(&["--", "--session", "after"]);
         assert_eq!(resolve_session_name(&pass4, None), None);
+        // 悬空或把下一个 flag 当值的 `--session` 不算显式 session
+        for pass in [
+            args(&["--session", "--", "open"]),
+            args(&["--session", "--pin-tab", "open"]),
+            args(&["--session"]),
+            args(&["--session=", "open"]),
+        ] {
+            assert_eq!(resolve_session_name(&pass, None), None, "{pass:?}");
+            assert!(has_session_flag(&pass), "{pass:?}");
+        }
+        let pass_after = args(&["--", "--session", "after"]);
+        assert!(!has_session_flag(&pass_after));
+    }
+
+    #[test]
+    fn session_scope_does_not_duplicate_dangling_session_flag() {
+        let parsed =
+            parse_args(&args(&["--session-scope", "worktree", "--session", "--", "open"])).unwrap();
+        assert_eq!(parsed.pass, args(&["--session", "--", "open"]));
+        let mut inp = input(&parsed, "/s.json");
+        inp.auto_session = Some("abw-worktree-ignored");
+        let plan = build_plan(&inp);
+        assert_eq!(plan.argv, args(&["--state", "/s.json", "--session", "--", "open"]));
+        assert_eq!(plan.session, None);
+        assert!(!plan.register);
+
+        let parsed =
+            parse_args(&args(&["--session-scope", "worktree", "--session=", "open"])).unwrap();
+        let mut inp = input(&parsed, "/s.json");
+        inp.auto_session = Some("abw-worktree-ignored");
+        let plan = build_plan(&inp);
+        assert_eq!(plan.argv, args(&["--state", "/s.json", "--session=", "open"]));
+        assert_eq!(plan.session, None);
+        assert!(!plan.register);
     }
 
     #[test]

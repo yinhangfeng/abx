@@ -87,9 +87,9 @@ allowed-tools: Bash(abx:*), Bash(abw:*), Bash(npm:*), Bash(ssh:*)
    abw --session-scope worktree open https://example.com
    SESSION="$(abw session id --scope worktree --prefix abw-worktree)"  # 需要手动 inject 时对应自动生成的 session id
    ```
-   加 `--session-scope worktree` 会按当前 git worktree 自动生成并注入独立 session（`abw-worktree-<hash>`；也支持 `cwd`/`git-root`，`off` 关闭）；需要指定固定 session 时用 `--session <name>`。
+   加 `--session-scope worktree` 会按当前 git worktree 自动生成并注入独立 session（`abw-worktree-<hash>`；也支持 `cwd`/`git-root`，`off` 关闭；也可用环境变量 `ABX_SESSION_SCOPE=worktree` 设置默认作用域）；需要指定固定 session 时用 `--session <name>`。`--session-scope` 对 `--no-cookie-sync` / 外部 Chrome 目标同样生效，只是不做 Cookie 注入。
 
-   `abw` 对 sink 默认先用 `abx sync` 刷新 state 再给新浏览器注入 `--state`，`abx watch` 常驻向活跃 managed session 增量注入 cookie；无需登录态时加 `--no-cookie-sync`（也可 `--cookie-source @local` 改用本机 Chrome 登录态）。本机导出失败默认告警且本次不注入旧 state，`--strict-cookie-sync` 退出 1；state 为 `0600`，错误输出不打印 Cookie 值。完成标准：页面动作成功且登录态生效。需要手动注入时用 `abx inject --session "$SESSION" --no-sync`；批量前先 `abx inject --all-managed --dry-run` 预览目标。
+   `abw` 对 sink 默认先用 `abx sync` 刷新 state 再给新浏览器注入 `--state`，`abx watch` 常驻向活跃 managed session 增量注入 cookie；无需登录态时加 `--no-cookie-sync`（也可 `--cookie-source @local` 改用本机 Chrome 登录态）。本机导出失败默认告警且本次不注入旧 state，`--strict-cookie-sync` 退出 1；state 为 `0600`，错误输出不打印 Cookie 值。完成标准：页面动作成功且登录态生效。需要手动注入时用 `abx inject --session "$SESSION" --no-sync`（`$SESSION` 由上方 `abw session id ...` 取得）；批量前先 `abx inject --all-managed --dry-run` 预览目标。
 
    多个 source 推同一 sink 时，首个成功推送的 source 为默认（记录在 `~/.agentcookie/sources/default`），其他 source 的快照独立保存在 `~/.agentcookie/sources/<source_id>/cookies-plain.db`。使用非默认 source：
 

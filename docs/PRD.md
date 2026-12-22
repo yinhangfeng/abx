@@ -108,7 +108,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 | 本机 Chrome 导出 | 仅新建受管 session 且最终注入 `--state` 时按需导出；每次重新导出覆盖（空导出写空 state）；失败默认告警且不注入旧 state，`--strict-cookie-sync` 退出 1；state 0600；不打印 Cookie 值；已运行 session 的后续命令/信息命令/外部目标/显式 state/`--no-cookie-sync` 不导出。注册表记 `cookieSource="@local"`；source worker 无可用目标时不读 Chrome 的优化保留 |
 | `--no-cookie-sync` / `ABX_NO_COOKIE_SYNC=1` | 不读取/刷新/注入，记录该 session 为 disabled（watcher 不碰）；与 `--cookie-source`/`--strict-cookie-sync` 互斥（退出码 2） |
 | `--strict-cookie-sync` | 同步/本机导出失败时退出 1（默认只告警继续启动）；仅 managed Cookie 模式有效，不能与外部目标/显式 state/`--no-cookie-sync` 同时使用 |
-| `--session-scope <worktree|cwd|git-root|off>` / `ABX_SESSION_SCOPE=<scope>` | 未显式传 `--session` / `AGENT_BROWSER_SESSION` 时，调用 `agent-browser session id --scope <scope> --prefix abw-<scope>` 生成 session id 并注入 `--session <id>`（显式 `--session` / 环境变量优先）；`off` 关闭；信息命令不触发 |
+| `--session-scope <worktree|cwd|git-root|off>` / `ABX_SESSION_SCOPE=<scope>` | 未显式传 `--session` / `AGENT_BROWSER_SESSION` 且不存在 `--session`/`--session=` 标志（含悬空形式）时，调用 `agent-browser session id --scope <scope> --prefix abw-<scope>` 生成 session id 并注入 `--session <id>`（显式 `--session` / 环境变量优先）；`off` 关闭；CLI 优先于环境变量，CLI 非法/缺值或非信息命令的环境变量非法退出码 2；信息命令不触发推导且不解析 `ABX_SESSION_SCOPE`；`--no-cookie-sync` / 显式 `--state` / 外部 Chrome 目标下仍生成并注入 session（分别注册为 disabled / external，不做 Cookie 注入）；推导失败或返回空/非法 id 时告警并回退默认 session（未隔离） |
 | 用户已显式传 `--state` 或设置 `AGENT_BROWSER_STATE` | 不覆盖、不刷新、记为 disabled；与 CLI Cookie 参数互斥（退出码 2） |
 | `--cdp <v>` / `--auto-connect` | 外部 Chrome 目标：不导出/不注入/不刷新，记录为 external |
 | `--remote [port]` | 连接本机正在运行的 Chrome：展开为 `--cdp <port> --pin-tab`（默认端口 9222 或 `ABX_REMOTE_PORT`）；不导出/不注入 Cookie，也不新起浏览器；记录为 external |
@@ -127,7 +127,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
   - `kind: managed|external`
   - `cookieSource`（非默认快照 source 时记录；本机 Chrome 记录 `@local`，默认快照 source 为 `None`）
   - 最近活动时间
-- session 名解析：`--session <name>` > `AGENT_BROWSER_SESSION` > （开启 `--session-scope <worktree|cwd|git-root>` / `ABX_SESSION_SCOPE=<scope>` 时）按作用域自动生成的 session > 默认（agent-browser 的默认 session 名）；若无法确定则只做 state 注入，不做注册。
+- session 名解析：`--session <name>` > `AGENT_BROWSER_SESSION` > （开启 `--session-scope <worktree|cwd|git-root>` / `ABX_SESSION_SCOPE=<scope>` 且没有 `--session`/`--session=` 标志时）按作用域自动生成的 session > 默认（agent-browser 的默认 session 名）；若无法确定则只做 state 注入，不做注册。
 - 同名 session 后续用 `--no-cookie-sync` 启动时覆盖为 disabled；`abw --no-cookie-sync` 对已存在且活跃的 session 不执行注入。
 - watcher 周期清理已不活跃的注册项。
 

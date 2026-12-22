@@ -17,7 +17,7 @@
 5. **session 注册**：`--session <name>` / `--session=<name>`（`--` 之前）> `AGENT_BROWSER_SESSION`；拿不到名字时不注册（默认 session 名无法确定）。注册表写入在 spawn 之前，失败只告警不阻断。
 6. **顶层 `--help` / `--version`**：`abw --help` / `-h` 输出 `agent-browser --help` 并在末尾附加 `--- abw 扩展 ---`（列出 `--no-cookie-sync`、`--remote`、`--node`、`abw skill` 等），不刷新 state、不注入、不写注册表；找不到或无法执行 agent-browser 时告警并仅输出扩展说明。`abw --version` / `-V` 仍打印 `abw <pkg version>`。
 7. **state 刷新失败与缺失**：默认只警告继续启动，`--strict-cookie-sync` 下退出码 1；若最终 state 文件不存在，从 argv 中移除 `--state <path>` 并告警，避免 agent-browser 因缺失文件报错。
-8. **opt-in session scope**：新增 wrapper 选项 `--session-scope <worktree|cwd|git-root|off>`（环境变量 `ABX_SESSION_SCOPE=<scope>`，CLI 优先）；取值非 `off` 且未显式传 `--session` / `AGENT_BROWSER_SESSION` 时，调用 `agent-browser session id --scope <scope> --prefix abw-<scope>` 生成 session id 并注入 `--session <id>`；生效优先级 `--session` > `AGENT_BROWSER_SESSION` > 自动作用域 session > agent-browser 默认 session；信息命令不触发自动推导。
+8. **opt-in session scope**：新增 wrapper 选项 `--session-scope <worktree|cwd|git-root|off>`（环境变量 `ABX_SESSION_SCOPE=<scope>`，CLI 优先）；取值非 `off` 且未显式传 `--session` / `AGENT_BROWSER_SESSION`、也不存在 `--session`/`--session=` 标志（含悬空形式）时，调用 `agent-browser session id --scope <scope> --prefix abw-<scope>` 生成 session id 并注入 `--session <id>`；生效优先级 `--session` > `AGENT_BROWSER_SESSION` > 自动作用域 session > agent-browser 默认 session；非法/缺失取值退出码 2；信息命令不触发自动推导且不解析 `ABX_SESSION_SCOPE`；外部 Chrome 目标和 disabled 模式仍套用 session 隔离但不注入 Cookie；推导失败或返回非法 id 时告警并回退默认 session。
 
 ## 后果
 
