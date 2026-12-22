@@ -1114,8 +1114,8 @@ async fn chrome_allowlist_issues_single_use_grant_and_rejects_untrusted_sources(
     )
     .await;
     assert!(
-        matches!(&resp, NodeMessage::Error { code: Some(ErrorCode::Forbidden), message, .. } if message.contains("allowlist")),
-        "期望 Forbidden allowlist，得到 {resp:?}"
+        matches!(&resp, NodeMessage::Error { code: Some(ErrorCode::Forbidden), grant_required: Some(true), message } if message.contains("allowlist")),
+        "期望 Forbidden allowlist 且带结构化 grant_required 标记，得到 {resp:?}"
     );
 
     // 携带身份走完整授权流程：直连失败 → 向 hub Authorize → 目标签发 grant → 重试成功。
@@ -1692,6 +1692,39 @@ async fn enroll_requests_are_rate_limited_per_ip() {
             "第 {index} 次 Enroll 应进入 pending，得到 {resp:?}"
         );
     }
+    // 30 次合法 pending 申请不触发封禁（合法的退避重试/同 NAT 多节点不应被误封）。
+    let still_allowed = raw_exchange(
+        hub_addr,
+        &NodeMessage::Enroll {
+            node_id: "rate-30".to_string(),
+            node_key: "x".repeat(40),
+            listen_port: 7940,
+            advertise: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(still_allowed, NodeMessage::EnrollPending { .. }),
+        "合法申请不应被累计为失败封禁，得到 {still_allowed:?}"
+    );
+
+    // 格式非法的申请累计 30 次后触发严格限速（封禁 60s）。
+    for index in 0..30 {
+        let invalid = raw_exchange(
+            hub_addr,
+            &NodeMessage::Enroll {
+                node_id: format!("bad/{index}"),
+                node_key: "x".repeat(40),
+                listen_port: 7940,
+                advertise: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(&invalid, NodeMessage::EnrollRejected { message } if !message.contains("频繁")),
+            "第 {index} 次非法 Enroll 应先返回格式错误，得到 {invalid:?}"
+        );
+    }
     let blocked = raw_exchange(
         hub_addr,
         &NodeMessage::Enroll {
@@ -1704,7 +1737,7 @@ async fn enroll_requests_are_rate_limited_per_ip() {
     .await;
     assert!(
         matches!(&blocked, NodeMessage::EnrollRejected { message } if message.contains("频繁")),
-        "超限 Enroll 应被限速拒绝，得到 {blocked:?}"
+        "非法申请超限后 Enroll 应被限速拒绝，得到 {blocked:?}"
     );
     hub_task.abort();
 }

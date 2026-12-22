@@ -72,7 +72,7 @@ impl CookieSource {
     /// 取值既不是 `@local` 也不是合法节点 id（或为保留值 `default`）时返回错误。
     pub fn parse(raw: &str) -> Result<Self, WrapperError> {
         let value = raw.trim();
-        if value == COOKIE_SOURCE_LOCAL {
+        if value.eq_ignore_ascii_case(COOKIE_SOURCE_LOCAL) {
             return Ok(Self::Local);
         }
         if value.is_empty() || value == "default" || !is_valid_node_id(value) {

@@ -183,6 +183,12 @@ fn main() -> ExitCode {
         eprintln!("abw: {err}");
         return ExitCode::from(2);
     }
+    let env_no_cookie_sync =
+        std::env::var("ABX_NO_COOKIE_SYNC").is_ok_and(|value| is_truthy(&value));
+    if env_no_cookie_sync && parsed.strict_cookie_sync {
+        eprintln!("abw: ABX_NO_COOKIE_SYNC=1 与 --strict-cookie-sync 不能同时使用");
+        return ExitCode::from(2);
+    }
     let info_only = is_info_command(&parsed.pass);
     let loaded = if parsed.node.is_some() && !info_only {
         load_node_client_config_lenient()
@@ -283,7 +289,7 @@ fn main() -> ExitCode {
             }
         }
     };
-    let auto_session = if let Some(scope) =
+    let (auto_session, session_scope_fallback) = if let Some(scope) =
         session_scope.filter(|scope| *scope != SessionScope::Off)
         && !info_only
         && !has_session_flag(&parsed.pass)
@@ -291,7 +297,7 @@ fn main() -> ExitCode {
     {
         derive_scoped_session(&browser, scope)
     } else {
-        None
+        (None, false)
     };
     let disable_cookie_default = matches!(choice, Some(CookieChoice::Off));
     let mut plan = make_plan(
@@ -365,11 +371,20 @@ fn main() -> ExitCode {
             state_path.display()
         );
     }
-    if plan.register
-        && !plan.info_only
-        && let Some(session) = &plan.session
-    {
-        update_registry(&loaded, session, plan.mode, registry_cookie_source.as_deref());
+    if !plan.info_only {
+        if plan.register
+            && let Some(session) = &plan.session
+        {
+            update_registry(
+                &loaded,
+                session,
+                plan.mode,
+                registry_cookie_source.as_deref(),
+                session_scope_fallback,
+            );
+        } else if session_scope_fallback {
+            mark_scope_fallback(&loaded, session_scope.map_or("unknown", SessionScope::as_str));
+        }
     }
     run_browser(&browser, &plan)
 }
@@ -922,7 +937,7 @@ fn resolve_cookie_choice(
         return Ok(CookieChoice::Off);
     }
     let env_no_cookie_sync = std::env::var("ABX_NO_COOKIE_SYNC").is_ok_and(|v| is_truthy(&v));
-    if request.is_none() && env_no_cookie_sync && !parsed.strict_cookie_sync {
+    if request.is_none() && env_no_cookie_sync {
         return Ok(CookieChoice::Off);
     }
     match request {
@@ -956,30 +971,56 @@ fn resolve_session_scope(parsed: &WrapperArgs) -> Result<Option<SessionScope>, S
     })
 }
 
-fn derive_scoped_session(browser: &AgentBrowser, scope: SessionScope) -> Option<String> {
+fn mark_scope_fallback(loaded: &LoadedConfig, scope: &str) {
+    let store = RegistryStore::new(loaded.paths.registry_path());
+    let now = u64::try_from(abx::sync::unix_now()).unwrap_or(0);
+    if let Err(err) = store.update(|registry| {
+        registry.mark_scope_fallback(scope, now);
+        Ok(())
+    }) {
+        eprintln!("abw: 警告：写入 sessionScopeFallback 标记失败: {err:#}");
+    }
+}
+
+fn derive_scoped_session(browser: &AgentBrowser, scope: SessionScope) -> (Option<String>, bool) {
     let scope_name = scope.as_str();
     let prefix = scope.session_prefix();
-    match browser.run_output(&["session", "id", "--scope", scope_name, "--prefix", &prefix]) {
+    match browser.run_output_with_timeout(
+        &["session", "id", "--scope", scope_name, "--prefix", &prefix],
+        SESSION_ID_DERIVE_TIMEOUT,
+    ) {
         Ok(output) => {
             let id = output.trim();
-            if !id.is_empty()
-                && id.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
-            {
-                Some(id.to_string())
+            if is_valid_scoped_session_id(id) {
+                (Some(id.to_string()), false)
             } else {
                 eprintln!(
                     "abw: 警告：agent-browser 返回的 session id 非法（{id:?}），本次回退到默认 session（未做隔离）"
                 );
-                None
+                (None, true)
             }
         }
         Err(err) => {
             eprintln!(
                 "abw: 警告：无法生成 {scope_name} session id（本次回退到默认 session，未做隔离）: {err:#}"
             );
-            None
+            (None, true)
         }
     }
+}
+
+/// 推导 session id 的等待上限（agent-browser 挂起时不阻塞 abw 启动）。
+const SESSION_ID_DERIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// agent-browser 推导出的 session id 校验：允许 `.`（域/路径样式）与大小写，
+/// 仅要求非空、限长、ASCII 安全字符且不能以 `-`/`.` 开头（避免被当作选项或路径）。
+fn is_valid_scoped_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id != "."
+        && id != ".."
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn make_plan(
@@ -1008,12 +1049,23 @@ fn update_registry(
     session: &str,
     mode: LaunchMode,
     cookie_source: Option<&str>,
+    session_scope_fallback: bool,
 ) {
     let store = RegistryStore::new(loaded.paths.registry_path());
     let (kind, cookie_sync) = mode.registry_entry();
     let now = u64::try_from(abx::sync::unix_now()).unwrap_or(0);
     if let Err(err) = store.update(|registry| {
-        registry.set_with_source(session, kind, cookie_sync, cookie_source, now);
+        registry.set_with_source_meta(
+            session,
+            kind,
+            cookie_sync,
+            cookie_source,
+            session_scope_fallback,
+            now,
+        );
+        if !session_scope_fallback {
+            registry.clear_scope_fallback();
+        }
         Ok(())
     }) {
         eprintln!("abw: 警告：更新 session 注册表失败（忽略）: {err:#}");

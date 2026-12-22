@@ -114,7 +114,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 
 > 建议按里程碑拆 PR（一个 PR 一个里程碑，或一个里程碑内按任务分多个 PR）。每个任务完成后勾掉复选框并更新 PR 描述里的验收证据（测试名/命令输出）。
 
-### M1 — 核心纯逻辑 + `abx sync` + `abx relay`（已完成）
+### M1 — 核心纯逻辑 + `abx sync` + `abx relay`（历史设计，已完成；`abx relay` 已被 ADR 0012 移除）
 
 **M1.1 配置模块（`abx-core::config` + `crates/abx/src/config.rs`）**
 
@@ -284,7 +284,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - 测试：新增 `abx` 单元测试至 68 个（模板/plist/合并、skill 转换与备份恢复、sha256/codesign/下载幂等/代理退出码、init 各角色/uninstall/dry-run/失败降级）与 4 个 CLI 集成测试（init dry-run、sink init→幂等→uninstall 回合、agentcookie 缺失 127、参数与退出码透传）；`cargo test --workspace` 共 149 个（abx-core 57、abx 单元 68、CLI 集成 24）。
 - 限制：本机无法访问 `github.com` https，agentcookie Release asset 命名（`agentcookie-<os>-<arch>`）与 `checksums.txt` 格式按常见约定实现并以 mock 下载器验证，真实下载与 n37/Mac 端到端待有网环境验证；`codesign` 仅 macOS 运行时调用。
 
-### M5 — `abx remote`、`abx skill`、`abx doctor/status`（已完成）
+### M5 — `abx remote`、`abx skill`、`abx doctor/status`（历史设计，已完成；`abx remote` 已被 ADR 0012 移除）
 
 **M5.1 `abx remote up|status|down`（Mac 端反向隧道，对应"远端 abw 连本地 Chrome"）**
 

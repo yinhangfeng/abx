@@ -17,8 +17,8 @@ use super::{
     HEARTBEAT_TIMEOUT, MAX_CONNECTIONS, RECONNECT_MAX, RECONNECT_MIN, TCP_CONNECT_TIMEOUT,
     authenticate_any, bridge_or_log, configure_tcp_keepalive, connect_local, current_access_policy,
     log, port_allowed, read_envelope, read_message, read_reply, send_error, send_error_code,
-    shutdown_signal, try_acquire_permit, validate_advertise, write_message, write_reply,
-    write_request,
+    send_error_grant_required, shutdown_signal, try_acquire_permit, validate_advertise,
+    write_message, write_reply, write_request,
 };
 
 /// hub 以结构化 `invalid_token` 错误拒绝注册时返回的标记错误，避免靠错误文案子串判断。
@@ -410,12 +410,21 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
             );
             let policy = &access.policy;
             let allowed_ports = &access.allowed_ports;
+            if !port_allowed(allowed_ports, target_port) {
+                send_error_code(
+                    &mut socket,
+                    req_id,
+                    ErrorCode::Forbidden,
+                    format!("目标端口 {target_port} 不在允许转发列表（[node].allowed_ports）"),
+                )
+                .await;
+                return;
+            }
             if policy.access == ChromeAccessMode::Allowlist && target_port != COOKIE_SINK_PORT {
                 let Some(grant) = grant.as_deref().filter(|g| !g.trim().is_empty()) else {
-                    send_error_code(
+                    send_error_grant_required(
                         &mut socket,
                         req_id,
-                        ErrorCode::Forbidden,
                         "目标节点启用 chrome_access=allowlist，缺少 Chrome 访问 grant",
                     )
                     .await;
@@ -438,14 +447,6 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
                 if let Err(message) =
                     policy.decide(hub_name, &pending.source_node, target_port, allowed_ports)
                 {
-                    send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
-                    return;
-                }
-            }
-            if let Err(message) = policy.decide(None, "", target_port, allowed_ports) {
-                if policy.access == ChromeAccessMode::Allowlist && target_port != COOKIE_SINK_PORT {
-                    // 上面已经做过带来源的精确判定。
-                } else {
                     send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
                     return;
                 }
@@ -667,7 +668,7 @@ async fn hub_session(
         .context("读取 hub RegisterOk 失败")?;
     match response {
         Some(NodeMessage::RegisterOk { .. }) => {}
-        Some(NodeMessage::Error { code: Some(ErrorCode::InvalidToken), message }) => {
+        Some(NodeMessage::Error { code: Some(ErrorCode::InvalidToken), message, .. }) => {
             return Err(anyhow::Error::new(TokenRejected(message)));
         }
         Some(NodeMessage::Error { message, .. }) => return Err(anyhow!("hub 拒绝注册: {message}")),
@@ -696,9 +697,16 @@ async fn hub_session(
                         let access =
                             current_access_policy(config_path.as_deref(), &policy, &allowed_ports);
                         let policy = &access.policy;
-                        let mut denied = None;
+                        let mut denied: Option<(String, bool)> = None;
                         if target_port == 0 {
-                            denied = Some("target_port 无效".to_string());
+                            denied = Some(("target_port 无效".to_string(), false));
+                        } else if !port_allowed(&access.allowed_ports, target_port) {
+                            denied = Some((
+                                format!(
+                                    "目标端口 {target_port} 不在允许转发列表（[node].allowed_ports）"
+                                ),
+                                false,
+                            ));
                         } else if policy.access == ChromeAccessMode::Allowlist
                             && target_port != COOKIE_SINK_PORT
                         {
@@ -718,19 +726,23 @@ async fn hub_session(
                                                 target_port,
                                                 &access.allowed_ports,
                                             ) {
-                                                denied = Some(message);
+                                                denied = Some((message, false));
                                             }
                                         }
-                                        Err(message) => denied = Some(message),
+                                        Err(message) => denied = Some((message, false)),
                                     }
                                 }
                                 None => {
-                                    denied = Some("目标节点启用 chrome_access=allowlist，缺少 Chrome 访问 grant".to_string());
+                                    denied = Some((
+                                        "目标节点启用 chrome_access=allowlist，缺少 Chrome 访问 grant"
+                                            .to_string(),
+                                        true,
+                                    ));
                                 }
                             }
                         }
-                        if let Some(message) = denied {
-                            send_relay_failed(&outbound_tx, &stream_id, message);
+                        if let Some((message, grant_required)) = denied {
+                            send_relay_failed(&outbound_tx, &stream_id, message, grant_required);
                         } else if let Some(permit) = try_acquire_permit(&relay_limit) {
                             let tx = outbound_tx.clone();
                             let token = token.to_string();
@@ -754,6 +766,7 @@ async fn hub_session(
                                 &outbound_tx,
                                 &stream_id,
                                 "节点中继并发数已达上限".to_string(),
+                                false,
                             );
                         }
                     }
@@ -849,8 +862,17 @@ async fn hub_session(
     }
 }
 
-fn send_relay_failed(tx: &mpsc::UnboundedSender<NodeMessage>, stream_id: &str, message: String) {
-    let _ = tx.send(NodeMessage::RelayFailed { stream_id: stream_id.to_string(), message });
+fn send_relay_failed(
+    tx: &mpsc::UnboundedSender<NodeMessage>,
+    stream_id: &str,
+    message: String,
+    grant_required: bool,
+) {
+    let _ = tx.send(NodeMessage::RelayFailed {
+        stream_id: stream_id.to_string(),
+        grant_required: grant_required.then_some(true),
+        message,
+    });
 }
 
 async fn handle_relay_request(
@@ -863,7 +885,7 @@ async fn handle_relay_request(
     control_tx: mpsc::UnboundedSender<NodeMessage>,
 ) {
     if target_port == 0 {
-        send_relay_failed(&control_tx, stream_id, "target_port 无效".to_string());
+        send_relay_failed(&control_tx, stream_id, "target_port 无效".to_string(), false);
         return;
     }
     if !port_allowed(allowed_ports, target_port) {
@@ -871,29 +893,34 @@ async fn handle_relay_request(
             &control_tx,
             stream_id,
             format!("目标端口 {target_port} 不在允许转发列表（[node].allowed_ports）"),
+            false,
         );
         return;
     }
     let mut target = match connect_local(target_port).await {
         Ok(stream) => stream,
         Err(err) => {
-            send_relay_failed(&control_tx, stream_id, err.to_string());
+            send_relay_failed(&control_tx, stream_id, err.to_string(), false);
             return;
         }
     };
-    let mut hub = match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr))
-        .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(err)) => {
-            send_relay_failed(&control_tx, stream_id, format!("连接 hub {hub_addr} 失败: {err}"));
-            return;
-        }
-        Err(_) => {
-            send_relay_failed(&control_tx, stream_id, "连接 hub 超时".to_string());
-            return;
-        }
-    };
+    let mut hub =
+        match tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                send_relay_failed(
+                    &control_tx,
+                    stream_id,
+                    format!("连接 hub {hub_addr} 失败: {err}"),
+                    false,
+                );
+                return;
+            }
+            Err(_) => {
+                send_relay_failed(&control_tx, stream_id, "连接 hub 超时".to_string(), false);
+                return;
+            }
+        };
     configure_tcp_keepalive(&hub, "node relay");
     let req_id = match write_request(
         &mut hub,
@@ -907,7 +934,7 @@ async fn handle_relay_request(
     {
         Ok(req_id) => req_id,
         Err(err) => {
-            send_relay_failed(&control_tx, stream_id, format!("发送 RelayJoin 失败: {err}"));
+            send_relay_failed(&control_tx, stream_id, format!("发送 RelayJoin 失败: {err}"), false);
             return;
         }
     };
@@ -916,26 +943,41 @@ async fn handle_relay_request(
     {
         Ok(Ok(Some(msg))) => msg,
         Ok(Ok(None)) => {
-            send_relay_failed(&control_tx, stream_id, "hub 在加入中继后关闭了连接".to_string());
+            send_relay_failed(
+                &control_tx,
+                stream_id,
+                "hub 在加入中继后关闭了连接".to_string(),
+                false,
+            );
             return;
         }
         Ok(Err(err)) => {
-            send_relay_failed(&control_tx, stream_id, format!("读取 RelayJoinOk 失败: {err:#}"));
+            send_relay_failed(
+                &control_tx,
+                stream_id,
+                format!("读取 RelayJoinOk 失败: {err:#}"),
+                false,
+            );
             return;
         }
         Err(_) => {
-            send_relay_failed(&control_tx, stream_id, "等待 RelayJoinOk 超时".to_string());
+            send_relay_failed(&control_tx, stream_id, "等待 RelayJoinOk 超时".to_string(), false);
             return;
         }
     };
     match response {
         NodeMessage::RelayJoinOk { .. } => {}
         NodeMessage::Error { message, .. } => {
-            send_relay_failed(&control_tx, stream_id, format!("hub 拒绝中继: {message}"));
+            send_relay_failed(&control_tx, stream_id, format!("hub 拒绝中继: {message}"), false);
             return;
         }
         other => {
-            send_relay_failed(&control_tx, stream_id, format!("hub 返回了意外消息: {other:?}"));
+            send_relay_failed(
+                &control_tx,
+                stream_id,
+                format!("hub 返回了意外消息: {other:?}"),
+                false,
+            );
             return;
         }
     }

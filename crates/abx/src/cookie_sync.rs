@@ -372,6 +372,8 @@ pub fn write_source_sidecar(
 ) -> Result<PathBuf> {
     validate_source_id(source_id)?;
     let path = source_sidecar_path(home, source_id);
+    // 跨进程串行化同一 source 的 sidecar 写入，避免并发推送后写覆盖先写。
+    let _lock = crate::lock::acquire_lock(&path, "cookie sidecar")?;
     let dir = path.parent().context("sidecar 路径缺少父目录")?;
     std::fs::create_dir_all(dir).with_context(|| format!("创建目录失败: {}", dir.display()))?;
     restrict_dir(dir);
@@ -800,16 +802,23 @@ async fn handle_sink_connection(
         let tokens = collect_decrypt_tokens(config_path, fixed_tokens);
         let cookies = decrypt_snapshot(&tokens, &envelope)?;
         let source_id = envelope.source_id.clone();
-        let home_for_write = home.to_path_buf();
+        // 信封由持有节点网络 token 的已批准节点发出；sink 侧不持有发送端节点身份，
+        // 因此 source_id 以自报为准（见 ADR 0017/0018 信任模型），日志保留来源标识便于审计。
         let cookies_for_write = cookies.clone();
+        let source_id_for_write = source_id.clone();
+        let home_for_write = home.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let now = unix_now();
-            write_source_sidecar(&home_for_write, &source_id, &cookies_for_write, now)?;
-            set_default_source_if_absent(&home_for_write, &source_id)?;
-            Ok::<String, anyhow::Error>(source_id)
+            write_source_sidecar(&home_for_write, &source_id_for_write, &cookies_for_write, now)?;
+            set_default_source_if_absent(&home_for_write, &source_id_for_write)?;
+            Ok::<String, anyhow::Error>(source_id_for_write)
         })
         .await
         .context("写 sidecar 任务失败")??;
+        crate::tunnel::log(
+            "cookie-sink",
+            &format!("已接收 source `{source_id}` 的 cookie 快照（{} 条）", cookies.len()),
+        );
         let default = read_default_source(home).as_deref() == Some(envelope.source_id.as_str());
         Ok::<SinkReply, anyhow::Error>(SinkReply {
             ok: true,
@@ -832,6 +841,18 @@ async fn handle_sink_connection(
     let _ = stream.write_all(line.as_bytes()).await;
     let _ = stream.shutdown().await;
     Ok(())
+}
+
+/// 裁剪外部读取器（agentcookie）的 stderr：去掉控制字符、压缩空白并限制长度，
+/// 降低其错误文本夹带 Cookie 片段时随 abw 错误链外泄的风险。
+fn sanitize_reader_stderr(raw: &str) -> String {
+    let cleaned: String = raw.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+    let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = compact.chars().take(200).collect();
+    if compact.chars().count() > 200 {
+        out.push('…');
+    }
+    out
 }
 
 fn collect_decrypt_tokens(config_path: Option<&Path>, fixed_tokens: &[String]) -> Vec<String> {
@@ -901,15 +922,39 @@ async fn source_worker_tick(
     let text = std::fs::read_to_string(config_path)
         .with_context(|| format!("读取配置失败: {}", config_path.display()))?;
     let cfg = Config::parse(&text).map_err(|err| anyhow!("{err}"))?;
+    // hub 是一等节点：没有 `[[node.hubs]]`，出站路由使用自身 self-uplink（回环控制面）。
+    let hub_uplink = if cfg.node.role == Some(abx_core::config::NodeRole::Hub)
+        && cfg.node.cookie_sync == CookieSyncMode::Source
+    {
+        let uplinks = crate::node_client::resolve_uplinks(&cfg.node)
+            .map_err(|err| anyhow!("hub cookie source 路由解析失败: {err}"))?;
+        uplinks.into_iter().next()
+    } else {
+        None
+    };
     let targets: Vec<_> = cfg
         .node
         .peers
         .iter()
         .filter(|peer| peer.enabled && peer.send_cookie)
         .filter_map(|peer| {
+            if let Some(uplink) = &hub_uplink {
+                let token = uplink.token.trim();
+                return (!token.is_empty()).then_some((
+                    peer,
+                    uplink.name.clone(),
+                    uplink.address.clone(),
+                    token.to_string(),
+                ));
+            }
             let hub = cfg.node.hub_by_name(&peer.hub)?;
             let token = hub.network_token.trim();
-            (!token.is_empty()).then_some((peer, hub, token))
+            (!token.is_empty()).then_some((
+                peer,
+                hub.name.clone(),
+                hub.address.clone(),
+                token.to_string(),
+            ))
         })
         .collect();
     if cfg.node.cookie_sync != CookieSyncMode::Source || targets.is_empty() {
@@ -957,17 +1002,17 @@ async fn source_worker_tick(
         return Ok(());
     }
     let mut seen_targets = BTreeSet::new();
-    for (target, hub, token) in targets {
+    for (target, hub_name, hub_address, token) in targets {
         let target_key = target.name.clone();
         let signature =
-            format!("{}|{}|{}|{}", hub.address, token, target.node_id.trim(), last_snapshot_hash);
+            format!("{}|{}|{}|{}", hub_address, token, target.node_id.trim(), last_snapshot_hash);
         seen_targets.insert(target_key.clone());
         if pushed.get(&target_key).map(String::as_str) == Some(signature.as_str()) {
             continue;
         }
         let hub_addr = match tokio::time::timeout(
             Duration::from_secs(5),
-            crate::tunnel::resolve_socket_addr(&hub.address),
+            crate::tunnel::resolve_socket_addr(&hub_address),
         )
         .await
         {
@@ -976,8 +1021,8 @@ async fn source_worker_tick(
                 crate::tunnel::log(
                     "cookie-source",
                     &format!(
-                        "解析 hub `{}` 地址 `{}` 失败（跳过 `{}`，下轮重试）: {err:#}",
-                        hub.name, hub.address, target.name
+                        "解析 hub `{hub_name}` 地址 `{hub_address}` 失败（跳过 `{}`，下轮重试）: {err:#}",
+                        target.name
                     ),
                 );
                 continue;
@@ -986,24 +1031,23 @@ async fn source_worker_tick(
                 crate::tunnel::log(
                     "cookie-source",
                     &format!(
-                        "解析 hub `{}` 地址 `{}` 超时（跳过 `{}`，下轮重试）",
-                        hub.name, hub.address, target.name
+                        "解析 hub `{hub_name}` 地址 `{hub_address}` 超时（跳过 `{}`，下轮重试）",
+                        target.name
                     ),
                 );
                 continue;
             }
         };
-        let result = push(hub_addr, token, target.node_id.trim(), source_id, cookies).await;
+        let result = push(hub_addr, &token, target.node_id.trim(), source_id, cookies).await;
         match result {
             Ok(is_default) => {
                 crate::tunnel::log(
                     "cookie-source",
                     &format!(
-                        "已推送 {} 条 cookie → `{}`（{}@{}）{}",
+                        "已推送 {} 条 cookie → `{}`（{}@{hub_name}）{}",
                         cookies.len(),
                         target.name,
                         target.node_id,
-                        hub.name,
                         if is_default { "，sink 默认 source" } else { "" }
                     ),
                 );
@@ -1014,8 +1058,8 @@ async fn source_worker_tick(
                 crate::tunnel::log(
                     "cookie-source",
                     &format!(
-                        "推送到 `{}`（{}@{}）失败: {err:#}",
-                        target.name, target.node_id, hub.name
+                        "推送到 `{}`（{}@{hub_name}）失败: {err:#}",
+                        target.name, target.node_id
                     ),
                 );
             }
@@ -1048,11 +1092,11 @@ pub fn export_local_cookies_blocking(home: &Path) -> Result<Vec<ExportedCookie>>
         .output()
         .with_context(|| format!("执行 agentcookie export 失败: {}", binary.display()))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = sanitize_reader_stderr(&String::from_utf8_lossy(&output.stderr));
         return Err(anyhow!(
             "agentcookie export 退出码 {}: {}",
             output.status.code().unwrap_or(-1),
-            stderr.trim()
+            stderr
         ));
     }
     serde_json::from_slice::<Vec<ExportedCookie>>(&output.stdout).with_context(|| {
@@ -1314,5 +1358,85 @@ mod tests {
             normalized_source_key(&loaded, Some("mac-2")).unwrap(),
             Some("mac-2".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn hub_role_source_tick_routes_via_self_uplink() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.toml");
+        let db = home.path().join(DEFAULT_CHROME_DB_REL);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(&db, []).unwrap();
+        let text = format!(
+            "[node]\nrole = 'hub'\nid = 'hub-src'\nlisten = '0.0.0.0:7940'\nnetwork_token = 'hub-token'\nnode_key = '{}'\ncookie_sync = 'source'\n\
+             [[node.peers]]\nname = 'leaf'\nhub = 'ignored-by-hub'\nnode_id = 'leaf'\nenabled = true\nsend_cookie = true\n",
+            "c".repeat(64)
+        );
+        std::fs::write(&config, text).unwrap();
+        let mut cache = SourceCache::default();
+        let mut seen = None;
+        source_worker_tick(
+            home.path(),
+            &config,
+            &mut cache,
+            async |_| Ok(vec![sample_cookie()]),
+            async |addr, token, target, source, cookies| {
+                seen = Some((
+                    addr,
+                    token.to_string(),
+                    target.to_string(),
+                    source.to_string(),
+                    cookies.len(),
+                ));
+                Ok(false)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seen,
+            Some((
+                "127.0.0.1:7940".parse().unwrap(),
+                "hub-token".to_string(),
+                "leaf".to_string(),
+                "hub-src".to_string(),
+                1
+            ))
+        );
+    }
+
+    #[test]
+    fn sanitize_reader_stderr_strips_control_chars_and_truncates() {
+        let raw = format!("line1\r\nline2\t {}", "x".repeat(300));
+        let cleaned = sanitize_reader_stderr(&raw);
+        assert!(!cleaned.contains('\n') && !cleaned.contains('\r') && !cleaned.contains('\t'));
+        assert!(cleaned.starts_with("line1 line2 "));
+        assert_eq!(cleaned.chars().count(), 201);
+        assert!(cleaned.ends_with('…'));
+    }
+
+    #[test]
+    fn concurrent_sidecar_writes_are_serialized_by_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let path = source_sidecar_path(home.path(), "mac-1");
+        let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+        let handles: Vec<_> = (0..4)
+            .map(|index| {
+                let home = home.path().to_path_buf();
+                std::thread::spawn(move || {
+                    for round in 0..20 {
+                        let mut cookie = sample_cookie();
+                        cookie.value = format!("value-{index}-{round}");
+                        write_source_sidecar(&home, "mac-1", &[cookie], 100 + round).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(!lock_path.exists(), "写入完成后应释放并删除 .lock");
+        let rows = crate::sync::read_sidecar(&path).unwrap();
+        assert_eq!(rows.len(), 1);
     }
 }

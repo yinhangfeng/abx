@@ -746,7 +746,8 @@ fn parse_peer_flag(value: Option<String>, what: &str) -> Result<Option<bool>, St
 
 #[allow(clippy::too_many_lines)]
 fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
-    let loaded = match abx::config::load() {
+    // 与 abx connect / abw 对齐：客户端命令加载时先完成旧 hub 配置迁移，保证角色判定一致。
+    let loaded = match abx::config::load_for_node_client() {
         Ok(loaded) => loaded,
         Err(err) => return report_error(false, &err),
     };

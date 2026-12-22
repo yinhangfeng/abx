@@ -562,4 +562,24 @@ mod tests {
         let again = Config::parse(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(again.node.node_key, first_key);
     }
+
+    #[test]
+    fn mixed_hub_shape_client_does_not_guess_but_hub_startup_completes_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let key = "k".repeat(64);
+        let original = format!(
+            "[node]\nid = \"hub-a\"\nlisten = \"0.0.0.0:7940\"\nnetwork_token = \"hub-token\"\nnode_key = \"{key}\"\n"
+        );
+        fs::write(&path, &original).unwrap();
+        // 客户端路径无法区分“旧 hub”与“尚未添加 hub 的普通 node”，保持配置不变。
+        ensure_hub_client_config(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        // 显式执行 hub 启动迁移时补齐 role 且保留原 node_key。
+        ensure_hub_startup(&path).unwrap();
+        let config = Config::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config.node.role, Some(NodeRole::Hub));
+        assert_eq!(config.node.node_key.as_deref(), Some(key.as_str()));
+        assert_eq!(config.node.network_token, "hub-token");
+    }
 }

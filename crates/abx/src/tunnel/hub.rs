@@ -20,8 +20,9 @@ use super::{
     AuthLimiter, ChromePolicy, GrantStore, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL,
     HEARTBEAT_TIMEOUT, MAX_CONNECTIONS, RELAY_JOIN_TIMEOUT, authenticate, bridge_or_log,
     configure_tcp_keepalive, connect_local, current_access_policy, log, port_allowed,
-    random_stream_id, read_envelope, read_message, send_error, send_error_code, shutdown_signal,
-    token_matches, try_acquire_permit, validate_advertise, write_message, write_reply,
+    random_stream_id, read_envelope, read_message, send_error, send_error_code,
+    send_error_grant_required, shutdown_signal, token_matches, try_acquire_permit,
+    validate_advertise, write_message, write_reply,
 };
 
 struct NodeEntry {
@@ -32,8 +33,19 @@ struct NodeEntry {
 
 struct PendingRelay {
     target_node: String,
-    tx: oneshot::Sender<Result<TcpStream, String>>,
+    tx: oneshot::Sender<Result<TcpStream, RelayFailure>>,
     expires_at: Instant,
+}
+
+struct RelayFailure {
+    message: String,
+    grant_required: bool,
+}
+
+impl RelayFailure {
+    fn plain(message: impl Into<String>) -> Self {
+        Self { message: message.into(), grant_required: false }
+    }
 }
 
 struct PendingQuery {
@@ -43,7 +55,8 @@ struct PendingQuery {
 }
 
 /// 未鉴权 `Enroll` 请求限速：每 IP 60 秒窗口最多 30 次，超限封禁 60 秒。
-const ENROLL_MAX_REQUESTS: u32 = 30;
+const ENROLL_MAX_INVALID: u32 = 30;
+const ENROLL_MAX_REQUESTS: u32 = 240;
 const ENROLL_WINDOW: Duration = Duration::from_secs(60);
 const ENROLL_BLOCK: Duration = Duration::from_secs(60);
 
@@ -58,7 +71,10 @@ struct HubState {
     pending_relays: Mutex<HashMap<String, PendingRelay>>,
     pending_queries: Mutex<HashMap<String, PendingQuery>>,
     auth: AuthLimiter,
+    /// 统计格式非法的 Enroll 申请（严格限速）。
     enroll_limiter: AuthLimiter,
+    /// 统所有 Enroll 请求（宽松上限，防止合法格式请求刷爆注册表）。
+    enroll_request_limiter: AuthLimiter,
     conn_limit: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
     next_conn: AtomicU64,
@@ -94,6 +110,11 @@ impl HubState {
             pending_queries: Mutex::new(HashMap::new()),
             auth: AuthLimiter::new(),
             enroll_limiter: AuthLimiter::with_limits(
+                ENROLL_MAX_INVALID,
+                ENROLL_WINDOW,
+                ENROLL_BLOCK,
+            ),
+            enroll_request_limiter: AuthLimiter::with_limits(
                 ENROLL_MAX_REQUESTS,
                 ENROLL_WINDOW,
                 ENROLL_BLOCK,
@@ -258,9 +279,17 @@ where
         self_direct,
         allowed_ports,
         nodes_path,
-        token_path,
+        token_path.clone(),
         initial_policy,
     ));
+    // cookie source 后台推送循环（按配置 cookie_sync=source 生效；每次循环实时读取配置）。
+    // hub 是一等节点：与 `abx node` 一致地支持本机 Chrome 作为 cookie source。
+    let source_task = match (cookie_home.clone(), token_path.clone()) {
+        (Some(home), Some(path)) => {
+            Some(tokio::spawn(crate::cookie_sync::run_source_worker(home, path)))
+        }
+        _ => None,
+    };
     let mut sink_task = None;
     if sink_enabled && let Some(home) = cookie_home.clone() {
         let sink_listener = TcpListener::bind(("127.0.0.1", COOKIE_SINK_PORT))
@@ -305,6 +334,9 @@ where
         }
     }
     if let Some(task) = sink_task {
+        task.abort();
+    }
+    if let Some(task) = source_task {
         task.abort();
     }
     // 通知已注册节点断开控制连接，触发客户端重连（进程正常退出/测试优雅关闭时）。
@@ -481,7 +513,9 @@ async fn handle_enroll(
     advertise: Option<String>,
 ) {
     let path = state.nodes_path.as_path();
-    if state.enroll_limiter.is_blocked(peer.ip()) {
+    let peer_ip = peer.ip();
+    if state.enroll_limiter.is_blocked(peer_ip) || state.enroll_request_limiter.is_blocked(peer_ip)
+    {
         let _ = write_reply(
             &mut socket,
             req_id,
@@ -492,8 +526,9 @@ async fn handle_enroll(
         .await;
         return;
     }
-    state.enroll_limiter.record_failure(peer.ip());
+    state.enroll_request_limiter.record_request(peer_ip);
     if let Err(err) = enroll::validate_node_id(&node_id) {
+        state.enroll_limiter.record_failure(peer.ip());
         let _ = write_reply(
             &mut socket,
             req_id,
@@ -503,6 +538,7 @@ async fn handle_enroll(
         return;
     }
     if let Err(err) = enroll::validate_node_key(&node_key) {
+        state.enroll_limiter.record_failure(peer.ip());
         let _ = write_reply(
             &mut socket,
             req_id,
@@ -512,6 +548,7 @@ async fn handle_enroll(
         return;
     }
     if listen_port == 0 {
+        state.enroll_limiter.record_failure(peer.ip());
         let _ = write_reply(
             &mut socket,
             req_id,
@@ -523,6 +560,7 @@ async fn handle_enroll(
     if let Some(addr) = advertise.as_deref().filter(|s| !s.trim().is_empty())
         && let Err(err) = validate_advertise(addr)
     {
+        state.enroll_limiter.record_failure(peer.ip());
         let _ = write_reply(
             &mut socket,
             req_id,
@@ -531,6 +569,8 @@ async fn handle_enroll(
         .await;
         return;
     }
+    // 格式合法的申请（含 pending 重试）不累计“非法申请”计数，避免合法重试/同 NAT 多节点被误封；
+    // 总请求速率仍由 enroll_request_limiter 约束。
     let decision = enroll::submit_enrollment(
         path,
         &node_id,
@@ -623,12 +663,15 @@ async fn handle_register(
             }
             incoming = read_message(&mut reader) => {
                 match incoming {
-                    Ok(Some(NodeMessage::RelayFailed { stream_id, message })) => {
+                    Ok(Some(NodeMessage::RelayFailed { stream_id, grant_required, message })) => {
                         last_seen = Instant::now();
                         let mut pending = state.pending_relays.lock().await;
                         if pending.get(&stream_id).is_some_and(|entry| entry.target_node == node_id)
                             && let Some(entry) = pending.remove(&stream_id) {
-                                let _ = entry.tx.send(Err(message));
+                                let _ = entry.tx.send(Err(RelayFailure {
+                                    message,
+                                    grant_required: grant_required.unwrap_or(false),
+                                }));
                             }
                     }
                     Ok(Some(NodeMessage::Ping)) => {
@@ -730,7 +773,7 @@ async fn fail_pending_for_node(state: &HubState, node_id: &str, message: &str) {
         .collect();
     for id in ids {
         if let Some(entry) = pending.remove(&id) {
-            let _ = entry.tx.send(Err(message.to_string()));
+            let _ = entry.tx.send(Err(RelayFailure::plain(message)));
         }
     }
 }
@@ -1115,10 +1158,9 @@ async fn handle_relay_open(
         let policy = &access.policy;
         if policy.access == ChromeAccessMode::Allowlist && target_port != COOKIE_SINK_PORT {
             let Some(grant) = grant.as_deref().filter(|g| !g.trim().is_empty()) else {
-                send_error_code(
+                send_error_grant_required(
                     &mut socket,
                     req_id,
-                    ErrorCode::Forbidden,
                     "hub 启用 chrome_access=allowlist，缺少 Chrome 访问 grant",
                 )
                 .await;
@@ -1208,9 +1250,14 @@ async fn handle_relay_open(
             }
             bridge_or_log(&mut socket, &mut target_socket, &format!("hub {}", state.hub_id)).await;
         }
-        Ok(Ok(Err(message))) => {
+        Ok(Ok(Err(failure))) => {
             state.pending_relays.lock().await.remove(&stream_id);
-            send_error(&mut socket, req_id, format!("目标节点中继失败: {message}")).await;
+            if failure.grant_required {
+                send_error_grant_required(&mut socket, req_id, failure.message).await;
+            } else {
+                send_error(&mut socket, req_id, format!("目标节点中继失败: {}", failure.message))
+                    .await;
+            }
         }
         Ok(Err(_)) => {
             state.pending_relays.lock().await.remove(&stream_id);
@@ -1295,10 +1342,9 @@ async fn handle_connect(
     let policy = &access.policy;
     if policy.access == ChromeAccessMode::Allowlist && target_port != COOKIE_SINK_PORT {
         let Some(grant) = grant.as_deref().filter(|g| !g.trim().is_empty()) else {
-            send_error_code(
+            send_error_grant_required(
                 &mut socket,
                 req_id,
-                ErrorCode::Forbidden,
                 "hub 启用 chrome_access=allowlist，缺少 Chrome 访问 grant",
             )
             .await;

@@ -314,6 +314,17 @@ where
     write_reply(writer, req_id, &NodeMessage::error_with_code(code, message)).await.is_ok()
 }
 
+async fn send_error_grant_required<W>(
+    writer: &mut W,
+    req_id: Option<&str>,
+    message: impl Into<String>,
+) -> bool
+where
+    W: AsyncWrite + Unpin,
+{
+    write_reply(writer, req_id, &NodeMessage::error_grant_required(message)).await.is_ok()
+}
+
 /// 目标节点的 Chrome / 远程端口访问策略（从配置快照构建）。
 #[derive(Debug, Clone)]
 pub(crate) struct ChromePolicy {
@@ -576,6 +587,15 @@ impl AuthLimiter {
     }
 
     fn record_failure(&self, ip: IpAddr) {
+        self.record(ip);
+    }
+
+    /// 记录一次请求（不区分成败）；用于需要限制总请求速率而非仅失败速率的入口（如 Enroll）。
+    fn record_request(&self, ip: IpAddr) {
+        self.record(ip);
+    }
+
+    fn record(&self, ip: IpAddr) {
         let now = Instant::now();
         let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = entries.entry(ip).or_default();

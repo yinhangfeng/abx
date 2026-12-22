@@ -31,6 +31,14 @@ pub struct SessionEntry {
     /// 使用的非默认 cookie source；`None` 表示默认 source。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookie_source: Option<String>,
+    /// 是否因 `--session-scope` 推导失败而回退到未隔离的默认 session。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub session_scope_fallback: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "serde skip_serializing_if 要求传入 &bool")]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl SessionEntry {
@@ -53,13 +61,27 @@ impl SessionEntry {
     }
 }
 
+/// 最近一次 `--session-scope` 推导失败并回退默认 session 的记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeFallback {
+    /// 触发回退的 scope 名（`worktree` / `cwd` / `git-root`）。
+    pub scope: String,
+    /// 发生时间（Unix 秒）。
+    pub updated_at: u64,
+}
+
 /// 注册表文件内容。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Registry {
     #[serde(default = "default_version")]
     version: u32,
     #[serde(default)]
     sessions: BTreeMap<String, SessionEntry>,
+    /// 最近一次 scope 推导失败回退默认 session 的标记（顶层，避免影响 watcher 的 session 集合）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_scope_fallback: Option<ScopeFallback>,
 }
 
 fn default_version() -> u32 {
@@ -84,7 +106,7 @@ impl Registry {
     /// 创建空注册表。
     #[must_use]
     pub fn new() -> Self {
-        Self { version: REGISTRY_VERSION, sessions: BTreeMap::new() }
+        Self { version: REGISTRY_VERSION, sessions: BTreeMap::new(), session_scope_fallback: None }
     }
 
     /// 解析注册表 JSON。
@@ -123,6 +145,19 @@ impl Registry {
         cookie_source: Option<&str>,
         now: u64,
     ) {
+        self.set_with_source_meta(name, kind, cookie_sync, cookie_source, false, now);
+    }
+
+    /// 与 [`Self::set_with_source`] 相同，并记录是否因 session-scope 推导失败回退到默认 session。
+    pub fn set_with_source_meta(
+        &mut self,
+        name: &str,
+        kind: SessionKind,
+        cookie_sync: bool,
+        cookie_source: Option<&str>,
+        session_scope_fallback: bool,
+        now: u64,
+    ) {
         self.sessions.insert(
             name.to_string(),
             SessionEntry {
@@ -130,8 +165,26 @@ impl Registry {
                 kind,
                 updated_at: now,
                 cookie_source: cookie_source.map(str::to_string),
+                session_scope_fallback,
             },
         );
+    }
+
+    /// 记录最近一次 scope 推导失败回退（顶层标记）。
+    pub fn mark_scope_fallback(&mut self, scope: &str, now: u64) {
+        self.session_scope_fallback =
+            Some(ScopeFallback { scope: scope.to_string(), updated_at: now });
+    }
+
+    /// 清除顶层 scope 回退标记（下一次成功推导后调用）。
+    pub fn clear_scope_fallback(&mut self) {
+        self.session_scope_fallback = None;
+    }
+
+    /// 读取顶层 scope 回退标记。
+    #[must_use]
+    pub fn scope_fallback(&self) -> Option<&ScopeFallback> {
+        self.session_scope_fallback.as_ref()
     }
 
     /// 删除一条 session 记录。

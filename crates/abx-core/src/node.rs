@@ -214,6 +214,9 @@ pub enum NodeMessage {
     RelayFailed {
         /// 中继流 id。
         stream_id: String,
+        /// 是否因缺少 Chrome 访问 grant（客户端应申请 grant 后重试）；旧对端缺省 `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_required: Option<bool>,
         /// 失败原因。
         message: String,
     },
@@ -311,6 +314,9 @@ pub enum NodeMessage {
         /// 可选的机器可读错误码。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<ErrorCode>,
+        /// 该拒绝是否因缺少 Chrome 访问 grant（客户端应申请 grant 后重试）；旧对端缺省 `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_required: Option<bool>,
         /// 错误信息。
         message: String,
     },
@@ -320,13 +326,23 @@ impl NodeMessage {
     /// 构造一条无结构化错误码的错误消息。
     #[must_use]
     pub fn error(message: impl Into<String>) -> Self {
-        Self::Error { code: None, message: message.into() }
+        Self::Error { code: None, grant_required: None, message: message.into() }
     }
 
     /// 构造一条带结构化错误码的错误消息。
     #[must_use]
     pub fn error_with_code(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self::Error { code: Some(code), message: message.into() }
+        Self::Error { code: Some(code), grant_required: None, message: message.into() }
+    }
+
+    /// 构造一条明确标记“需要 Chrome 访问 grant”的拒绝错误。
+    #[must_use]
+    pub fn error_grant_required(message: impl Into<String>) -> Self {
+        Self::Error {
+            code: Some(ErrorCode::Forbidden),
+            grant_required: Some(true),
+            message: message.into(),
+        }
     }
 }
 
@@ -359,8 +375,11 @@ mod tests {
         assert!(json.contains("\"node_id\":\"mac-1\""), "{json}");
         assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), join);
 
-        let failed =
-            NodeMessage::RelayFailed { stream_id: "s1".to_string(), message: "denied".to_string() };
+        let failed = NodeMessage::RelayFailed {
+            stream_id: "s1".to_string(),
+            grant_required: None,
+            message: "denied".to_string(),
+        };
         let json = serde_json::to_string(&failed).unwrap();
         assert!(json.contains("\"type\":\"relay_failed\""), "{json}");
         assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), failed);

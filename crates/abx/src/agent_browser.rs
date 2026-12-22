@@ -1,8 +1,10 @@
 //! `agent-browser` 二进制解析、子进程调用与 JSON 输出解析。
 
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
@@ -88,7 +90,7 @@ impl AgentBrowser {
     pub fn run_output(&self, args: &[&str]) -> Result<String> {
         let output = Command::new(&self.path)
             .args(args)
-            .stdin(std::process::Stdio::null())
+            .stdin(Stdio::null())
             .output()
             .with_context(|| format!("执行 agent-browser 失败: {}", self.path.display()))?;
         if !output.status.success() {
@@ -101,6 +103,65 @@ impl AgentBrowser {
             ));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// 与 [`Self::run_output`] 相同，但超过 `timeout` 时终止子进程并返回超时错误。
+    ///
+    /// # Errors
+    ///
+    /// 进程无法启动、超时或退出码非 0 时返回错误。
+    pub fn run_output_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<String> {
+        let mut child = Command::new(&self.path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("执行 agent-browser 失败: {}", self.path.display()))?;
+        let stdout_pipe = child.stdout.take().context("读取 agent-browser stdout 失败")?;
+        let stderr_pipe = child.stderr.take().context("读取 agent-browser stderr 失败")?;
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut reader = std::io::BufReader::new(stdout_pipe);
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut reader = std::io::BufReader::new(stderr_pipe);
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait().context("等待 agent-browser 退出失败")? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(anyhow!(
+                    "agent-browser {} 执行超时（{}s）",
+                    args.join(" "),
+                    timeout.as_secs_f64()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr);
+            return Err(anyhow!(
+                "agent-browser {} 退出码 {:?}: {}",
+                args.join(" "),
+                status.code(),
+                truncate(stderr.trim(), 300)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
     }
 
     /// 取 `agent-browser --version` 输出（用于 doctor）。

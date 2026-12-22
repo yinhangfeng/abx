@@ -48,10 +48,33 @@ pub(super) async fn lookup_direct(
     }
 }
 
-/// 错误是否提示需要 Chrome 访问 grant（allowlist 目标）。
+/// 对端返回的结构化拒绝错误：携带明确的 `grant_required` 标记（旧对端为 `None`）。
+#[derive(Debug)]
+struct NodeDenied {
+    message: String,
+    grant_required: Option<bool>,
+}
+
+impl std::fmt::Display for NodeDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NodeDenied {}
+
+/// 错误是否提示需要 Chrome 访问 grant：优先使用协议结构化标记；
+/// 仅当对端是未携带该字段的旧版本时，才回退到错误文案兼容匹配。
 fn grant_required(err: &anyhow::Error) -> bool {
-    let text = format!("{err:#}");
-    text.contains("allowlist") || text.contains("grant")
+    for cause in err.chain() {
+        if let Some(denied) = cause.downcast_ref::<NodeDenied>() {
+            return match denied.grant_required {
+                Some(flag) => flag,
+                None => denied.message.contains("allowlist") || denied.message.contains("grant"),
+            };
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -81,7 +104,12 @@ async fn try_direct(
         let response = read_reply(&mut socket, &req_id).await?.context("直连节点关闭了连接")?;
         match response {
             NodeMessage::ConnectOk => Ok(socket),
-            NodeMessage::Error { message, .. } => Err(anyhow!("直连节点拒绝: {message}")),
+            NodeMessage::Error { message, grant_required, .. } => {
+                Err(anyhow::Error::new(NodeDenied {
+                    message: format!("直连节点拒绝: {message}"),
+                    grant_required,
+                }))
+            }
             other => Err(anyhow!("直连节点返回意外消息: {other:?}")),
         }
     };
@@ -121,7 +149,12 @@ async fn open_relay(
         .context("读取 RelayOpenOk 失败")?;
     match response {
         Some(NodeMessage::RelayOpenOk { .. }) => Ok(socket),
-        Some(NodeMessage::Error { message, .. }) => Err(anyhow!("hub 拒绝中继: {message}")),
+        Some(NodeMessage::Error { message, grant_required, .. }) => {
+            Err(anyhow::Error::new(NodeDenied {
+                message: format!("hub 拒绝中继: {message}"),
+                grant_required,
+            }))
+        }
         Some(other) => Err(anyhow!("hub 返回了意外消息: {other:?}")),
         None => Err(anyhow!("hub 关闭了中继连接")),
     }
@@ -557,4 +590,40 @@ fn spawn_forwarder_thread_inner(
         })
         .map_err(|err| format!("启动转发线程失败: {err}"))?;
     rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "等待本地转发器启动超时".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_required_prefers_structured_flag() {
+        let structured_false = anyhow::Error::new(NodeDenied {
+            message: "目标节点启用 chrome_access=allowlist，缺少 Chrome 访问 grant".to_string(),
+            grant_required: Some(false),
+        });
+        assert!(!grant_required(&structured_false), "结构化标记为 false 时不应按文案误判");
+
+        let structured_true = anyhow::Error::new(NodeDenied {
+            message: "其它错误".to_string(),
+            grant_required: Some(true),
+        });
+        assert!(grant_required(&structured_true));
+
+        let wrapped = structured_true.context("外层上下文");
+        assert!(grant_required(&wrapped), "应在错误链中识别结构化标记");
+
+        let legacy = anyhow::Error::new(NodeDenied {
+            message: "目标节点启用 chrome_access=allowlist，缺少 Chrome 访问 grant".to_string(),
+            grant_required: None,
+        });
+        assert!(grant_required(&legacy), "旧对端缺字段时保留文案回退");
+
+        let legacy_unrelated = anyhow::Error::new(NodeDenied {
+            message: "目标端口不在白名单".to_string(),
+            grant_required: None,
+        });
+        assert!(!grant_required(&legacy_unrelated));
+        assert!(!grant_required(&anyhow!("普通错误")));
+    }
 }

@@ -1,7 +1,7 @@
 //! CLI 行为测试：`--help` / `--version` 契约、`abx sync` 与节点网络的端到端行为。
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead as _, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -576,6 +576,9 @@ fn abw_session_scope_injects_derived_session_and_registers() {
     let registry = read_registry(home.path());
     assert_eq!(registry["sessions"]["abw-worktree-deadbeef1234"]["cookieSync"], true);
     assert_eq!(registry["sessions"]["abw-worktree-deadbeef1234"]["kind"], "managed");
+    assert!(
+        registry["sessions"]["abw-worktree-deadbeef1234"].get("sessionScopeFallback").is_none()
+    );
 
     // 环境变量 ABX_SESSION_SCOPE=cwd
     let out = abw(home.path())
@@ -789,6 +792,32 @@ fn abw_session_scope_invalid_or_missing_env_exits_2() {
 
 #[cfg(unix)]
 #[test]
+fn abw_session_scope_accepts_dotted_and_mixed_case_session_id() {
+    let home = tempfile::tempdir().unwrap();
+    write_node_config(home.path(), "sink");
+    let fake = home.path().join("fake-agent-browser");
+    write_scope_fake_browser(&fake);
+    create_sidecar(
+        &home.path().join(".agentcookie/cookies-plain.db"),
+        &[(".example.com", "sid", "abc", 1)],
+    );
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .env("FAKE_SESSION_OUTPUT", "Abw.Worktree-01")
+        .args(["--session-scope", "worktree", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let argv = read_argv(home.path());
+    assert!(argv.windows(2).any(|w| w == ["--session", "Abw.Worktree-01"]), "{argv:?}");
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["Abw.Worktree-01"]["kind"], "managed");
+    assert!(registry["sessions"]["Abw.Worktree-01"].get("sessionScopeFallback").is_none());
+}
+
+#[cfg(unix)]
+#[test]
 fn abw_session_scope_derivation_failure_falls_back_to_default_session() {
     let home = tempfile::tempdir().unwrap();
     write_node_config(home.path(), "sink");
@@ -816,6 +845,11 @@ fn abw_session_scope_derivation_failure_falls_back_to_default_session() {
     assert!(stderr.contains("无法生成 git-root session id"), "stderr: {stderr}");
     assert!(stderr.contains("回退到默认 session"), "stderr: {stderr}");
     assert!(stderr.contains("未做隔离"), "stderr: {stderr}");
+    let registry = read_registry(home.path());
+    assert_eq!(
+        registry["sessionScopeFallback"]["scope"], "git-root",
+        "回退到默认 session 时注册表应记录 sessionScopeFallback: {registry}"
+    );
     assert_eq!(
         read_session_argv(home.path()),
         vec!["session", "id", "--scope", "git-root", "--prefix", "abw-git-root"]
@@ -2033,6 +2067,7 @@ fn abw_source_role_exports_local_chrome_cookies_without_sidecar() {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 #[test]
 fn abw_cookie_source_local_and_local_node_id_resolve_to_local_chrome() {
     let home = tempfile::tempdir().unwrap();
@@ -2129,6 +2164,23 @@ fn abw_cookie_source_local_and_local_node_id_resolve_to_local_chrome() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(read_argv(home.path()), vec!["--session", "env-off", "open"]);
     assert_eq!(read_registry(home.path())["sessions"]["env-off"]["cookieSync"], false);
+
+    // ABX_NO_COOKIE_SYNC=1 与 --strict-cookie-sync 互斥（退出码 2），不能静默降级为 Sink。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake_browser)
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .env("ABX_NO_COOKIE_SYNC", "1")
+        .args(["--strict-cookie-sync", "--session", "env-strict", "open"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("不能同时使用"), "stderr: {stderr}");
+    assert!(
+        !home.path().join("argv.txt").exists()
+            || !read_argv(home.path()).contains(&"env-strict".to_string())
+    );
 }
 
 #[cfg(unix)]
@@ -2375,6 +2427,29 @@ fn wait_port_open(addr: std::net::SocketAddr, timeout: Duration, what: &str) {
 }
 
 #[cfg(unix)]
+fn hub_lookup_online(addr: &str, token: &str, node_id: &str) -> bool {
+    let Ok(mut stream) = TcpStream::connect(addr) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let req = format!(
+        "{{\"type\":\"lookup\",\"token\":\"{token}\",\"node_id\":\"{node_id}\",\"req_id\":\"probe\"}}\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut reader = std::io::BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        return false;
+    };
+    value["type"] == "lookup_ok" && value["online"] == true
+}
+
+#[cfg(unix)]
 #[expect(clippy::unwrap_used, reason = "端到端测试：准备/读取失败即 panic")]
 fn start_echo_server() -> (u16, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2467,8 +2542,12 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
             .unwrap(),
     );
     wait_port_open(node_addr.parse().unwrap(), Duration::from_secs(3), "node 监听");
-    // node 在监听后立即向 hub 注册；留出注册往返时间。
-    std::thread::sleep(Duration::from_millis(500));
+    // node 在监听后立即向 hub 注册；轮询 hub Lookup 直到注册往返完成（避免固定 sleep 的 flaky）。
+    wait_for(
+        || hub_lookup_online(&hub_addr, "secret", "mac-1"),
+        Duration::from_secs(6),
+        "node 注册到 hub",
+    );
 
     // abw nodes 查询 hub 上可连接的节点 Chrome（只用 abw 自身的 node_key 派生身份）。
     let out = abw(home.path()).args(["nodes", "--json"]).output().unwrap();
@@ -2847,4 +2926,49 @@ fn hub_cli_lists_and_approves_registered_nodes() {
     let nodes = abx(home.path()).args(["hub", "nodes"]).output().unwrap();
     let text = String::from_utf8_lossy(&nodes.stdout);
     assert!(text.contains("revoked"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn abx_node_hub_list_migrates_legacy_hub_config() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join(".config/abx");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[node]\nid = \"hub-list\"\nlisten = \"127.0.0.1:7940\"\nnetwork_token = \"hub-secret\"\n",
+    )
+    .unwrap();
+    let out = abx(home.path()).args(["node", "hub", "list"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("hub-list"), "list 应展示 self-uplink: {stdout}");
+    let text = fs::read_to_string(&cfg_path).unwrap();
+    assert!(text.contains("role = \"hub\""), "旧 hub 配置应完成迁移: {text}");
+    assert!(text.contains("node_key"), "迁移应补齐 node_key: {text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_nodes_rejects_concrete_non_loopback_hub_listen() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join(".config/abx");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[node]\nrole = \"hub\"\nid = \"hub-x\"\nlisten = \"203.0.113.10:7940\"\nnetwork_token = \"t\"\nnode_key = \"{}\"\n",
+            "d".repeat(64)
+        ),
+    )
+    .unwrap();
+    let out = abw(home.path()).args(["nodes", "--json"]).output().unwrap();
+    assert!(!out.status.success(), "非回环 listen 应失败");
+    let combined =
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        combined.contains("非回环") || combined.contains("回环"),
+        "输出应提示非回环监听: {combined}"
+    );
 }

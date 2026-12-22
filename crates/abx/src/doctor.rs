@@ -408,6 +408,13 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
         );
         return;
     }
+    if is_hub_role && !has_root_token {
+        report.push(
+            "node",
+            CheckStatus::Warn,
+            "hub 缺少 network_token（请执行 `abx init --as hub` 生成；hub 控制面鉴权与 self-uplink 都需要它）",
+        );
+    }
     if node.hubs.is_empty() && !hub_service_installed && !is_hub_role {
         report.push(
             "node",
@@ -486,6 +493,41 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
             node.chrome_access.as_str(),
         ),
     );
+    if is_hub_role && !node.hubs.is_empty() {
+        report.push(
+            "node",
+            CheckStatus::Warn,
+            format!(
+                "hub 角色会忽略已配置的 {} 个上游 [[node.hubs]] 条目（hub 客户端只使用自身 self-uplink）",
+                node.hubs.len()
+            ),
+        );
+    }
+    if node.cookie_sync == CookieSyncMode::Off {
+        let send_cookie = node.peers.iter().filter(|peer| peer.enabled && peer.send_cookie).count();
+        if send_cookie > 0 {
+            report.push(
+                "node",
+                CheckStatus::Warn,
+                format!(
+                    "cookie_sync = \"off\" 但 {send_cookie} 个 peer 开启了 send_cookie：出站 cookie 推送不会发生"
+                ),
+            );
+        }
+    }
+    if node.chrome_access == abx_core::config::ChromeAccessMode::All {
+        let allow_chrome =
+            node.peers.iter().filter(|peer| peer.enabled && peer.allow_chrome).count();
+        if allow_chrome > 0 {
+            report.push(
+                "node",
+                CheckStatus::Warn,
+                format!(
+                    "chrome_access = \"all\" 时 {allow_chrome} 个 peer 的 allow_chrome 授权不生效（所有已批准节点均可访问；如需白名单请设为 allowlist）"
+                ),
+            );
+        }
+    }
 }
 
 fn check_skill(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
@@ -816,5 +858,45 @@ mod tests {
         let report = run_doctor_with(&loaded, None, &sys);
         let node = report.checks.iter().find(|c| c.name == "node").unwrap();
         assert_eq!(node.status, CheckStatus::Ok, "{}", node.detail);
+    }
+
+    #[test]
+    fn doctor_node_warns_for_mismatched_role_and_peer_combinations() {
+        let home = tempfile::tempdir().unwrap();
+        let mut loaded = loaded(home.path());
+        loaded.config.node = Config::parse(
+            "[node]\nrole = \"hub\"\nid = \"hub-a\"\nlisten = \"127.0.0.1:7940\"\nnode_key = \"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"\ncookie_sync = \"off\"\nchrome_access = \"all\"\n\n[[node.hubs]]\nname = \"up\"\naddress = \"127.0.0.1:7941\"\nnetwork_token = \"t\"\n\n[[node.peers]]\nname = \"leaf\"\nhub = \"hub-a\"\nnode_id = \"leaf\"\nenabled = true\nsend_cookie = true\nallow_chrome = true\n",
+        )
+        .unwrap()
+        .node;
+        let sys = FakeSys {
+            files: RefCell::new(BTreeMap::new()),
+            outputs: RefCell::new(BTreeMap::new()),
+            is_macos: false,
+        };
+        let mut report = DoctorReport { checks: Vec::new() };
+        check_node(&loaded, &sys, &mut report);
+        let details: Vec<&str> = report.checks.iter().map(|c| c.detail.as_str()).collect();
+        assert!(
+            details.iter().any(|d| d.contains("缺少 network_token")),
+            "应告警 hub 缺少 token: {details:?}"
+        );
+        assert!(
+            details.iter().any(|d| d.contains("忽略已配置的 1 个上游")),
+            "应告警 hub 角色忽略 [[node.hubs]]: {details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("cookie_sync = \"off\"") && d.contains("send_cookie")),
+            "应告警 off + send_cookie: {details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("chrome_access = \"all\"") && d.contains("allow_chrome")),
+            "应告警 all + allow_chrome: {details:?}"
+        );
+        assert!(report.checks.iter().any(|c| c.status == CheckStatus::Warn));
     }
 }

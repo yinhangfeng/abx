@@ -128,6 +128,14 @@ pub fn resolve_uplinks(node: &NodeConfig) -> Result<Vec<ClientUplink>, String> {
         }]);
     }
     if node.hubs.is_empty() {
+        // 混合形态（无 role、无 hubs、有 token 且已有 node_key）无法区分“旧 hub”与
+        // “尚未添加 hub 的普通 node”，客户端迁移不自动改写；给出明确诊断提示。
+        if node.role.is_none() && !node.network_token.trim().is_empty() {
+            return Err(
+                "尚未配置 hub：普通 node 请执行 `abx node hub add <name> <host:port>`；若本机是旧版 hub 配置，请重启一次 `abx hub` 或添加 `role = \"hub\"` 完成迁移"
+                    .to_string(),
+            );
+        }
         return Err(
             "尚未配置 hub（先执行 `abx node hub add <name> <host:port>` 并完成审批）".to_string()
         );
@@ -251,5 +259,31 @@ mod tests {
         };
         let err = resolve_uplinks(&node).unwrap_err();
         assert!(err.contains("node_key"), "{err}");
+    }
+
+    #[test]
+    fn illegal_hub_id_falls_back_to_hub_name_consistently() {
+        let mut node = hub_node(Some(ROOT_KEY));
+        node.id = Some("bad/id".to_string());
+        assert_eq!(hub_uplink_name(&node), "hub");
+        assert_eq!(hub_self_key(&node).unwrap(), derive_hub_node_key(ROOT_KEY, "hub"));
+        let uplinks = resolve_uplinks(&node).unwrap();
+        assert_eq!(uplinks[0].name, "hub");
+        assert_eq!(uplinks[0].node_key, derive_hub_node_key(ROOT_KEY, "hub"));
+    }
+
+    #[test]
+    fn mixed_hub_shape_reports_migration_hint() {
+        let node = NodeConfig {
+            role: None,
+            id: Some("hub-a".to_string()),
+            node_key: Some(ROOT_KEY.to_string()),
+            network_token: "hub-token".to_string(),
+            listen: "127.0.0.1:7940".to_string(),
+            ..NodeConfig::default()
+        };
+        let err = resolve_uplinks(&node).unwrap_err();
+        assert!(err.contains("旧版 hub 配置"), "{err}");
+        assert!(err.contains("普通 node"), "{err}");
     }
 }
