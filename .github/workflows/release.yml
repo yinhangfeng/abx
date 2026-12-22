@@ -23,12 +23,6 @@ jobs:
           - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             platform: linux-arm64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            platform: darwin-arm64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            platform: darwin-x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -61,9 +55,39 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  build-macos:
+    name: build (macOS x64 + arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+      - name: Package binaries
+        run: |
+          set -euo pipefail
+          for item in "x86_64-apple-darwin:darwin-x64" "aarch64-apple-darwin:darwin-arm64"; do
+            target="${item%%:*}"
+            platform="${item##*:}"
+            mkdir -p "dist/$platform"
+            cp "target/$target/release/abx" "target/$target/release/abw" "dist/$platform/"
+            archive="dist/abx-${{ github.ref_name }}-$platform.tar.gz"
+            tar -C "dist/$platform" -czf "$archive" abx abw
+            shasum -a 256 "$archive" > "$archive.sha256"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-macos
+          path: dist/
+          if-no-files-found: error
+
   publish-crates:
     name: crates.io
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -87,7 +111,7 @@ jobs:
 
   publish:
     name: github release + npm
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
