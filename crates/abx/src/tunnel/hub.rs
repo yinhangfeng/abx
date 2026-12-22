@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +21,7 @@ use super::{
     HEARTBEAT_TIMEOUT, MAX_CONNECTIONS, RELAY_JOIN_TIMEOUT, authenticate, bridge_or_log,
     configure_tcp_keepalive, connect_local, current_access_policy, log, port_allowed,
     random_stream_id, read_envelope, read_message, send_error, send_error_code, shutdown_signal,
-    try_acquire_permit, validate_advertise, write_message, write_reply,
+    token_matches, try_acquire_permit, validate_advertise, write_message, write_reply,
 };
 
 struct NodeEntry {
@@ -50,6 +50,8 @@ const ENROLL_BLOCK: Duration = Duration::from_secs(60);
 struct HubState {
     hub_id: String,
     token: String,
+    /// hub 自身作为客户端时的派生身份密钥摘要（校验 loopback `source_node = "hub"`）。
+    hub_key_hash: String,
     self_direct: Option<String>,
     allowed_ports: Vec<u16>,
     nodes: Mutex<HashMap<String, NodeEntry>>,
@@ -67,9 +69,14 @@ struct HubState {
 }
 
 impl HubState {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hub 运行时状态字段集中初始化，拆分 builder 反而增加噪音"
+    )]
     fn new(
         hub_id: String,
         token: String,
+        hub_key_hash: String,
         self_direct: Option<String>,
         allowed_ports: Vec<u16>,
         nodes_path: PathBuf,
@@ -79,6 +86,7 @@ impl HubState {
         Self {
             hub_id,
             token,
+            hub_key_hash,
             self_direct,
             allowed_ports,
             nodes: Mutex::new(HashMap::new()),
@@ -142,6 +150,7 @@ pub async fn run_hub(
     listen: SocketAddr,
     hub_id: String,
     token: String,
+    hub_key_hash: String,
     self_advertise: Option<String>,
     allowed_ports: Vec<u16>,
     nodes_path: PathBuf,
@@ -150,6 +159,9 @@ pub async fn run_hub(
 ) -> Result<()> {
     if token.trim().is_empty() {
         return Err(anyhow!("节点网络尚未初始化 token，请先执行 `abx init --as hub`"));
+    }
+    if hub_key_hash.trim().is_empty() {
+        return Err(anyhow!("hub 身份密钥摘要不能为空，请重新启动新版 `abx hub` 完成配置迁移"));
     }
     if let Some(addr) = self_advertise.as_deref().filter(|s| !s.trim().is_empty()) {
         validate_advertise(addr)?;
@@ -166,6 +178,7 @@ pub async fn run_hub(
         listener,
         hub_id,
         token,
+        hub_key_hash,
         self_advertise,
         allowed_ports,
         nodes_path,
@@ -186,6 +199,7 @@ pub(super) async fn serve_hub_with_registry<F>(
     listener: TcpListener,
     hub_id: String,
     token: String,
+    hub_key_hash: String,
     self_direct: Option<String>,
     allowed_ports: Vec<u16>,
     nodes_path: PathBuf,
@@ -199,6 +213,7 @@ where
         listener,
         hub_id,
         token,
+        hub_key_hash,
         self_direct,
         allowed_ports,
         nodes_path,
@@ -217,6 +232,7 @@ async fn serve_hub_inner<F>(
     listener: TcpListener,
     hub_id: String,
     token: String,
+    hub_key_hash: String,
     self_direct: Option<String>,
     allowed_ports: Vec<u16>,
     nodes_path: PathBuf,
@@ -238,6 +254,7 @@ where
     let state = Arc::new(HubState::new(
         hub_id,
         token,
+        hub_key_hash,
         self_direct,
         allowed_ports,
         nodes_path,
@@ -724,6 +741,26 @@ struct VerifiedSource {
     key_hash: String,
 }
 
+/// 校验 `source_node = "hub"` 的本机来源：必须来自回环地址，且携带与 hub 自身派生身份
+/// 一致的 `node_key`。返回的错误码用于直接回包（`Forbidden` / `InvalidIdentity`）。
+fn check_hub_source_identity(
+    peer_ip: IpAddr,
+    node_key: &str,
+    expected_key_hash: &str,
+) -> Result<(), (ErrorCode, &'static str)> {
+    if !peer_ip.is_loopback() {
+        return Err((ErrorCode::Forbidden, "hub 本机身份仅允许来自回环地址"));
+    }
+    let key = node_key.trim();
+    if key.is_empty()
+        || expected_key_hash.is_empty()
+        || !token_matches(expected_key_hash, &enroll::key_hash(key))
+    {
+        return Err((ErrorCode::InvalidIdentity, "hub 本机身份密钥校验失败"));
+    }
+    Ok(())
+}
+
 async fn verify_source_identity(
     state: &HubState,
     socket: &mut TcpStream,
@@ -733,14 +770,16 @@ async fn verify_source_identity(
     node_key: &str,
 ) -> Option<VerifiedSource> {
     if source_node == "hub" {
-        if peer.ip().is_loopback() {
-            // hub 本机来源没有 `[node].node_key`，以空摘要标记 loopback 特判。
-            return Some(VerifiedSource { node_id: "hub".to_string(), key_hash: String::new() });
-        }
-        let _ =
-            send_error_code(socket, req_id, ErrorCode::Forbidden, "hub 本机身份仅允许来自回环地址")
-                .await;
-        return None;
+        return match check_hub_source_identity(peer.ip(), node_key, &state.hub_key_hash) {
+            Ok(()) => Some(VerifiedSource {
+                node_id: "hub".to_string(),
+                key_hash: state.hub_key_hash.clone(),
+            }),
+            Err((code, message)) => {
+                let _ = send_error_code(socket, req_id, code, message).await;
+                None
+            }
+        };
     }
     if let Err(err) = enroll::validate_node_id(source_node) {
         let _ = send_error_code(socket, req_id, ErrorCode::InvalidIdentity, err.to_string()).await;
@@ -1302,6 +1341,7 @@ mod tests {
         let state = HubState::new(
             "hub".to_string(),
             "tok".to_string(),
+            enroll::key_hash("hub-identity-key"),
             None,
             Vec::new(),
             PathBuf::from("nodes.json"),
@@ -1332,5 +1372,26 @@ mod tests {
         assert!(pending.contains_key("fresh"));
         drop(pending);
         assert!(expired_rx.await.is_err(), "过期条目的等待方应收到取消");
+    }
+
+    #[test]
+    fn hub_source_identity_requires_loopback_and_nonempty_matching_key() {
+        let key = "derived-hub-key";
+        let expected = enroll::key_hash(key);
+        assert!(check_hub_source_identity("127.0.0.1".parse().unwrap(), key, &expected).is_ok());
+        assert!(check_hub_source_identity("::1".parse().unwrap(), key, &expected).is_ok());
+
+        let err =
+            check_hub_source_identity("10.0.0.8".parse().unwrap(), key, &expected).unwrap_err();
+        assert_eq!(err.0, ErrorCode::Forbidden);
+
+        let err =
+            check_hub_source_identity("127.0.0.1".parse().unwrap(), "", &expected).unwrap_err();
+        assert_eq!(err.0, ErrorCode::InvalidIdentity);
+        let err = check_hub_source_identity("127.0.0.1".parse().unwrap(), "wrong", &expected)
+            .unwrap_err();
+        assert_eq!(err.0, ErrorCode::InvalidIdentity);
+        let err = check_hub_source_identity("127.0.0.1".parse().unwrap(), key, "").unwrap_err();
+        assert_eq!(err.0, ErrorCode::InvalidIdentity);
     }
 }

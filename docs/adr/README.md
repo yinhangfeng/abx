@@ -22,3 +22,4 @@
 | [0016](0016-native-cookie-sync.md) | 移除 agentcookie 远程同步，改由 abx 节点网络原生传输 cookie | 已接受 |
 | [0017](0017-trusted-node-network.md) | 节点网络信任模型（审批即信任） | 已接受（资源授权部分由 0018 补充） |
 | [0018](0018-unified-node-peers-and-chrome-access.md) | 统一 `[[node.peers]]` 资源授权与 Chrome 入站 allowlist | 已接受 |
+| [0019](0019-hub-as-first-class-node.md) | hub 作为一等 node（统一客户端身份与 self-uplink） | 已接受 |

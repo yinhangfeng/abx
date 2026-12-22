@@ -399,6 +399,14 @@ fn cmd_hub(
     if let Some(action) = action {
         return cmd_hub_action(&loaded, action);
     }
+    // 旧版 hub 配置没有 role / node_key：启动前补齐并保留 id、listen、token 与 peers。
+    if let Err(err) = abx::config::ensure_hub_startup(&loaded.paths.config_path) {
+        return report_error(false, &err);
+    }
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
     let node_id = match require_flag_or_config(
         "abx hub",
         id,
@@ -414,6 +422,13 @@ fn cmd_hub(
         eprintln!("abx hub: 尚未初始化节点网络 token，请先执行 `abx init --as hub`");
         return ExitCode::from(2);
     }
+    let hub_key_hash = match abx::node_client::hub_self_key_hash(&loaded.config.node) {
+        Ok(hash) => hash,
+        Err(err) => {
+            eprintln!("abx hub: {err}");
+            return ExitCode::from(2);
+        }
+    };
     let advertise =
         advertise.or_else(|| loaded.config.node.advertise.clone()).filter(|v| !v.trim().is_empty());
     let listen_hp = match parse_host_port(&listen_text) {
@@ -437,6 +452,7 @@ fn cmd_hub(
             addr,
             node_id,
             token,
+            hub_key_hash,
             advertise,
             allowed_ports,
             nodes_path,
@@ -737,21 +753,67 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
     let sys = abx::system::RealSystem;
     match action {
         NodeHubAction::List { json } => {
+            let is_hub = loaded.config.node.role == Some(abx_core::config::NodeRole::Hub);
+            let uplinks = if is_hub {
+                match abx::node_client::resolve_uplinks(&loaded.config.node) {
+                    Ok(uplinks) => Some(uplinks),
+                    Err(err) => {
+                        eprintln!("abx node hub list: {err}");
+                        return ExitCode::from(2);
+                    }
+                }
+            } else {
+                None
+            };
             if json {
-                let envelope = serde_json::json!({
-                    "ok": true,
-                    "data": {
-                        "id": loaded.config.node.id,
-                        "hubs": loaded.config.node.hubs.iter().map(|hub| {
+                let hubs: Vec<serde_json::Value> = match &uplinks {
+                    Some(uplinks) => uplinks
+                        .iter()
+                        .map(|uplink| {
+                            serde_json::json!({
+                                "name": uplink.name,
+                                "address": uplink.address,
+                                "hasToken": !uplink.token.trim().is_empty(),
+                                "self": true,
+                            })
+                        })
+                        .collect(),
+                    None => loaded
+                        .config
+                        .node
+                        .hubs
+                        .iter()
+                        .map(|hub| {
                             serde_json::json!({
                                 "name": hub.name,
                                 "address": hub.address,
                                 "hasToken": !hub.network_token.trim().is_empty(),
                             })
-                        }).collect::<Vec<_>>(),
+                        })
+                        .collect(),
+                };
+                let envelope = serde_json::json!({
+                    "ok": true,
+                    "data": {
+                        "role": loaded.config.node.role.map(abx_core::config::NodeRole::as_str),
+                        "id": loaded.config.node.id,
+                        "hubs": hubs,
                     }
                 });
                 println!("{envelope}");
+            } else if let Some(uplinks) = &uplinks {
+                println!(
+                    "本机角色为 hub：客户端使用自身 self-uplink（source_node=hub，无需添加上游 hub）"
+                );
+                println!("NAME             ADDRESS                  TOKEN");
+                for uplink in uplinks {
+                    println!(
+                        "{:<16} {:<24} {}",
+                        uplink.name,
+                        uplink.address,
+                        if uplink.token.trim().is_empty() { "未配置" } else { "已配置" },
+                    );
+                }
             } else if loaded.config.node.hubs.is_empty() {
                 println!("尚未配置 hub。执行 `abx node hub add <name> <host:port>` 添加。");
             } else {
@@ -768,6 +830,12 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
             ExitCode::SUCCESS
         }
         NodeHubAction::Add { name, address } => {
+            if loaded.config.node.role == Some(abx_core::config::NodeRole::Hub) {
+                eprintln!(
+                    "abx node hub add: 本机角色为 hub，客户端使用自身 self-uplink，无需添加其他 hub"
+                );
+                return ExitCode::from(2);
+            }
             let name = name.trim().to_string();
             if let Err(err) = abx::templates::validate_hub_name(&name) {
                 eprintln!("abx node hub add: {err}");
@@ -829,6 +897,12 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
             ExitCode::SUCCESS
         }
         NodeHubAction::Remove { name } => {
+            if loaded.config.node.role == Some(abx_core::config::NodeRole::Hub) {
+                eprintln!(
+                    "abx node hub remove: 本机角色为 hub，客户端使用自身 self-uplink，无需移除上游 hub"
+                );
+                return ExitCode::from(2);
+            }
             let name = name.trim().to_string();
             if !loaded.config.node.hubs.iter().any(|hub| hub.name == name) {
                 eprintln!("abx node hub remove: 不存在 hub `{name}`");
@@ -1164,17 +1238,16 @@ fn cmd_node_chrome_access(mode: Option<&str>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// 从多 hub 配置中选择一个 hub：`--hub` 可传名称或地址；仅一个 hub 时可省略。
-fn select_hub<'a>(
+/// 从统一客户端上传路由中选择一个：`--hub` 可传名称或地址；仅一个路由时可省略。
+fn select_uplink<'a>(
     scope: &str,
-    config: &'a abx_core::config::NodeConfig,
+    uplinks: &'a [abx::node_client::ClientUplink],
     selector: Option<&str>,
-) -> Result<&'a abx_core::config::NodeHub, ExitCode> {
+) -> Result<&'a abx::node_client::ClientUplink, ExitCode> {
     if let Some(selector) = selector.map(str::trim).filter(|v| !v.is_empty()) {
-        return config
-            .hubs
+        return uplinks
             .iter()
-            .find(|hub| hub.name == selector || hub.address == selector)
+            .find(|uplink| uplink.name == selector || uplink.address == selector)
             .ok_or_else(|| {
                 eprintln!(
                     "{scope}: 未找到名为或地址为 `{selector}` 的 hub（运行 abx node hub list 查看）"
@@ -1182,14 +1255,14 @@ fn select_hub<'a>(
                 ExitCode::from(2)
             });
     }
-    match config.hubs.as_slice() {
+    match uplinks {
         [] => {
             eprintln!("{scope}: 尚未配置 hub，请先执行 `abx node hub add <name> <host:port>`");
             Err(ExitCode::from(2))
         }
         [only] => Ok(only),
         many => {
-            let names: Vec<&str> = many.iter().map(|hub| hub.name.as_str()).collect();
+            let names: Vec<&str> = many.iter().map(|uplink| uplink.name.as_str()).collect();
             eprintln!(
                 "{scope}: 配置了多个 hub（{}），请用 --hub <名称> 指定其中一个",
                 names.join(", ")
@@ -1211,7 +1284,7 @@ fn cmd_connect(
         eprintln!("abx connect: --node 不能为空");
         return ExitCode::from(2);
     }
-    let loaded = match abx::config::load() {
+    let loaded = match abx::config::load_for_node_client() {
         Ok(loaded) => loaded,
         Err(err) => return report_error(false, &err),
     };
@@ -1228,30 +1301,26 @@ fn cmd_connect(
             return ExitCode::from(2);
         }
     };
-    let selected_hub = match select_hub("abx connect", &loaded.config.node, hub.as_deref()) {
-        Ok(hub) => hub,
+    let uplinks = match abx::node_client::resolve_uplinks(&loaded.config.node) {
+        Ok(uplinks) => uplinks,
+        Err(err) => {
+            eprintln!("abx connect: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let selected = match select_uplink("abx connect", &uplinks, hub.as_deref()) {
+        Ok(uplink) => uplink.clone(),
         Err(code) => return code,
     };
-    let hub_text = selected_hub.address.clone();
-    let token = selected_hub.network_token.trim().to_string();
-    let hub_name = selected_hub.name.clone();
-    if token.is_empty() {
-        eprintln!("abx connect: hub `{}` 尚未获批（等待 hub 审批并获取 token）", selected_hub.name);
+    if selected.token.trim().is_empty() {
+        eprintln!("abx connect: hub `{}` 尚未获批（等待 hub 审批并获取 token）", selected.name);
         return ExitCode::from(2);
     }
-    let Some(source_node) =
-        loaded.config.node.id.as_deref().map(str::trim).filter(|value| !value.is_empty())
-    else {
-        eprintln!("abx connect: 配置缺少 [node].id，无法作为发起节点申请 Chrome 授权");
-        return ExitCode::from(2);
-    };
-    let Some(root_key) =
-        loaded.config.node.node_key.as_deref().map(str::trim).filter(|value| !value.is_empty())
-    else {
-        eprintln!("abx connect: 配置缺少 [node].node_key，请先执行 `abx init`");
-        return ExitCode::from(2);
-    };
-    let node_key = abx::tunnel::enroll::derive_hub_node_key(root_key, &hub_name);
+    let hub_text = selected.address;
+    let token = selected.token;
+    let hub_name = selected.name;
+    let source_node = selected.source_node;
+    let node_key = selected.node_key;
     let runtime = match runtime_or_exit("abx connect") {
         Ok(runtime) => runtime,
         Err(code) => return code,
@@ -1269,7 +1338,7 @@ fn cmd_connect(
             listener,
             hub_addr,
             token,
-            source_node.to_string(),
+            source_node,
             node_key,
             node,
             remote_port,
@@ -1604,7 +1673,7 @@ fn cmd_status(json: bool) -> ExitCode {
             );
         }
         println!(
-            "node: id={} listen={} hubs={} peers={} token={} node_key={} cookie_sync={} chrome_access={}",
+            "node: id={} listen={} hubs={} peers={} token={} node_key={} cookie_sync={} chrome_access={} role={}",
             report.node.id.as_deref().unwrap_or("-"),
             report.node.listen,
             report.node.hubs.len(),
@@ -1613,6 +1682,7 @@ fn cmd_status(json: bool) -> ExitCode {
             if report.node.has_node_key { "已配置" } else { "未配置" },
             report.node.cookie_sync.as_str(),
             report.node.chrome_access.as_str(),
+            report.node.role.map_or("-", abx_core::config::NodeRole::as_str),
         );
         for hub in &report.node.hubs {
             println!(

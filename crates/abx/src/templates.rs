@@ -66,12 +66,14 @@ port = 9222\n\
 max = 3000\n\
 \n\
 [node]\n\
+# 本机角色：hub（同时是完整节点，可访问其他节点）或 node；旧配置缺省时按形态自动迁移\n\
+# role = \"node\"\n\
 # 节点 id（abx hub / abx node / abw --node 使用；可用 ABX_NODE_ID 覆盖）\n\
 # id = \"mac-1\"\n\
 listen = \"{listen}\"\n\
 # 注册给 hub 的直连地址（留空则由 hub 使用来源 IP + listen 端口）\n\
 # advertise = \"192.168.1.10:7940\"\n\
-# 节点身份根密钥（abx init 自动生成；每个 hub 独立派生申请密钥）\n\
+# 节点身份根密钥（hub/node 都由 abx init 自动生成；每个上游或自身身份独立派生密钥）\n\
 # node_key = \"自动生成\"\n\
 # hub 角色的网络共享 token（node 角色使用各 [[node.hubs]] 条目自己的 token）\n\
 network_token = \"\"\n\
@@ -106,6 +108,9 @@ chrome_access = \"all\"\n\
 #[must_use]
 pub fn merge_node_config(existing: &str, node: &NodeConfig) -> String {
     let mut section = String::from("[node]\n");
+    if let Some(role) = node.role {
+        let _ = writeln!(section, "role = {}", toml_string(role.as_str()));
+    }
     if let Some(id) = node.id.as_deref().filter(|v| !v.trim().is_empty()) {
         let _ = writeln!(section, "id = {}", toml_string(id));
     }

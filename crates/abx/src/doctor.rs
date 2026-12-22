@@ -373,11 +373,16 @@ fn check_linux_units(loaded: &LoadedConfig, sys: &dyn System, report: &mut Docto
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "节点诊断集中汇总角色、凭据、路由、资源授权与 hub 客户端状态"
+)]
 fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
     let node = &loaded.config.node;
     let has_id = node.id.as_deref().is_some_and(|v| !v.trim().is_empty());
     let has_node_key = node.node_key.as_deref().is_some_and(|v| !v.trim().is_empty());
     let has_root_token = !node.network_token.trim().is_empty();
+    let is_hub_role = node.role == Some(abx_core::config::NodeRole::Hub);
     let hub_service_installed = if sys.is_macos() {
         sys.exists(&loaded.paths.home.join("Library/LaunchAgents").join(LAUNCH_AGENT_HUB_FILE))
     } else {
@@ -395,7 +400,15 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
         );
         return;
     }
-    if node.hubs.is_empty() && !hub_service_installed {
+    if is_hub_role && !has_node_key {
+        report.push(
+            "node",
+            CheckStatus::Warn,
+            "hub 缺少 node_key（重启新版 abx hub 或执行 `abx init --as hub` 自动补齐，旧审批与 token 保留）",
+        );
+        return;
+    }
+    if node.hubs.is_empty() && !hub_service_installed && !is_hub_role {
         report.push(
             "node",
             CheckStatus::Warn,
@@ -408,7 +421,15 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
         return;
     }
     let hubs_summary = if node.hubs.is_empty() {
-        "-（hub 自身或尚未添加 hub）".to_string()
+        if is_hub_role {
+            format!(
+                "self@{}（hub 本机客户端身份）",
+                crate::node_client::loopback_listen_address(&node.listen)
+                    .unwrap_or_else(|_| node.listen.clone())
+            )
+        } else {
+            "-（尚未添加 hub）".to_string()
+        }
     } else {
         node.hubs
             .iter()
@@ -454,7 +475,8 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
         "node",
         CheckStatus::Ok,
         format!(
-            "id={} listen={} hubs=[{}] peers=[{}] node_key={} cookie_sync={} chrome_access={}",
+            "role={} id={} listen={} hubs=[{}] peers=[{}] node_key={} cookie_sync={} chrome_access={}",
+            node.role.map_or("-", abx_core::config::NodeRole::as_str),
             node.id.as_deref().unwrap_or("-"),
             node.listen,
             hubs_summary,

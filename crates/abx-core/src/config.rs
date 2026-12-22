@@ -194,10 +194,64 @@ impl<'de> Deserialize<'de> for ChromeAccessMode {
     }
 }
 
+/// 本机在节点网络中的角色（`hub` 同时是完整节点，具备独立客户端身份）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeRole {
+    /// hub：监听节点网络并可作为客户端访问其他节点。
+    Hub,
+    /// 普通 node：通过一个或多个上游 hub 入网。
+    Node,
+}
+
+impl NodeRole {
+    /// 解析字符串形式。
+    ///
+    /// # Errors
+    ///
+    /// 非 `hub` / `node` 时返回错误文本。
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hub" => Ok(Self::Hub),
+            "node" => Ok(Self::Node),
+            other => Err(format!("无效的节点角色 `{other}`（可选：hub、node）")),
+        }
+    }
+
+    /// 稳定的配置字符串。
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hub => "hub",
+            Self::Node => "node",
+        }
+    }
+}
+
+impl Serialize for NodeRole {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeRole {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// `[node]` 配置节：节点身份、监听地址与 hub 加入信息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeConfig {
+    /// 本机角色（`hub` / `node`）；旧配置缺省时由迁移逻辑按形态推断。
+    pub role: Option<NodeRole>,
     /// 本节点 id（`abx node` / `abx hub` 未通过 CLI 指定时使用）。
     pub id: Option<String>,
     /// 本节点监听地址（同时用于直连与 node 控制协议）。
@@ -225,6 +279,7 @@ pub struct NodeConfig {
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
+            role: None,
             id: None,
             listen: DEFAULT_NODE_LISTEN.to_string(),
             advertise: None,

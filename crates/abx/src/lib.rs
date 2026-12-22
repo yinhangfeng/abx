@@ -12,6 +12,7 @@ pub mod doctor;
 pub mod init;
 pub mod inject;
 pub mod lock;
+pub mod node_client;
 pub mod registry;
 pub mod skill;
 pub mod status;

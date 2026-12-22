@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use abx_core::config::{Config, DomainRules};
+use abx_core::config::{Config, DomainRules, NodeConfig, NodeRole};
 use abx_core::paths::{Paths, expand_tilde};
 use anyhow::{Context, Result, anyhow};
 
@@ -159,7 +159,7 @@ pub fn home_dir() -> Result<PathBuf> {
 /// 读取/解析现有配置、修改回调或写入失败时返回错误。
 pub fn update_node_config<F>(path: &Path, update: F) -> Result<()>
 where
-    F: FnOnce(&mut abx_core::config::NodeConfig) -> Result<()>,
+    F: FnOnce(&mut NodeConfig) -> Result<()>,
 {
     use crate::system::{RealSystem, System};
     use crate::templates::{default_config_toml, merge_node_config};
@@ -245,6 +245,134 @@ pub fn rotate_node_token(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+fn generate_random_hex_32() -> Result<String> {
+    use std::fmt::Write as _;
+
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| anyhow!("生成随机密钥失败: {err}"))?;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+fn node_key_missing(node: &NodeConfig) -> bool {
+    node.node_key.as_deref().is_none_or(|value| value.trim().is_empty())
+}
+
+/// 旧版 hub 配置的形态：没有显式角色，没有 `[[node.hubs]]`，但有 hub 共享 token。
+///
+/// 旧版 `abx init --as hub` 会清空 `node_key`；为区分“有 key 但尚未添加 hub 的普通 node”，
+/// 只有在角色显式缺失且缺少 `node_key`（或由 `abx hub` 启动流程显式接管）时才迁移。
+fn looks_like_unmigrated_hub(node: &NodeConfig) -> bool {
+    node.role.is_none()
+        && node.hubs.is_empty()
+        && !node.network_token.trim().is_empty()
+        && node_key_missing(node)
+}
+
+/// `abx hub` 启动前确保 hub 配置具备一等节点身份：显式 `role = "hub"` 与非空 `node_key`。
+///
+/// 只对 hub 形态（无 `[[node.hubs]]`）或显式 `role = "hub"` 生效；保留 `id` / `listen` /
+/// `network_token` / peers / 审批注册表，不轮换 token，幂等且通过文件锁串行化。
+///
+/// # Errors
+///
+/// 读取/解析配置、生成密钥或写入失败时返回错误。
+pub fn ensure_hub_startup(path: &Path) -> Result<()> {
+    use crate::system::{RealSystem, System};
+    use crate::templates::merge_node_config;
+
+    let _guard = crate::lock::acquire_lock(path, "配置文件")?;
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("读取配置文件失败: {}", path.display()));
+        }
+    };
+    let mut config =
+        Config::parse(&existing).map_err(|e| anyhow!("{e}（文件: {}）", path.display()))?;
+    let mut changed = false;
+    let hub_shaped = config.node.hubs.is_empty() && !config.node.network_token.trim().is_empty();
+    if config.node.role.is_none() && hub_shaped {
+        config.node.role = Some(NodeRole::Hub);
+        changed = true;
+    }
+    let needs_identity =
+        config.node.role == Some(NodeRole::Hub) || (config.node.role.is_none() && hub_shaped);
+    if needs_identity && node_key_missing(&config.node) {
+        config.node.node_key = Some(generate_random_hex_32()?);
+        changed = true;
+    }
+    if !changed {
+        return Ok(());
+    }
+    let merged = merge_node_config(&existing, &config.node);
+    // 确保写回后的配置仍可解析，避免迁移产生损坏配置。
+    Config::parse(&merged).map_err(|e| anyhow!("{e}（文件: {}）", path.display()))?;
+    RealSystem.write_file(path, &merged, 0o600)?;
+    Ok(())
+}
+
+/// 客户端命令（`abw nodes` / `abw --node` / `abx connect`）运行前迁移旧版 hub 配置。
+///
+/// 仅在旧 hub 形态（缺角色且缺 `node_key`）或显式 hub 角色缺 `node_key` 时补写；
+/// 不会改动普通 node 配置。幂等并由文件锁保护。
+///
+/// # Errors
+///
+/// 配置文件读取/解析、生成密钥或写入失败时返回错误。
+pub fn ensure_hub_client_config(path: &Path) -> Result<()> {
+    use crate::system::{RealSystem, System};
+    use crate::templates::merge_node_config;
+
+    let _guard = crate::lock::acquire_lock(path, "配置文件")?;
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("读取配置文件失败: {}", path.display()));
+        }
+    };
+    let mut config =
+        Config::parse(&existing).map_err(|e| anyhow!("{e}（文件: {}）", path.display()))?;
+    let mut changed = false;
+    if looks_like_unmigrated_hub(&config.node) {
+        config.node.role = Some(NodeRole::Hub);
+        changed = true;
+    }
+    let needs_key = config.node.role == Some(NodeRole::Hub) && node_key_missing(&config.node);
+    if needs_key {
+        config.node.node_key = Some(generate_random_hex_32()?);
+        changed = true;
+    }
+    if !changed {
+        return Ok(());
+    }
+    let merged = merge_node_config(&existing, &config.node);
+    Config::parse(&merged).map_err(|e| anyhow!("{e}（文件: {}）", path.display()))?;
+    RealSystem.write_file(path, &merged, 0o600)
+}
+
+/// 读取配置，并在必要时完成旧版 hub 配置迁移（客户端命令使用）。
+///
+/// # Errors
+///
+/// 主目录/配置读取失败，或迁移写回失败时返回错误。
+pub fn load_for_node_client() -> Result<LoadedConfig> {
+    let loaded = load()?;
+    let node = &loaded.config.node;
+    let needs_migration = looks_like_unmigrated_hub(node)
+        || (node.role == Some(NodeRole::Hub) && node_key_missing(node));
+    if needs_migration {
+        ensure_hub_client_config(&loaded.paths.config_path)?;
+        return load();
+    }
+    Ok(loaded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +453,113 @@ mod tests {
         let mut ports = config.node.allowed_ports;
         ports.sort_unstable();
         assert_eq!(ports, (0..8).map(|i| 20000 + i).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn hub_startup_migration_adds_role_and_key_preserving_existing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# 用户注释\n[watch]\ninterval_ms = 7000\n\n[node]\nid = \"hub-a\"\nlisten = \"0.0.0.0:7940\"\nnetwork_token = \"hub-token\"\n\n[[node.peers]]\nname = \"mac\"\nhub = \"hub-a\"\nnode_id = \"mac\"\nenabled = true\nsend_cookie = true\nallow_chrome = false\n";
+        fs::write(&path, original).unwrap();
+        ensure_hub_startup(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.node.role, Some(NodeRole::Hub));
+        assert_eq!(config.node.id.as_deref(), Some("hub-a"));
+        assert_eq!(config.node.listen, "0.0.0.0:7940");
+        assert_eq!(config.node.network_token, "hub-token");
+        assert_eq!(config.node.peers.len(), 1);
+        assert!(config.node.peers[0].send_cookie);
+        let key = config.node.node_key.expect("应生成 node_key");
+        assert_eq!(key.len(), 64);
+        assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(config.watch.interval_ms, 7000);
+        assert!(text.contains("# 用户注释"), "应保留其他配置与注释");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 幂等：再次迁移不改写内容。
+        ensure_hub_startup(&path).unwrap();
+        ensure_hub_client_config(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn hub_migrations_do_not_touch_node_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "[node]\nrole = \"node\"\nid = \"mac\"\nnode_key = \"node-key-0123456789abcdef0123456789abcdef\"\n\n[[node.hubs]]\nname = \"hub-a\"\naddress = \"203.0.113.10:7940\"\nnetwork_token = \"node-token\"\n";
+        fs::write(&path, original).unwrap();
+        ensure_hub_startup(&path).unwrap();
+        ensure_hub_client_config(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        // 混合/旧测试配置（有 hubs 与 node_key、无 role）也不应被改写。
+        let mixed = "[node]\nid = \"mac-1\"\nnetwork_token = \"secret\"\nnode_key = \"node-key-0123456789abcdef0123456789abcdef\"\n\n[[node.hubs]]\nname = \"win11\"\naddress = \"127.0.0.1:7940\"\nnetwork_token = \"secret\"\n";
+        fs::write(&path, mixed).unwrap();
+        ensure_hub_startup(&path).unwrap();
+        ensure_hub_client_config(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), mixed);
+    }
+
+    #[test]
+    fn hub_client_migration_distinguishes_legacy_hub_from_node_with_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_hub = dir.path().join("hub.toml");
+        fs::write(&legacy_hub, "[node]\nid = \"hub-a\"\nnetwork_token = \"hub-token\"\n").unwrap();
+        ensure_hub_client_config(&legacy_hub).unwrap();
+        let text = fs::read_to_string(&legacy_hub).unwrap();
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.node.role, Some(NodeRole::Hub));
+        assert_eq!(config.node.network_token, "hub-token");
+        assert_eq!(config.node.node_key.as_deref().map(str::len), Some(64));
+        // 客户端迁移后再次启动 hub 不应重新生成 key。
+        ensure_hub_startup(&legacy_hub).unwrap();
+        let again = Config::parse(&fs::read_to_string(&legacy_hub).unwrap()).unwrap();
+        assert_eq!(again.node.node_key, config.node.node_key);
+
+        // 有 node_key 但尚未添加 hub 的旧普通 node 配置不能被误判为 hub。
+        let node = dir.path().join("node.toml");
+        let original = "[node]\nid = \"mac\"\nnetwork_token = \"stale-token\"\nnode_key = \"node-key-0123456789abcdef0123456789abcdef\"\n";
+        fs::write(&node, original).unwrap();
+        ensure_hub_client_config(&node).unwrap();
+        assert_eq!(fs::read_to_string(&node).unwrap(), original);
+    }
+
+    #[test]
+    fn concurrent_hub_migrations_agree_on_single_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[node]\nid = \"hub-a\"\nlisten = \"0.0.0.0:7940\"\nnetwork_token = \"hub-token\"\n",
+        )
+        .unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    ensure_hub_client_config(&p).unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        ensure_hub_startup(&path).unwrap();
+        let config = Config::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config.node.role, Some(NodeRole::Hub));
+        assert_eq!(config.node.network_token, "hub-token");
+        assert_eq!(config.node.node_key.as_deref().map(str::len), Some(64));
+        let first_key = config.node.node_key;
+        ensure_hub_startup(&path).unwrap();
+        ensure_hub_client_config(&path).unwrap();
+        let again = Config::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(again.node.node_key, first_key);
     }
 }

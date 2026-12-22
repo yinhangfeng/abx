@@ -128,6 +128,8 @@ pub struct NodePeerStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeStatus {
+    /// 本机节点角色（hub / node；旧配置可能缺省）。
+    pub role: Option<abx_core::config::NodeRole>,
     /// 本节点 id。
     pub id: Option<String>,
     /// 监听地址。
@@ -225,6 +227,7 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
         default_cookie_source: default_source(loaded),
         cookie_sources: collect_source_statuses(loaded, sys),
         node: NodeStatus {
+            role: loaded.config.node.role,
             id: loaded.config.node.id.clone(),
             listen: loaded.config.node.listen.clone(),
             has_network_token: !loaded.config.node.network_token.trim().is_empty(),

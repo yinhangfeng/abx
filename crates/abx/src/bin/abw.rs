@@ -178,13 +178,17 @@ fn main() -> ExitCode {
         eprint!("{HELP}");
         return ExitCode::from(2);
     }
-    let loaded = load_config_lenient();
     let env_state_set = std::env::var_os("AGENT_BROWSER_STATE").is_some_and(|v| !v.is_empty());
     if let Err(err) = validate_env_state_conflicts(&parsed, env_state_set) {
         eprintln!("abw: {err}");
         return ExitCode::from(2);
     }
     let info_only = is_info_command(&parsed.pass);
+    let loaded = if parsed.node.is_some() && !info_only {
+        load_node_client_config_lenient()
+    } else {
+        load_config_lenient()
+    };
     let external_mode = parsed.remote.is_some()
         || parsed.node.is_some()
         || has_flag(&parsed.pass, FLAG_CDP)
@@ -482,20 +486,35 @@ fn run_skill_uninstall(args: &[String]) -> ExitCode {
     }
 }
 
+fn fallback_loaded_config() -> LoadedConfig {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+    LoadedConfig {
+        config: abx_core::config::Config::default(),
+        paths: Paths::resolve(&home, |_| None),
+        rules: abx_core::config::DomainRules::default(),
+        max_cookies: abx_core::config::DEFAULT_COOKIE_MAX,
+    }
+}
+
 fn load_config_lenient() -> LoadedConfig {
     match abx::config::load() {
         Ok(loaded) => loaded,
         Err(err) => {
             eprintln!("abw: 警告：配置加载失败（{err:#}），使用默认配置");
-            let home = std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
-            LoadedConfig {
-                config: abx_core::config::Config::default(),
-                paths: Paths::resolve(&home, |_| None),
-                rules: abx_core::config::DomainRules::default(),
-                max_cookies: abx_core::config::DEFAULT_COOKIE_MAX,
-            }
+            fallback_loaded_config()
+        }
+    }
+}
+
+/// `abw nodes` / `abw --node` 使用的配置加载：必要时先补齐旧版 hub 的客户端身份。
+fn load_node_client_config_lenient() -> LoadedConfig {
+    match abx::config::load_for_node_client() {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("abw: 警告：配置加载失败（{err:#}），使用默认配置");
+            fallback_loaded_config()
         }
     }
 }
@@ -506,17 +525,18 @@ fn prepare_node_forward(
     node: &abx_core::wrapper::NodeSpec,
     parsed: &mut WrapperArgs,
 ) -> Result<(), String> {
-    let hubs = &loaded.config.node.hubs;
-    let hub = if let Some(selector) = node.hub.as_deref() {
-        hubs.iter()
-            .find(|hub| hub.name == selector || hub.address == selector)
+    let uplinks = abx::node_client::resolve_uplinks(&loaded.config.node)?;
+    let uplink = if let Some(selector) = node.hub.as_deref() {
+        uplinks
+            .iter()
+            .find(|uplink| uplink.name == selector || uplink.address == selector)
             .ok_or_else(|| {
                 format!(
                     "未找到 hub `{selector}`（可用 abx node hub list 查看；--node 写法为 <hub>/<node>）"
                 )
             })?
     } else {
-        match hubs.as_slice() {
+        match uplinks.as_slice() {
             [] => {
                 return Err(
                     "使用 --node 需要先添加 hub（abx node hub add <name> <host:port>）".to_string()
@@ -524,7 +544,7 @@ fn prepare_node_forward(
             }
             [only] => only,
             many => {
-                let names: Vec<&str> = many.iter().map(|hub| hub.name.as_str()).collect();
+                let names: Vec<&str> = many.iter().map(|uplink| uplink.name.as_str()).collect();
                 return Err(format!(
                     "配置了多个 hub（{}），请用 --node <hub>/{} 指定（例如 {}:{}）",
                     names.join(", "),
@@ -535,41 +555,21 @@ fn prepare_node_forward(
             }
         }
     };
-    let token = hub.network_token.trim();
-    if token.is_empty() {
+    if uplink.token.trim().is_empty() {
         return Err(format!(
             "使用 --node 需要 hub `{}` 已完成审批并获取 token（等待 hub 管理员执行 abx hub approve）",
-            hub.name
+            uplink.name
         ));
     }
     let target_port = node.port_or(loaded.config.remote.port);
     if target_port == 0 {
         return Err("目标端口不能为 0（检查 --node <id:port> 与 remote.port）".to_string());
     }
-    let source_node = loaded
-        .config
-        .node
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            "使用 --node 需要配置 [node].id（作为发起节点身份申请 Chrome 授权）".to_string()
-        })?;
-    let root_key = loaded
-        .config
-        .node
-        .node_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "使用 --node 需要配置 [node].node_key，请先执行 `abx init`".to_string())?;
-    let node_key = abx::tunnel::enroll::derive_hub_node_key(root_key, &hub.name);
     let local_port = abx::tunnel::spawn_forwarder_thread_with_identity(
-        hub.address.clone(),
-        token.to_string(),
-        source_node.to_string(),
-        node_key,
+        uplink.address.clone(),
+        uplink.token.clone(),
+        uplink.source_node.clone(),
+        uplink.node_key.clone(),
         node.node_id.clone(),
         target_port,
     )
@@ -680,7 +680,7 @@ fn run_nodes_command(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(ParsedQuery::Run(query)) => {
-            let loaded = load_config_lenient();
+            let loaded = load_node_client_config_lenient();
             run_list_nodes(&loaded, &query)
         }
         Err(err) => {
@@ -707,53 +707,39 @@ fn run_cookie_sources_command(args: &[String]) -> ExitCode {
     }
 }
 
-fn resolve_hub_socket(hub: &abx_core::config::NodeHub) -> Result<std::net::SocketAddr, String> {
-    let hp = abx_core::parse_host_port(&hub.address)
-        .map_err(|err| format!("hub `{}` 地址非法 `{}`: {err}", hub.name, hub.address))?;
+fn resolve_hub_socket(name: &str, address: &str) -> Result<std::net::SocketAddr, String> {
+    let hp = abx_core::parse_host_port(address)
+        .map_err(|err| format!("hub `{name}` 地址非法 `{address}`: {err}"))?;
     (hp.host.as_str(), hp.port)
         .to_socket_addrs()
-        .map_err(|err| format!("解析 hub `{}` 地址 `{}` 失败: {err}", hub.name, hub.address))?
+        .map_err(|err| format!("解析 hub `{name}` 地址 `{address}` 失败: {err}"))?
         .next()
-        .ok_or_else(|| format!("解析 hub `{}` 地址 `{}` 未得到结果", hub.name, hub.address))
+        .ok_or_else(|| format!("解析 hub `{name}` 地址 `{address}` 未得到结果"))
 }
 
 #[allow(clippy::too_many_lines)]
 fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
-    let hubs = &loaded.config.node.hubs;
-    let selected: Vec<&abx_core::config::NodeHub> = if let Some(selector) = query.hub.as_deref() {
-        let matched: Vec<_> =
-            hubs.iter().filter(|hub| hub.name == selector || hub.address == selector).collect();
+    let uplinks = match abx::node_client::resolve_uplinks(&loaded.config.node) {
+        Ok(uplinks) => uplinks,
+        Err(err) => {
+            eprintln!("abw: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let selected: Vec<&abx::node_client::ClientUplink> = if let Some(selector) =
+        query.hub.as_deref()
+    {
+        let matched: Vec<_> = uplinks
+            .iter()
+            .filter(|uplink| uplink.name == selector || uplink.address == selector)
+            .collect();
         if matched.is_empty() {
             eprintln!("abw: 未找到 hub `{selector}`（可用 `abx node hub list` 查看已配置 hub）");
             return ExitCode::from(2);
         }
         matched
     } else {
-        hubs.iter().collect()
-    };
-    if selected.is_empty() {
-        eprintln!("abw: 尚未配置 hub（先执行 `abx node hub add <name> <host:port>` 并完成审批）");
-        return ExitCode::from(2);
-    }
-    let source_node = loaded
-        .config
-        .node
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let root_key = loaded
-        .config
-        .node
-        .node_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let (Some(source_node), Some(root_key)) = (source_node, root_key) else {
-        eprintln!("abw: 配置缺少 [node].id 或 [node].node_key；请先执行 `abx init`");
-        return ExitCode::from(2);
+        uplinks.iter().collect()
     };
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
@@ -765,28 +751,26 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
     let mut entries: Vec<serde_json::Value> = Vec::new();
     let mut errors: Vec<serde_json::Value> = Vec::new();
     let mut any_ok = false;
-    for hub in selected {
-        let token = hub.network_token.trim();
-        if token.is_empty() {
+    for uplink in selected {
+        if uplink.token.trim().is_empty() {
             errors.push(serde_json::json!({
-                "hub": hub.name,
+                "hub": uplink.name,
                 "error": "尚未获取 hub token（等待 hub 管理员执行 abx hub approve）",
             }));
             continue;
         }
-        let socket = match resolve_hub_socket(hub) {
+        let socket = match resolve_hub_socket(&uplink.name, &uplink.address) {
             Ok(socket) => socket,
             Err(err) => {
-                errors.push(serde_json::json!({ "hub": hub.name, "error": err }));
+                errors.push(serde_json::json!({ "hub": uplink.name, "error": err }));
                 continue;
             }
         };
-        let node_key = abx::tunnel::enroll::derive_hub_node_key(&root_key, &hub.name);
         match runtime.block_on(abx::tunnel::list_chrome_nodes(
             socket,
-            token,
-            &source_node,
-            &node_key,
+            &uplink.token,
+            &uplink.source_node,
+            &uplink.node_key,
         )) {
             Ok(nodes) => {
                 any_ok = true;
@@ -795,7 +779,7 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
                         continue;
                     }
                     entries.push(serde_json::json!({
-                        "hub": hub.name,
+                        "hub": uplink.name,
                         "nodeId": node.node_id,
                         "online": node.online,
                         "allowed": node.allowed,
@@ -806,7 +790,7 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
                 }
             }
             Err(err) => errors.push(serde_json::json!({
-                "hub": hub.name,
+                "hub": uplink.name,
                 "error": format!("{err:#}"),
             })),
         }

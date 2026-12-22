@@ -501,12 +501,9 @@ impl GrantStore {
             return Err("Chrome 访问 grant 与当前来源节点不匹配".to_string());
         }
         let key = node_key.trim();
-        let key_ok = if entry.source_key_hash.is_empty() {
-            // hub 本机来源（loopback 特判）没有 `[node].node_key`。
-            source_node == "hub" && key.is_empty()
-        } else {
-            !key.is_empty() && token_matches(&entry.source_key_hash, &enroll::key_hash(key))
-        };
+        let key_ok = !key.is_empty()
+            && !entry.source_key_hash.is_empty()
+            && token_matches(&entry.source_key_hash, &enroll::key_hash(key));
         if !key_ok {
             return Err("Chrome 访问 grant 来源密钥校验失败".to_string());
         }
@@ -715,11 +712,15 @@ mod policy_tests {
         assert_eq!(pending.target_port, 9222);
         assert!(store.consume(&grant, Some("hub"), 9222, "source", "source-key").is_err());
 
-        // hub 本机来源以空密钥摘要标记，只接受空的 node_key。
-        let (hub_grant, _) = store.issue(None, "hub", "", 9222).unwrap();
+        // hub 本机来源同样绑定非空派生密钥摘要，空摘要/空密钥不再被接受。
+        let (hub_grant, _) = store.issue(None, "hub", &enroll::key_hash("hub-key"), 9222).unwrap();
+        assert!(store.consume(&hub_grant, None, 9222, "hub", "").is_err());
         assert!(store.consume(&hub_grant, None, 9222, "hub", "unexpected-key").is_err());
-        let pending = store.consume(&hub_grant, None, 9222, "hub", "").unwrap();
+        let pending = store.consume(&hub_grant, None, 9222, "hub", "hub-key").unwrap();
         assert_eq!(pending.source_node, "hub");
+        assert_eq!(pending.source_key_hash, enroll::key_hash("hub-key"));
+        let (empty_grant, _) = store.issue(None, "source", "", 9222).unwrap();
+        assert!(store.consume(&empty_grant, None, 9222, "source", "source-key").is_err());
     }
 
     #[test]
@@ -739,7 +740,9 @@ mod policy_tests {
         assert!(store.consume(&expired, None, 9222, "source", "").is_err());
 
         for index in 0..MAX_PENDING_GRANTS {
-            store.issue(None, &format!("source-{index}"), "", 9222).unwrap();
+            store
+                .issue(None, &format!("source-{index}"), &enroll::key_hash("source-key"), 9222)
+                .unwrap();
         }
         let overflow_hash = enroll::key_hash("overflow-key");
         let (newest, _) = store.issue(None, "overflow", &overflow_hash, 9222).unwrap();

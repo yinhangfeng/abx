@@ -2568,6 +2568,217 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     drop(echo_thread);
 }
 
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "端到端验证旧 hub 配置自动迁移后，本机直接作为客户端访问 allowlist 节点"
+)]
+fn hub_auto_migrates_and_acts_as_client_for_nodes_and_connect() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hub_home = tempfile::tempdir().unwrap();
+    let node_home = tempfile::tempdir().unwrap();
+    let (echo_port, echo_thread) = start_echo_server();
+    let hub_port = free_port();
+    let node_port = free_port();
+    let hub_connect_addr = format!("127.0.0.1:{hub_port}");
+    let node_addr = format!("127.0.0.1:{node_port}");
+    let hub_listen = format!("0.0.0.0:{hub_port}");
+
+    // 模拟 alpha.12 的旧 hub 配置：只有 id / listen / network_token，无 role、无 node_key。
+    let hub_cfg_dir = hub_home.path().join(".config/abx");
+    fs::create_dir_all(&hub_cfg_dir).unwrap();
+    let hub_cfg_path = hub_cfg_dir.join("config.toml");
+    fs::write(
+        &hub_cfg_path,
+        format!(
+            "[remote]\nport = {echo_port}\n\n[node]\nid = \"hub-a\"\nlisten = \"{hub_listen}\"\nnetwork_token = \"hub-secret\"\nallowed_ports = [{echo_port}]\ncookie_sync = \"off\"\n"
+        ),
+    )
+    .unwrap();
+
+    // 目标节点 mac 是普通 allowlist 节点，peer 是 hub 自身：node_id = "hub"、hub = "hub-a"。
+    let node_cfg_dir = node_home.path().join(".config/abx");
+    fs::create_dir_all(&node_cfg_dir).unwrap();
+    let node_root_key = "b".repeat(64);
+    let node_derived_key = abx::tunnel::enroll::derive_hub_node_key(&node_root_key, "hub-a");
+    fs::write(
+        node_cfg_dir.join("config.toml"),
+        format!(
+            "[remote]\nport = {echo_port}\n\n[node]\nrole = \"node\"\nid = \"mac\"\nlisten = \"127.0.0.1:0\"\nnetwork_token = \"\"\nnode_key = \"{node_root_key}\"\nallowed_ports = [{echo_port}]\ncookie_sync = \"off\"\nchrome_access = \"allowlist\"\n\n[[node.hubs]]\nname = \"hub-a\"\naddress = \"{hub_connect_addr}\"\nnetwork_token = \"hub-secret\"\n\n[[node.peers]]\nname = \"hub-self\"\nhub = \"hub-a\"\nnode_id = \"hub\"\nenabled = true\nsend_cookie = false\nallow_chrome = true\n"
+        ),
+    )
+    .unwrap();
+
+    let nodes_path = hub_home.path().join(".local/share/abx/hub-nodes.json");
+    fs::create_dir_all(nodes_path.parent().unwrap()).unwrap();
+    fs::write(
+        &nodes_path,
+        serde_json::json!({
+            "version": 1,
+            "nodes": [{
+                "node_id": "mac",
+                "key_hash": abx::tunnel::enroll::key_hash(&node_derived_key),
+                "status": "approved",
+                "listen_port": node_port,
+                "last_addr": null,
+                "created_at": 1,
+                "updated_at": 1
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let hub = ChildGuard(
+        abx(hub_home.path())
+            .args(["hub"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_port_open(hub_connect_addr.parse().unwrap(), Duration::from_secs(3), "hub 监听");
+
+    // hub 启动已原子补齐 role/node_key，保留 token、id、listen 与审批注册表。
+    let migrated = fs::read_to_string(&hub_cfg_path).unwrap();
+    let parsed = abx_core::config::Config::parse(&migrated).unwrap();
+    assert_eq!(parsed.node.role, Some(abx_core::config::NodeRole::Hub));
+    assert_eq!(parsed.node.id.as_deref(), Some("hub-a"));
+    assert_eq!(parsed.node.network_token, "hub-secret");
+    assert_eq!(parsed.node.listen, hub_listen);
+    let hub_key = parsed.node.node_key.clone().expect("迁移应生成 hub node_key");
+    assert_eq!(hub_key.len(), 64);
+    assert_eq!(fs::metadata(&hub_cfg_path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(nodes_path.exists());
+
+    let node = ChildGuard(
+        abx(node_home.path())
+            .args(["node", "--id", "mac", "--listen", &node_addr, "--advertise", &node_addr])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_port_open(node_addr.parse().unwrap(), Duration::from_secs(3), "node 监听");
+    wait_for(
+        || {
+            let out = abw(hub_home.path()).args(["nodes", "--all", "--json"]).output();
+            out.is_ok_and(|out| {
+                out.status.success()
+                    && serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok_and(|json| {
+                        json["data"]["nodes"].as_array().is_some_and(|nodes| {
+                            nodes.iter().any(|node| {
+                                node["nodeId"] == "mac"
+                                    && node["online"] == true
+                                    && node["allowed"] == true
+                            })
+                        })
+                    })
+            })
+        },
+        Duration::from_secs(6),
+        "mac 在 hub 的节点列表中上线",
+    );
+
+    // 1) hub 本机直接运行 abw nodes：使用 self-uplink + source_node=hub 派生身份。
+    let out = abw(hub_home.path()).args(["nodes", "--json"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], true, "{json}");
+    assert!(json["errors"].as_array().unwrap().is_empty(), "{json}");
+    let mac = json["data"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["nodeId"] == "mac")
+        .unwrap_or_else(|| panic!("hub 客户端应看到 mac: {json}"));
+    assert_eq!(mac["hub"], "hub-a");
+    assert_eq!(mac["online"], true, "{mac}");
+    assert_eq!(mac["allowed"], true, "{mac}");
+    assert_eq!(mac["chromePort"], echo_port, "{mac}");
+    assert_eq!(mac["chromeListening"], true, "{mac}");
+
+    let out = abx(hub_home.path()).args(["node", "hub", "list", "--json"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let hubs_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(hubs_json["data"]["role"], "hub", "{hubs_json}");
+    let hubs = hubs_json["data"]["hubs"].as_array().unwrap();
+    assert_eq!(hubs.len(), 1, "{hubs_json}");
+    assert_eq!(hubs[0]["name"], "hub-a");
+    assert_eq!(hubs[0]["address"], hub_connect_addr);
+    assert_eq!(hubs[0]["self"], true);
+
+    // 2) hub 本机运行 abw --node mac：转发授权到目标 allowlist 节点并访问其 Chrome 端口。
+    let fake = hub_home.path().join("fake-browser.sh");
+    write_fake_browser(&fake);
+    let argv_file = hub_home.path().join("argv.txt");
+    let abw_child = Command::new(env!("CARGO_BIN_EXE_abw"))
+        .args(["--node", "mac", "open", "https://example.com"])
+        .env("HOME", hub_home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", &argv_file)
+        .env("FAKE_SLEEP", "5")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let abw_guard = ChildGuard(abw_child);
+    wait_for(|| argv_file.exists(), Duration::from_secs(6), "fake browser 写出 argv");
+    let argv_text = fs::read_to_string(&argv_file).unwrap();
+    let argv: Vec<String> = argv_text.lines().map(ToString::to_string).collect();
+    let cdp_idx = argv.iter().position(|a| a == "--cdp").expect("应展开 --cdp");
+    let cdp_port: u16 = argv[cdp_idx + 1].parse().unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", cdp_port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream.write_all(b"hello-hub-node").unwrap();
+    let mut buf = [0_u8; 14];
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hello-hub-node");
+    drop(stream);
+    drop(abw_guard);
+
+    // 3) hub 本机运行 abx connect --node mac：同样通过统一 NodeClient 走 allowlist grant。
+    let local_port = free_port();
+    let local_addr = format!("127.0.0.1:{local_port}");
+    let connect_child = ChildGuard(
+        abx(hub_home.path())
+            .args([
+                "connect",
+                "--node",
+                "mac",
+                "--remote",
+                &echo_port.to_string(),
+                "--local",
+                &local_addr,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_port_open(local_addr.parse().unwrap(), Duration::from_secs(5), "abx connect 本地监听");
+    let mut stream = TcpStream::connect(("127.0.0.1", local_port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream.write_all(b"hub-connect").unwrap();
+    let mut buf = [0_u8; 11];
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hub-connect");
+    drop(stream);
+    drop(connect_child);
+
+    // 客户端命令不会改写已迁移的 hub 配置（幂等）。
+    let after = fs::read_to_string(&hub_cfg_path).unwrap();
+    let after_cfg = abx_core::config::Config::parse(&after).unwrap();
+    assert_eq!(after_cfg.node.node_key.as_deref(), Some(hub_key.as_str()));
+    assert_eq!(after_cfg.node.network_token, "hub-secret");
+
+    drop(node);
+    drop(hub);
+    drop(echo_thread);
+}
+
 #[test]
 fn abw_query_and_node_require_config_with_exit_code_two() {
     let home = tempfile::tempdir().unwrap();

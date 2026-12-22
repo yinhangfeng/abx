@@ -40,7 +40,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 - G2：运行中的 managed session 在 Mac cookie 变化后自动增量重注入（watch），且只注入被允许的 session。
 - G3：可以按需手动注入（指定 session 或任意 CDP 端点），并提供 dry-run 可观测。
 - G4：`abx` 一条命令完成本机初始化：配置节点网络、按平台自动配置 cookie source/sink、安装 LaunchAgent / systemd、安装 skill。
-- G5：节点网络支持任意节点经 `abw --node` 连接其他节点上的 Chrome，也承载 cookie source → sink 的转发；无需 SSH 反向隧道或独立 relay。
+- G5：节点网络支持任意节点（包括运行 `abx hub` 的机器，无需第二套配置/服务）经 `abw nodes` / `abw --node` / `abx connect --node` 连接其他节点上的 Chrome，也承载 cookie source → sink 的转发；无需 SSH 反向隧道或独立 relay。
 - G6：单二进制分发、跨平台（macOS arm64、Linux x64 优先），安装流程可重复执行（幂等）、可卸载。
 
 ### 3.2 非目标（v1）
@@ -78,7 +78,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 ### F1 初始化与部署
 
 - `abx init [--as hub|node] [--cookie-sync source|sink|off]`（缺省 `node`；不连接 hub，node 初始化后由 `abx node hub add` 单独管理连接）：
-  - 节点网络：写入 `[node]` 配置并安装 `abx-hub` 或 `abx-node` 常驻服务（macOS LaunchAgent，Linux systemd user unit）；hub 默认监听 `0.0.0.0:7940` 并首次自动生成内部网络 token（不打印），node 默认监听 `127.0.0.1:7940` 并自动生成 `node_key` 向 hub 申请加入。
+  - 节点网络：写入 `[node]` 配置（含 `role = "hub"|"node"`）并安装 `abx-hub` 或 `abx-node` 常驻服务（macOS LaunchAgent，Linux systemd user unit）；hub 默认监听 `0.0.0.0:7940`，首次自动生成内部网络 token 与自身 `node_key`（均不打印）并保留/生成可复用的客户端身份，node 默认监听 `127.0.0.1:7940` 并自动生成 `node_key` 向 hub 申请加入。
   - cookie 同步按平台自动配置：hub / Linux node 默认 `sink`（由 `abx hub` / `abx node` 自身监听 `127.0.0.1:9998` 接收 cookie 快照，并安装 `abx-watch`）；macOS node 默认 `source`（只准备本机 agentcookie 二进制与 `~/.config/agentcookie/blocklist.yaml`，由 `abx node` 内置 source worker 在 Chrome cookie 变化时调用 `agentcookie export` 并经节点网络加密推送到各启用目标节点的 9998 端口）。不再生成 `sink.yaml` / `source.yaml`，也不安装 agentcookie source/sink 守护进程。
   - source 角色安装/校验托管的 agentcookie、`abw` 与 skill；sink/hub 不下载 agentcookie，安装 `abw` 与 skill。所有改动幂等、带 `# managed by abx` 标记；`--dry-run` 展示将要执行的动作；`abx uninstall` 可撤销。
 - 不再提供独立 `source`/`sink`/`sink-only`/`runner` 角色、`--sink-url`、`--token` 与 `abx remote setup`。
@@ -177,10 +177,10 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 ### F8 远程 Chrome（原 `abx remote` / SSH 反向隧道已移除）
 
-- 任意节点运行 `abx connect --node <id> [--remote <port>] [--local <host:port>] [--once]` 或 `abw --node <id[:port]>`，经节点网络（优先直连，失败回退 hub 中继）访问目标节点 `127.0.0.1:<port>`。
+- 任意节点运行 `abx connect --node <id> [--remote <port>] [--local <host:port>] [--once]` 或 `abw --node <id[:port]>`，经节点网络（优先直连，失败回退 hub 中继）访问目标节点 `127.0.0.1:<port>`；运行 `abx hub` 的机器同样适用：客户端路由由统一 `NodeClient` 提供，普通 node 取 `[[node.hubs]]`，hub 使用一条 self-uplink（名称为 `[node].id`，地址由 `[node].listen` 映射为回环地址：`0.0.0.0`→`127.0.0.1`、`::`→`::1`；监听具体非回环 IP 时明确报错），`source_node = "hub"`，token 用 `[node].network_token`，`node_key` 按同一派生函数从 `[node].node_key` 计算。
 - `abw nodes [--hub <HUB>] [--all] [--json]` 查询当前可连接节点 Chrome（默认仅 `online && allowed`，`--all` 含离线/被拒绝及原因）；`abw cookie-sources [--json]` 查询可用 cookie source 与默认 source。
-- 目标机器 Chrome 需打开 `chrome://inspect/#remote-debugging` 并开启「Allow remote debugging」；`abw --node` 展开为 `--cdp <本地端口> --pin-tab`，记录为 external（不注入 state）。连接方须具备 `[node].id` 与 `[node].node_key`（用于向 hub 证明来源身份）。
-- Chrome 入站控制：`[node].chrome_access = "all" | "allowlist"`（默认 `all`）；`allowlist` 时仅 `[[node.peers]]` 中 `enabled && allow_chrome` 且 `hub`/`node_id` 匹配的来源可访问本机 Chrome（cookie sink 9998 不受限，由 `send_cookie` 控制）。连接方通过 hub `Authorize` 获取目标节点签发的一次性 grant（30s TTL，绑定 hub/来源/端口），直连与中继都必须携带并消费一次；目标节点每次实时读取配置复核。
+- 目标机器 Chrome 需打开 `chrome://inspect/#remote-debugging` 并开启「Allow remote debugging」；`abw --node` 展开为 `--cdp <本地端口> --pin-tab`，记录为 external（不注入 state）。连接方须具备 `[node].id` 与 `[node].node_key`（hub 也有 `node_key` 并与普通 node 共享派生规则；分别用于向 hub/目标证明来源身份）。
+- Chrome 入站控制：`[node].chrome_access = "all" | "allowlist"`（默认 `all`）；`allowlist` 时仅 `[[node.peers]]` 中 `enabled && allow_chrome` 且 `hub`/`node_id` 匹配的来源可访问本机 Chrome（cookie sink 9998 不受限，由 `send_cookie` 控制）；目标节点已有 peer 不变，hub 自身来源仍是 `node_id = "hub"`。连接方通过 hub `Authorize` 获取目标节点签发的一次性 grant（30s TTL，绑定 hub/来源/来源密钥摘要/端口），直连与中继都必须携带并消费一次；目标节点每次实时读取配置复核。所有来源（含 hub）的 grant 都绑定并校验非空来源密钥摘要，校验失败不烧毁 grant。
 - 不提供 `abx remote up/status/down/setup/uninstall`。
 
 ### F9 skill（`abx skill` 展示 abx 自身；`abw skill` 管理改版 agent-browser）
@@ -197,27 +197,27 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 ### F10 诊断与状态
 
 - `abx doctor [--json]`：核对 PATH 中的 `abw` 路径和版本与当前 abx 是否匹配，检查 agent-browser 解析路径与版本、agentcookie 二进制与版本（仅 `cookie_sync=source` 节点检查；sink/off 节点不产生该项告警）、sink 的 sidecar/state（区分等待首次快照和已有文件损坏；纯 source 不要求本地接收快照）、节点配置/服务、session 注册表、skill 安装状态。
-- `abx status [--json]`：人类可读的状态摘要（sidecar/state/活跃 managed session 数/最后注入时间、默认 cookie source 与全部 source 状态、node 的 id/listen/hubs/peers/hasNetworkToken/hasNodeKey/cookieSync/chromeAccess、skill）。
+- `abx status [--json]`：人类可读的状态摘要（sidecar/state/活跃 managed session 数/最后注入时间、默认 cookie source 与全部 source 状态、node 的 role/id/listen/hubs/peers/hasNetworkToken/hasNodeKey/cookieSync/chromeAccess、skill）。
 
 ### F11 配置
 
 - 位置：`~/.config/abx/config.toml`（支持 `ABX_CONFIG` 覆盖）；首次 `abx init` 生成带注释的默认配置。
 - 字段（已实现）：`agent_browser_path`、`state_path`、`sidecar_db`、`watch.interval_ms`、`remote.port`、`domain_allowlist`、`domain_blocklist`、`cookie.max`。
-- `[node]` 字段（v0.2）：`id`、`listen`（默认 `127.0.0.1:7940`）、`advertise`、`node_key`（`init --as node` 自动生成的节点身份密钥，无环境变量覆盖）、`network_token`（仅 hub 角色自身 token）、`cookie_sync`（`off|source|sink`）、`chrome_access`（`all|allowlist`，默认 `all`）、`allowed_ports`（除 `remote.port` 与 sink 9998 外额外允许转发的目标端口列表，默认空）。多个 hub 存于 `[[node.hubs]]`：`name`、`address`、`network_token`（各 hub 审批后自动写回，无手工参数/环境变量）；统一对端表存于 `[[node.peers]]`：`name`、`hub`、`node_id`（默认 `hub`）、`enabled`（默认 `true`）、`send_cookie`（默认 `false`）、`allow_chrome`（默认 `false`）；旧 `[[node.cookie_targets]]` 读取时自动迁移。
+- `[node]` 字段（v0.2）：`role`（`hub|node`，可缺省供旧配置自动迁移；`abx init` 总是写入）、`id`、`listen`（默认 `127.0.0.1:7940`）、`advertise`、`node_key`（hub 与 node 都由 `init` 自动生成的节点身份根密钥，无环境变量覆盖；每个上游或 hub 自身身份按名称派生）、`network_token`（仅 hub 角色自身 token）、`cookie_sync`（`off|source|sink`）、`chrome_access`（`all|allowlist`，默认 `all`）、`allowed_ports`（除 `remote.port` 与 sink 9998 外额外允许转发的目标端口列表，默认空）。多个上游 hub 存于 `[[node.hubs]]`：`name`、`address`、`network_token`（各 hub 审批后自动写回，无手工参数/环境变量；hub 角色不使用）；统一对端表存于 `[[node.peers]]`：`name`、`hub`、`node_id`（默认 `hub`）、`enabled`（默认 `true`）、`send_cookie`（默认 `false`）、`allow_chrome`（默认 `false`），它是本机资源授权表而非路由表；旧 `[[node.cookie_targets]]` 读取时自动迁移。
 
 ### F12 节点网络（v0.2）
 
-- 命令：`abx hub [--id] [--listen] [--advertise]`（管理子命令 `abx hub pending|approve <id>|revoke <id>|nodes`）、`abx node [--id] [--listen] [--advertise]`（管理子命令 `abx node hub add|list|remove`、`abx node peer list|add|set|on|off|remove`、`abx node chrome-access [all|allowlist]`）、`abx init --as node`（默认角色，初始化与连接 hub 分离）、`abx connect --node <id> [--remote <port>] [--local <host:port>] [--hub] [--once]`、`abw --node [<hub>/]<id[:port]>`、`abw nodes [--hub] [--all] [--json]`、`abw cookie-sources [--json]`；均无 `--token` 参数。
+- 命令：`abx hub [--id] [--listen] [--advertise]`（管理子命令 `abx hub pending|approve <id>|revoke <id>|nodes`）、`abx node [--id] [--listen] [--advertise]`（管理子命令 `abx node hub add|list|remove`、`abx node peer list|add|set|on|off|remove`、`abx node chrome-access [all|allowlist]`；hub 角色下 `abx node hub list` 展示自身 self-uplink，`add/remove` 明确拒绝并提示无需上游 hub）、`abx init --as node`（默认角色，初始化与连接 hub 分离）、`abx connect --node <id> [--remote <port>] [--local <host:port>] [--hub] [--once]`、`abw --node [<hub>/]<id[:port]>`、`abw nodes [--hub] [--all] [--json]`、`abw cookie-sources [--json]`；均无 `--token` 参数。
 - 免 token 入网：`abx init --as node` 自动生成 `node_key`，节点通过 `abx node hub add` 连接的一个或多个 hub 分别发送 `Enroll` 申请（每个 hub 从 `node_key` 独立派生申请密钥）；hub 用 `hub-nodes.json`（0600，密钥仅存 SHA-256 摘要）管理 `pending/approved/revoked`，`approve` 后节点自动获取并持久化对应 `[[node.hubs]].network_token`；`revoke` 拒绝注册并轮换共享 token，其他已批准节点自动用 `node_key` 重新获取；仅 approved 登记节点可注册，未登记节点即使持有共享 token 也拒绝（无旧模式兼容）。
 - 模型：固定地址节点作为 `hub`（自身也是节点），其余节点主动连接 hub 注册并保持控制长连接；连接方先向 hub `lookup`，有直连地址先尝试直连（900ms 超时），失败或不可达改走 hub 中继。
 - 默认监听 `127.0.0.1:7940`（仅回环）；跨机直连需显式 `--listen 0.0.0.0:7940`（监听非回环会告警）。`abx connect` 默认 `--local 127.0.0.1:0`（系统分配并打印实际地址）。
-- 安全与限额：控制协议与转发连接都校验共享 token（非空、常量时间比较）；`Register`/`Authorize`/`ListChrome` 及 allowlist 授权请求由 hub 校验 `node_key` 派生身份（未登记/密钥不匹配返回 `InvalidIdentity`，`source_node = "hub"` 仅本机回环）；token 只保存在 0600 配置（hub 自身的 `[node].network_token` 与 node 的 `[[node.hubs]].network_token`），不在日志/状态/错误信息中回显；`advertise` 必须是合法 `host:port`；并发连接上限 256（hub/node/本地转发器各自），每节点中继并发上限 256；同一 IP 60s 内鉴权失败 10 次封禁 30s；按 ADR 0017 + 0018，审批即信任且传输仍为明文 TCP 无 TLS（跨公网需 WireGuard/Tailscale/SSH），但资源授权有明确边界：cookie 出站由源节点 `send_cookie` 控制、sink 不做来源白名单；Chrome 入站由目标节点 `chrome_access`（默认 `all`）与 `allow_chrome` 控制，allowlist 连接使用 hub 签发的 30s 一次性 grant（绑定 hub/source/来源密钥摘要/port，最多 1024 条；目标节点消费 grant 时校验呈现者 `source_node` 与 `node_key` 摘要，失败不消耗 grant，并实时读配置复核）。
+- 安全与限额：控制协议与转发连接都校验共享 token（非空、常量时间比较）；`Register`/`Authorize`/`ListChrome` 及 allowlist 授权请求由 hub 校验 `node_key` 派生身份（未登记/密钥不匹配返回 `InvalidIdentity`；`source_node = "hub"` 仍仅允许本机回环，并须匹配 hub 自身 `role = "hub"` + `node_key` 派生的非空密钥摘要，空密钥/伪造密钥拒绝）；token 只保存在 0600 配置（hub 自身的 `[node].network_token` 与 node 的 `[[node.hubs]].network_token`），不在日志/状态/错误信息中回显；`advertise` 必须是合法 `host:port`；并发连接上限 256（hub/node/本地转发器各自），每节点中继并发上限 256；同一 IP 60s 内鉴权失败 10 次封禁 30s；按 ADR 0017 + 0018 + 0019，审批即信任且传输仍为明文 TCP 无 TLS（跨公网需 WireGuard/Tailscale/SSH），但资源授权有明确边界：cookie 出站由源节点 `send_cookie` 控制、sink 不做来源白名单；Chrome 入站由目标节点 `chrome_access`（默认 `all`）与 `allow_chrome` 控制，allowlist 连接使用 hub 签发的 30s 一次性 grant（绑定 hub/source/来源密钥摘要/port，最多 1024 条；目标节点消费 grant 时校验呈现者 `source_node` 与 `node_key` 摘要，失败不消耗 grant，并实时读配置复核）。
 - 目标端口白名单：默认只允许 `remote.port`（9222），sink 节点自动加入 9998，额外端口需 `[node].allowed_ports`；目标节点与 hub 双侧校验，端口 0 永远拒绝。
 - 中继：`RelayJoin` 必须带 `node_id` 且与 hub 记录的 `target_node` 一致；`stream_id` 由 CSPRNG 生成 16 字节 hex；目标节点失败/不可达通过 `RelayFailed` 快速回传；`pending_relays` 记录过期时间并在失败/超时/取消/新请求/节点离线时清理，晚到 `RelayJoin` 回错误后关闭连接。
 - 协议与连接加固：控制消息使用 `NodeEnvelope` 信封携带 `version`（当前 2，不支持版本断开）与可选 `req_id`（响应原样回显）；所有节点网络 TCP 连接启用 keepalive（30s 空闲 / 10s 间隔 / 3 次重试）；配置、state 与 session 注册表的读改写使用 `.lock` 进程间锁。
 - 可靠：控制连接双向 `Ping`/`Pong`（10s 间隔，35s 超时），node 断线按 2s→30s 指数退避 + 抖动重连；hub 可优雅关闭并通知节点；`--once` 转发中断返回非 0。
-- 初始化：`abx init --as hub|node` 合并 `[node]` 配置、保留 `allowed_ports`、`chrome_access` 与已有 `[[node.hubs]]`/`[[node.peers]]`、为旧无标记配置补 `# managed by abx` 标记（`uninstall` 可清理）、`--as hub` 清空上游 hubs 与 peers 与 node_key；id 缺省取主机名，hub 网络 token 缺省随机生成且不打印，node 缺省自动生成 `node_key` 且不要求 token；默认监听 hub `0.0.0.0:7940` / node `127.0.0.1:7940`；自动配置 cookie source/sink（source 仅准备本机 agentcookie 与 blocklist；sink 仅安装 `abx watch` 服务）；安装 `abx-hub`/`abx-node`（sink 额外 `abx-watch`）；`uninstall` 一并清理带托管标记的文件。
-- 诊断：`abx doctor` 增加 `node` 检查（network_token 或 node_key 任一有效；缺 hub 且未安装 hub 服务时 warn）；`abx status` 输出 `defaultCookieSource`、`cookieSources[{id,default,cookies,modifiedAt,statePath,stateExists}]` 与 `node{id,listen,hubs[{name,address,hasNetworkToken}],peers[{name,hub,nodeId,enabled,sendCookie,allowChrome}],hasNetworkToken,hasNodeKey,cookieSync,chromeAccess}`（字段名以实际 JSON 为准，不输出 token）。
+- 初始化：`abx init --as hub|node` 合并 `[node]` 配置、写入 `role`、保留 `allowed_ports`、`chrome_access` 与已有 `[[node.peers]]`、为旧无标记配置补 `# managed by abx` 标记（`uninstall` 可清理）；`--as hub` 清空上游 `[[node.hubs]]`（hub 不需要上游路由），但保留/生成 `node_key`（已有 key 不替换）；`--as node` 生成/保留 `node_key`；id 缺省取主机名，hub 网络 token 缺省随机生成且不打印，node 缺省自动生成 `node_key` 且不要求 token；默认监听 hub `0.0.0.0:7940` / node `127.0.0.1:7940`；自动配置 cookie source/sink（source 仅准备本机 agentcookie 与 blocklist；sink 仅安装 `abx watch` 服务）；安装 `abx-hub`/`abx-node`（sink 额外 `abx-watch`）；`uninstall` 一并清理带托管标记的文件。旧版 hub 配置（缺 `role`、无 hubs、有 `network_token`、缺 `node_key`）在 `abx hub` 启动或客户端命令加载时持锁原子迁移：补 `role = "hub"` 与 `node_key`（0600），保留 id/listen/token/peers 与审批注册表，不轮换 token；普通/mixed 配置不改写。
+- 诊断：`abx doctor` 增加 `node` 检查（network_token 或 node_key 任一有效；hub 角色必须有 node_key 并展示 self-uplink；普通 node 缺 hub 且未安装 hub 服务时 warn）；`abx status` 输出 `defaultCookieSource`、`cookieSources[{id,default,cookies,modifiedAt,statePath,stateExists}]` 与 `node{role,id,listen,hubs[{name,address,hasNetworkToken}],peers[{name,hub,nodeId,enabled,sendCookie,allowChrome}],hasNetworkToken,hasNodeKey,cookieSync,chromeAccess}`（字段名以实际 JSON 为准，不输出 token）。
 
 ## 7. 非功能需求
 

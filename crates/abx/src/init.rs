@@ -258,22 +258,18 @@ fn resolve_node_token(
 
 fn resolve_node_key(
     current: &abx_core::config::NodeConfig,
-    is_hub: bool,
     dry_run: bool,
     summary: &mut InitSummary,
 ) -> Result<Option<String>> {
-    if is_hub {
-        return Ok(None);
-    }
     if let Some(key) = current.node_key.clone().filter(|v| !v.trim().is_empty()) {
         return Ok(Some(key));
     }
     if dry_run {
-        summary.action("将自动生成节点密钥 node_key（用于向 hub 申请加入）");
+        summary.action("将自动生成节点身份根密钥 node_key（用于入网与访问其他节点）");
         return Ok(None);
     }
     let key = generate_node_token()?;
-    summary.action("已自动生成节点密钥 node_key（用于向 hub 申请加入）");
+    summary.action("已自动生成节点身份根密钥 node_key（用于入网与访问其他节点）");
     Ok(Some(key))
 }
 
@@ -447,7 +443,7 @@ fn build_node_config(
 ) -> Result<abx_core::config::NodeConfig> {
     let id = resolve_node_id(opts, current, is_hub, sys, summary);
     let token = resolve_node_token(current, is_hub, dry_run, summary)?;
-    let node_key = resolve_node_key(current, is_hub, dry_run, summary)?;
+    let node_key = resolve_node_key(current, dry_run, summary)?;
     let listen = resolve_node_listen(opts, current, is_hub);
     abx_core::parse_host_port(&listen)
         .map_err(|err| anyhow!("无效的 --listen 地址 `{listen}`：{err}"))?;
@@ -467,6 +463,11 @@ fn build_node_config(
     let hubs = if is_hub { Vec::new() } else { current.hubs.clone() };
     let peers = current.peers.clone();
     Ok(abx_core::config::NodeConfig {
+        role: Some(if is_hub {
+            abx_core::config::NodeRole::Hub
+        } else {
+            abx_core::config::NodeRole::Node
+        }),
         id: Some(id.trim().to_string()),
         listen,
         advertise,
@@ -1872,7 +1873,20 @@ mod tests {
         assert_eq!(config.node.id.as_deref(), Some("my-hub"));
         assert_eq!(config.node.network_token.len(), 64);
         assert_eq!(config.node.cookie_sync, CookieSyncMode::Sink);
-        assert!(config.node.node_key.is_none());
+        assert_eq!(config.node.role, Some(abx_core::config::NodeRole::Hub));
+        let node_key = config.node.node_key.expect("hub 应生成 node_key");
+        assert_eq!(node_key.len(), 64);
         assert!(sys.exists(&home.path().join(".config/systemd/user").join(UNIT_ABX_HUB)));
+
+        // 重复初始化保留既有 node_key 与 network_token，不重新审批。
+        let token = config.node.network_token.clone();
+        let reloaded = LoadedConfig {
+            config: Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap(),
+            ..loaded.clone()
+        };
+        run_init_with(&reloaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
+        let again = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
+        assert_eq!(again.node.network_token, token);
+        assert_eq!(again.node.node_key.as_deref(), Some(node_key.as_str()));
     }
 }

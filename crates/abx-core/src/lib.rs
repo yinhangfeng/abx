@@ -14,7 +14,7 @@ pub mod state;
 pub mod wrapper;
 
 pub use cdp::{CdpCookieParam, CdpSameSite, state_cookie_to_cdp_param};
-pub use config::{Config, ConfigError, DomainPattern, DomainRules, NodeConfig};
+pub use config::{Config, ConfigError, DomainPattern, DomainRules, NodeConfig, NodeRole};
 pub use net::{AddrError, HostPort, parse_host_port};
 pub use node::{
     ChromeNodeInfo, ErrorCode, GRANT_TTL_SECS, NODE_PROTOCOL_VERSION, NodeEnvelope, NodeMessage,

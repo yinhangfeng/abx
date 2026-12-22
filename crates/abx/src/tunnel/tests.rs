@@ -19,6 +19,11 @@ use super::*;
 
 static REGISTRY_COUNTER: AtomicUsize = AtomicUsize::new(0);
 const TEST_NODE_KEY: &str = "test-node-key-0123456789abcdef0123456789";
+const TEST_HUB_ROOT_KEY: &str = "test-hub-root-key-0123456789abcdef0123456789";
+
+fn test_hub_key_hash(hub_id: &str) -> String {
+    enroll::key_hash(&enroll::derive_hub_node_key(TEST_HUB_ROOT_KEY, hub_id))
+}
 
 fn approved_registry(ids: &[&str], path: Option<PathBuf>) -> PathBuf {
     let path = path.unwrap_or_else(|| {
@@ -91,11 +96,13 @@ fn spawn_hub_on(
     let token = token.to_string();
     let self_direct = listener.local_addr().ok().map(|addr| addr.to_string());
     let nodes_path = approved_leaf_registry();
+    let hub_key_hash = test_hub_key_hash(&hub_id);
     tokio::spawn(async move {
         let _ = serve_hub_with_registry(
             listener,
             hub_id,
             token,
+            hub_key_hash,
             self_direct,
             allowed_ports,
             nodes_path,
@@ -117,11 +124,13 @@ fn spawn_hub_on_with_shutdown(
     let token = token.to_string();
     let self_direct = listener.local_addr().ok().map(|addr| addr.to_string());
     let nodes_path = approved_leaf_registry();
+    let hub_key_hash = test_hub_key_hash(&hub_id);
     tokio::spawn(async move {
         let _ = serve_hub_with_registry(
             listener,
             hub_id,
             token,
+            hub_key_hash,
             self_direct,
             allowed_ports,
             nodes_path,
@@ -800,6 +809,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
             listener,
             "hub".to_string(),
             token,
+            test_hub_key_hash("hub"),
             Some(hub_addr.to_string()),
             vec![9222],
             nodes_clone,
@@ -916,6 +926,7 @@ async fn node_without_token_enrolls_persists_token_and_comes_online_after_approv
             hub_listener,
             "hub".to_string(),
             "secret".to_string(),
+            test_hub_key_hash("hub"),
             Some(hub_addr.to_string()),
             vec![],
             nodes_path,
@@ -988,6 +999,7 @@ async fn token_rotation_disconnects_node_and_it_re_enrolls_with_node_key() {
                 hub_listener,
                 "hub".to_string(),
                 "old-token".to_string(),
+                test_hub_key_hash("hub"),
                 Some(hub_addr.to_string()),
                 vec![],
                 nodes_path,
@@ -1325,6 +1337,189 @@ async fn spawn_allowlist_leaf(
     (leaf_addr, handle)
 }
 
+async fn spawn_allowlist_leaf_for_hub_source(
+    dir: &Path,
+    hub_addr: SocketAddr,
+    id: &str,
+    relay_only: bool,
+    allowed_ports: Vec<u16>,
+) -> (SocketAddr, JoinHandle<()>) {
+    let config_path = dir.join(format!("{id}-hub-source.toml"));
+    let remote_port = allowed_ports.first().copied().unwrap_or(9222);
+    std::fs::write(
+        &config_path,
+        format!(
+            "[remote]\nport = {remote_port}\n\n[node]\nid = \"{id}\"\nchrome_access = \"allowlist\"\n\n[[node.peers]]\nname = \"hub-self\"\nhub = \"hub\"\nnode_id = \"hub\"\nenabled = true\nsend_cookie = false\nallow_chrome = true\n"
+        ),
+    )
+    .unwrap();
+    let listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let leaf_addr = listener.local_addr().unwrap();
+    let advertise = if relay_only { "127.0.0.1:1".to_string() } else { leaf_addr.to_string() };
+    let node_id = id.to_string();
+    let serve_id = node_id.clone();
+    let handle = tokio::spawn(async move {
+        let _ = serve_node_with_identity(
+            listener,
+            serve_id,
+            "secret".to_string(),
+            Some(TEST_NODE_KEY.to_string()),
+            Some(advertise),
+            hub_addr,
+            allowed_ports,
+            Some(config_path),
+            None,
+            std::future::pending::<()>(),
+        )
+        .await;
+    });
+    wait_online(hub_addr, "secret", &node_id).await;
+    (leaf_addr, handle)
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "集成测试覆盖 hub 自身作为客户端经 allowlist 直连/中继、身份伪造拒绝与 grant 绑定"
+)]
+async fn chrome_allowlist_accepts_hub_as_client_with_derived_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (echo_addr, echo_task) = echo_server().await;
+    let allowed = vec![echo_addr.port()];
+    let (hub_addr, hub_task) = start_hub("hub", "secret", allowed.clone()).await;
+    let hub_key = enroll::derive_hub_node_key(TEST_HUB_ROOT_KEY, "hub");
+    assert_eq!(enroll::key_hash(&hub_key), test_hub_key_hash("hub"));
+
+    // hub 作为来源直连 allowlist 目标：自动 Authorize 拿到绑定 hub 密钥摘要的 grant 并消费成功。
+    let (direct_addr, direct_task) =
+        spawn_allowlist_leaf_for_hub_source(dir.path(), hub_addr, "leaf", false, allowed.clone())
+            .await;
+
+    let stream =
+        open_tunnel_with_identity(hub_addr, "secret", "hub", &hub_key, "leaf", echo_addr.port())
+            .await
+            .unwrap();
+    echo_roundtrip(stream, b"hub-direct").await;
+
+    // hub 的 ListChrome 使用自身派生身份可通过校验，且不会列出 hub 自身。
+    let listed = raw_exchange(
+        hub_addr,
+        &NodeMessage::ListChrome {
+            token: "secret".to_string(),
+            source_node: "hub".to_string(),
+            node_key: hub_key.clone(),
+        },
+    )
+    .await;
+    let nodes = match listed {
+        NodeMessage::ListChromeOk { nodes } => nodes,
+        other => panic!("期望 ListChromeOk，得到 {other:?}"),
+    };
+    assert!(nodes.iter().all(|node| node.node_id != "hub"), "hub 查询应排除自身: {nodes:?}");
+    let leaf = nodes.iter().find(|node| node.node_id == "leaf").expect("列表应包含 leaf");
+    assert!(leaf.online && leaf.allowed && leaf.chrome_listening, "{leaf:?}");
+    assert_eq!(leaf.chrome_port, echo_addr.port());
+
+    // 空密钥/伪造密钥不能冒充 hub 本机身份。
+    for bad_key in ["", "wrong-hub-key"] {
+        let rejected = raw_exchange(
+            hub_addr,
+            &NodeMessage::ListChrome {
+                token: "secret".to_string(),
+                source_node: "hub".to_string(),
+                node_key: bad_key.to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(&rejected, NodeMessage::Error { code: Some(ErrorCode::InvalidIdentity), message, .. } if message.contains("hub 本机身份密钥校验失败")),
+            "非法 hub 密钥应被拒绝，得到 {rejected:?}"
+        );
+    }
+
+    // grant 绑定 hub 的派生密钥摘要：冒用/空密钥不成功且不烧毁 grant。
+    let auth = raw_exchange(
+        hub_addr,
+        &NodeMessage::Authorize {
+            token: "secret".to_string(),
+            source_node: "hub".to_string(),
+            node_key: hub_key.clone(),
+            target_node: "leaf".to_string(),
+            target_port: echo_addr.port(),
+        },
+    )
+    .await;
+    let grant = match auth {
+        NodeMessage::AuthorizeOk { grant, expires_in_secs } => {
+            assert!(expires_in_secs > 0);
+            grant
+        }
+        other => panic!("期望 AuthorizeOk，得到 {other:?}"),
+    };
+    for bad_key in ["", "wrong-hub-key"] {
+        let forged = raw_exchange(
+            direct_addr,
+            &NodeMessage::Connect {
+                token: "secret".to_string(),
+                source_node: "hub".to_string(),
+                node_key: bad_key.to_string(),
+                target_port: echo_addr.port(),
+                grant: Some(grant.clone()),
+            },
+        )
+        .await;
+        assert!(
+            matches!(&forged, NodeMessage::Error { code: Some(ErrorCode::Forbidden), message, .. } if message.contains("来源密钥校验失败")),
+            "伪造 hub 密钥消费 grant 应被拒绝，得到 {forged:?}"
+        );
+    }
+    let mut stream = TcpStream::connect(direct_addr).await.unwrap();
+    write_message(
+        &mut stream,
+        &NodeMessage::Connect {
+            token: "secret".to_string(),
+            source_node: "hub".to_string(),
+            node_key: hub_key.clone(),
+            target_port: echo_addr.port(),
+            grant: Some(grant.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let reply = read_envelope(&mut stream).await.unwrap().unwrap();
+    assert!(matches!(reply.message, NodeMessage::ConnectOk), "{reply:?}");
+    echo_roundtrip(stream, b"hub-grant-once").await;
+    let reused = raw_exchange(
+        direct_addr,
+        &NodeMessage::Connect {
+            token: "secret".to_string(),
+            source_node: "hub".to_string(),
+            node_key: hub_key.clone(),
+            target_port: echo_addr.port(),
+            grant: Some(grant),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&reused, NodeMessage::Error { code: Some(ErrorCode::Forbidden), message, .. } if message.contains("无效或已过期")),
+        "hub grant 也应一次性，得到 {reused:?}"
+    );
+
+    // hub 经中继访问不可直连的 allowlist leaf：同样使用派生 hub 身份自动获取 grant。
+    let (_relay_addr, relay_task) =
+        spawn_allowlist_leaf_for_hub_source(dir.path(), hub_addr, "fake", true, allowed).await;
+    let stream =
+        open_tunnel_with_identity(hub_addr, "secret", "hub", &hub_key, "fake", echo_addr.port())
+            .await
+            .unwrap();
+    echo_roundtrip(stream, b"hub-relay").await;
+
+    direct_task.abort();
+    relay_task.abort();
+    hub_task.abort();
+    echo_task.abort();
+}
+
 #[tokio::test]
 async fn chrome_allowlist_relay_path_binds_grant_to_source() {
     let dir = tempfile::tempdir().unwrap();
@@ -1601,6 +1796,7 @@ async fn node_reloads_allowed_ports_and_fails_closed_on_invalid_config() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "集成测试覆盖多 source 原生 cookie 同步的完整段落")]
 async fn native_cookie_sync_pushes_multiple_sources_through_node_network() {
     use crate::cookie_sync::{
         ExportedCookie, default_source_path, push_snapshot_to, read_default_source,
@@ -1628,6 +1824,7 @@ async fn native_cookie_sync_pushes_multiple_sources_through_node_network() {
             hub_listener,
             "hub".to_string(),
             "secret".to_string(),
+            test_hub_key_hash("hub"),
             Some(hub_addr.to_string()),
             vec![sink_addr.port()],
             registry,

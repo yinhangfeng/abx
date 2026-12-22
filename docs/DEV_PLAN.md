@@ -141,7 +141,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 
 **M1.3 `abx relay`**
 
-- `abx relay [--listen host:port] [--target host:port]`（缺省读配置，默认 `127.0.0.1:9999` → `127.0.0.1:9999`；本机实际部署会用 `--listen 10.37.52.33:9999` 这类显式地址）。
+- `abx relay [--listen host:port] [--target host:port]`（缺省读配置，默认 `127.0.0.1:9999` → `127.0.0.1:9999`；本机实际部署会用 `--listen <hub-host>:9999` 这类显式地址）。
 - 用 `tokio::net::TcpListener` + 每连接 `tokio::spawn` 双向 `copy_bidirectional`；连接错误只记录日志并关闭该连接，不退出进程；支持 SIGINT/SIGTERM 优雅关闭。
 - `parse_host_port` 支持 `host:port`、`port`（缺省 127.0.0.1）和 `[::1]:port`，非法输入返回用法错误（退出码 2）。
 - 验收：集成测试（或用 `tokio::test`）起本地 echo server → relay → 客户端写读回显；目标端口不可达时 relay 仍存活、后续连接仍能成功。
@@ -368,7 +368,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
    - 官方 CLI 消费接口：`agentcookie cookies --domain <d> [--json]`；`abx agentcookie ...` 应原样透传。
 3. **sidecar `cookies-plain.db` schema**（n37 实测，1871 行）：表 `cookies`，列含 `creation_utc, host_key, top_frame_site_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc, has_expires, is_persistent, priority, samesite, source_scheme, source_port, last_update_utc, source_type, has_cross_site_ancestor`。`expires_utc` 是 Chrome 1601 微秒大整数（`13476619201693726` 级别），直接 SELECT 成 i64 会溢出 → `CAST(... AS TEXT)` 读出再解析。`samesite` 实际分布 -1/0/1/2；`value` 以 `agc1:` 开头为 sealed（需跳过）；`encrypted_value` 当前均空。
 4. **CDP 注入规则**：浏览器级 WebSocket 上发 `Storage.setCookies`；每 500 条分块、单块超时 15s；`__Host-` 强制 secure/path=/ 去 domain；前导点 domain 才写 `domain`；SameSite=None 非 Secure 降级 Lax；只增/覆盖不删。
-5. **n37 现状（参考）**：n37 IP `10.37.52.33`，Home 实际 `/data00/home/yinhangfeng`（`/home/yinhangfeng` 软链）；systemd `--user` 可用；`~/.local/bin` 在 PATH；有 Node 24.16.0 / agent-browser 0.45.0 在 `~/.nvm/versions/node/v24.16.0/bin`；Mac→n37 可直连 IP 任意端口与 22 端口，n37→Mac 不通。旧的 agentcookie source LaunchAgent 与 relay 正在运行（原型脚本），新 `abx` 落地后由用户决定是否替换。
+5. **n37 现状（参考）**：n37 内网地址（略），Home 实际 `/data00/home/yinhangfeng`（`/home/yinhangfeng` 软链）；systemd `--user` 可用；`~/.local/bin` 在 PATH；有 Node 24.16.0 / agent-browser 0.45.0 在 `~/.nvm/versions/node/v24.16.0/bin`；Mac→n37 可直连 IP 任意端口与 22 端口，n37→Mac 不通。旧的 agentcookie source LaunchAgent 与 relay 正在运行（原型脚本），新 `abx` 落地后由用户决定是否替换。
 6. **npm**：裸名 `abx`、`abw` 已被 npm 占位包占用（`abx@0.0.0`、`abw@1.0.0`），主包名用 `abx-cli`；平台子包命名 `abx-cli-<platform>`（见 `npm/abx-cli` 与 `scripts/publish-npm.sh`）。本地 npm 未登录，发布通过 GitHub Actions + `NPM_TOKEN`。
 
 ---
