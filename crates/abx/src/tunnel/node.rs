@@ -85,7 +85,7 @@ struct NodeState {
     grants: GrantStore,
 }
 
-/// 探测本机回环端口是否正在监听（用于 `abw --list-nodes` 的 Chrome 状态）。
+/// 探测本机回环端口是否正在监听（用于 `abw nodes` 的 Chrome 状态）。
 async fn probe_local_port(port: u16) -> bool {
     matches!(
         tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(("127.0.0.1", port)),)

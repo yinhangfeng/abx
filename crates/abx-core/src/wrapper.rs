@@ -13,22 +13,14 @@ pub const FLAG_NO_COOKIE_SYNC: &str = "--no-cookie-sync";
 pub const FLAG_STRICT_COOKIE_SYNC: &str = "--strict-cookie-sync";
 /// `--session-scope` 长选项：未显式指定 session 时按作用域（worktree/cwd/git-root）自动生成并注入 session id。
 pub const FLAG_SESSION_SCOPE: &str = "--session-scope";
-/// `--cookie-source` 长选项：指定使用 sink 上某个非默认 source 的 cookie。
+/// `--cookie-source` 长选项：指定使用哪个节点的 cookie（节点 id 或 `@local`）。
 pub const FLAG_COOKIE_SOURCE: &str = "--cookie-source";
+/// 保留的伪 cookie source：表示本机 Chrome。
+pub const COOKIE_SOURCE_LOCAL: &str = "@local";
 /// `--remote` 长选项。
 pub const FLAG_REMOTE: &str = "--remote";
 /// `--node` 长选项：经 abx 节点网络连接远端节点 Chrome。
 pub const FLAG_NODE: &str = "--node";
-/// `--list-nodes` 长选项：查询当前可连接的节点 Chrome。
-pub const FLAG_LIST_NODES: &str = "--list-nodes";
-/// `--list-cookie-sources` 长选项：查询 sink 上可用的 cookie source。
-pub const FLAG_LIST_COOKIE_SOURCES: &str = "--list-cookie-sources";
-/// 查询输出 JSON。
-pub const FLAG_JSON: &str = "--json";
-/// 查询包含不可用/离线项。
-pub const FLAG_ALL: &str = "--all";
-/// 查询指定 hub。
-pub const FLAG_HUB: &str = "--hub";
 /// agent-browser 的显式 state 选项。
 pub const FLAG_STATE: &str = "--state";
 /// agent-browser 的 CDP 选项。
@@ -48,17 +40,43 @@ pub enum WrapperError {
     #[error("无效的 --node 取值 `{0}`（需要 node_id 或 node_id:port）")]
     InvalidNode(String),
     /// `--cookie-source` 的取值非法。
-    #[error("无效的 --cookie-source 取值 `{0}`（需要 source id，仅允许字母、数字、-、_、.）")]
+    #[error(
+        "无效的 --cookie-source 取值 `{0}`（需要节点 id 或 @local；节点 id 仅允许字母、数字、-、_、.）"
+    )]
     InvalidCookieSource(String),
     /// `--session-scope` 的取值非法。
     #[error("无效的 --session-scope 取值 `{0}`（可选 worktree、cwd、git-root、off）")]
     InvalidSessionScope(String),
-    /// `--hub` 的取值非法（仅用于查询模式）。
-    #[error("无效的 --hub 取值 `{0}`（需要已配置的 hub 名称或地址）")]
-    InvalidHub(String),
-    /// 查询选项冲突。
-    #[error("--list-nodes 与 --list-cookie-sources 不能同时使用")]
-    ConflictingListFlags,
+    /// 多个 abw 扩展参数组合冲突。
+    #[error("{0}")]
+    ConflictingFlags(String),
+}
+
+/// 解析后的 Cookie 来源选择。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CookieSource {
+    /// 本机 Chrome（`@local`）。
+    Local,
+    /// sink 上某个 source 节点快照；若等于本机 `[node].id`，由 abw 解析为本机 Chrome。
+    Node(String),
+}
+
+impl CookieSource {
+    /// 解析 `--cookie-source` / `ABX_COOKIE_SOURCE` 的取值。
+    ///
+    /// # Errors
+    ///
+    /// 取值既不是 `@local` 也不是合法节点 id（或为保留值 `default`）时返回错误。
+    pub fn parse(raw: &str) -> Result<Self, WrapperError> {
+        let value = raw.trim();
+        if value == COOKIE_SOURCE_LOCAL {
+            return Ok(Self::Local);
+        }
+        if value.is_empty() || value == "default" || !is_valid_node_id(value) {
+            return Err(WrapperError::InvalidCookieSource(raw.to_string()));
+        }
+        Ok(Self::Node(value.to_string()))
+    }
 }
 
 /// `--node` 的取值：节点 id + 可选远端 Chrome 端口。
@@ -139,7 +157,8 @@ fn is_valid_hub_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn is_valid_hub_selector(value: &str) -> bool {
+#[must_use]
+pub fn is_valid_hub_selector(value: &str) -> bool {
     is_valid_hub_name(value) || (value.contains(':') && HostPort::parse(value).is_ok())
 }
 
@@ -215,7 +234,6 @@ impl SessionScope {
 
 /// 解析后的 `abw` 参数：wrapper 自身选项与要透传给 agent-browser 的参数。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[expect(clippy::struct_excessive_bools, reason = "WrapperArgs 直接映射 abw 的多个独立开关参数")]
 pub struct WrapperArgs {
     /// 是否出现 `--no-cookie-sync`。
     pub no_cookie_sync: bool,
@@ -228,17 +246,7 @@ pub struct WrapperArgs {
     /// `--node` 的取值（未出现为 `None`）。
     pub node: Option<NodeSpec>,
     /// `--cookie-source` 的取值（未出现为 `None`）。
-    pub cookie_source: Option<String>,
-    /// 查询当前可连接的节点 Chrome。
-    pub list_nodes: bool,
-    /// 查询 sink 上可用的 cookie source。
-    pub list_cookie_sources: bool,
-    /// 查询时包含离线/被拒绝项。
-    pub list_all: bool,
-    /// 查询输出 JSON。
-    pub list_json: bool,
-    /// 查询节点时指定 hub 名称。
-    pub list_hub: Option<String>,
+    pub cookie_source: Option<CookieSource>,
     /// 透传给 agent-browser 的参数（已去掉 `--` 分隔符）。
     pub pass: Vec<String>,
 }
@@ -247,26 +255,21 @@ pub struct WrapperArgs {
 ///
 /// 规则：
 /// - `--` 之后的所有参数原样透传；
-/// - `--no-cookie-sync`、`--strict-cookie-sync`、`--session-scope <scope>`、`--remote[=value]` 被 abw 消费；
+/// - `--no-cookie-sync`、`--strict-cookie-sync`、`--session-scope <scope>`、`--cookie-source <node-id|@local>`、
+///   `--remote[=value]`、`--node <spec>` 被 abw 消费；
 /// - `--remote` 后紧跟的 token 只有看起来像端口（纯数字）或 `host:port` 时才作为取值，
 ///   否则视为裸 `--remote` 并把该 token 留给 agent-browser；
-/// - 其余参数保持顺序透传。
+/// - 其余参数保持顺序透传；
+/// - 外部浏览器目标与 Cookie 参数互斥，冲突在解析结束时直接拒绝。
 ///
 /// # Errors
 ///
-/// `--remote` 的取值非法时返回 [`WrapperError::InvalidRemote`]。
+/// 参数取值非法或组合冲突时返回 [`WrapperError`]。
 pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
     let mut parsed = WrapperArgs::default();
-    let query_mode = argv
-        .iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| matches!(arg.as_str(), FLAG_LIST_NODES | FLAG_LIST_COOKIE_SOURCES));
     let mut i = 0;
     while i < argv.len() {
         let arg = argv[i].as_str();
-        if query_mode && consume_query_flag(argv, &mut i, &mut parsed)? {
-            continue;
-        }
         if arg == "--" {
             // 保留 `--` 分隔符，确保后续以 `-` 开头的参数在 agent-browser 侧仍被当作位置参数
             if i + 1 < argv.len() {
@@ -297,17 +300,14 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
             let Some(next) = argv.get(i + 1) else {
                 return Err(WrapperError::InvalidCookieSource(String::new()));
             };
-            if next.starts_with('-') || next == "default" || !is_valid_node_id(next) {
+            if next.starts_with('-') {
                 return Err(WrapperError::InvalidCookieSource(next.clone()));
             }
-            parsed.cookie_source = Some(next.clone());
+            parsed.cookie_source = Some(CookieSource::parse(next)?);
             i += 2;
             continue;
         } else if let Some(value) = arg.strip_prefix("--cookie-source=") {
-            if value.is_empty() || value == "default" || !is_valid_node_id(value) {
-                return Err(WrapperError::InvalidCookieSource(value.to_string()));
-            }
-            parsed.cookie_source = Some(value.to_string());
+            parsed.cookie_source = Some(CookieSource::parse(value)?);
         } else if arg == FLAG_NODE {
             let Some(next) = argv.get(i + 1) else {
                 return Err(WrapperError::InvalidNode(String::new()));
@@ -337,58 +337,102 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
         }
         i += 1;
     }
-    if parsed.list_nodes && parsed.list_cookie_sources {
-        return Err(WrapperError::ConflictingListFlags);
-    }
+    validate_cli_conflicts(&parsed)?;
     Ok(parsed)
 }
 
-fn consume_query_flag(
-    argv: &[String],
-    index: &mut usize,
-    parsed: &mut WrapperArgs,
-) -> Result<bool, WrapperError> {
-    let arg = argv[*index].as_str();
-    if arg == FLAG_LIST_NODES {
-        parsed.list_nodes = true;
-        *index += 1;
-        return Ok(true);
-    }
-    if arg == FLAG_LIST_COOKIE_SOURCES {
-        parsed.list_cookie_sources = true;
-        *index += 1;
-        return Ok(true);
-    }
-    if arg == FLAG_ALL {
-        parsed.list_all = true;
-        *index += 1;
-        return Ok(true);
-    }
-    if arg == FLAG_JSON {
-        parsed.list_json = true;
-        *index += 1;
-        return Ok(true);
-    }
-    if arg == FLAG_HUB {
-        let Some(next) = argv.get(*index + 1) else {
-            return Err(WrapperError::InvalidHub(String::new()));
-        };
-        if !is_valid_hub_selector(next) {
-            return Err(WrapperError::InvalidHub(next.clone()));
+/// 校验 CLI 扩展参数的组合冲突（环境变量不在此层处理）。
+fn validate_cli_conflicts(parsed: &WrapperArgs) -> Result<(), WrapperError> {
+    let has_cdp = has_flag(&parsed.pass, FLAG_CDP);
+    let has_auto = has_flag(&parsed.pass, FLAG_AUTO_CONNECT);
+    let has_pin_tab = has_flag(&parsed.pass, "--pin-tab");
+    if parsed.node.is_some() {
+        if parsed.remote.is_some() {
+            return Err(WrapperError::ConflictingFlags(
+                "--node 不能与 --remote 同时使用".to_string(),
+            ));
         }
-        parsed.list_hub = Some(next.clone());
-        *index += 2;
-        return Ok(true);
-    }
-    if let Some(value) = arg.strip_prefix("--hub=") {
-        if !is_valid_hub_selector(value) {
-            return Err(WrapperError::InvalidHub(value.to_string()));
+        if has_cdp {
+            return Err(WrapperError::ConflictingFlags(
+                "--node 不能与 --cdp 同时使用（--node 会展开为 --cdp <本地端口>）".to_string(),
+            ));
         }
-        parsed.list_hub = Some(value.to_string());
-        *index += 1;
-        return Ok(true);
+        if has_auto {
+            return Err(WrapperError::ConflictingFlags(
+                "--node 不能与 --auto-connect 同时使用".to_string(),
+            ));
+        }
+        if has_pin_tab {
+            return Err(WrapperError::ConflictingFlags(
+                "--node 不能与 --pin-tab 同时使用（--node 会展开为 --pin-tab）".to_string(),
+            ));
+        }
     }
-    Ok(false)
+    if parsed.remote.is_some() {
+        if has_cdp {
+            return Err(WrapperError::ConflictingFlags(
+                "--remote 不能与 --cdp 同时使用（--remote 会展开为 --cdp）".to_string(),
+            ));
+        }
+        if has_auto {
+            return Err(WrapperError::ConflictingFlags(
+                "--remote 不能与 --auto-connect 同时使用".to_string(),
+            ));
+        }
+        if has_pin_tab {
+            return Err(WrapperError::ConflictingFlags(
+                "--remote 不能与 --pin-tab 同时使用（--remote 会展开为 --pin-tab）".to_string(),
+            ));
+        }
+    }
+    if has_cdp && has_auto {
+        return Err(WrapperError::ConflictingFlags(
+            "--cdp 不能与 --auto-connect 同时使用".to_string(),
+        ));
+    }
+    if parsed.no_cookie_sync && parsed.strict_cookie_sync {
+        return Err(WrapperError::ConflictingFlags(
+            "--no-cookie-sync 与 --strict-cookie-sync 不能同时使用".to_string(),
+        ));
+    }
+    if parsed.no_cookie_sync && parsed.cookie_source.is_some() {
+        return Err(WrapperError::ConflictingFlags(
+            "--no-cookie-sync 与 --cookie-source 不能同时使用".to_string(),
+        ));
+    }
+    let external = parsed.remote.is_some() || parsed.node.is_some() || has_cdp || has_auto;
+    let has_cookie_flags =
+        parsed.no_cookie_sync || parsed.strict_cookie_sync || parsed.cookie_source.is_some();
+    if external && has_cookie_flags {
+        return Err(WrapperError::ConflictingFlags(
+            "外部浏览器目标（--remote/--node/--cdp/--auto-connect）不能与 Cookie 参数（--cookie-source/--no-cookie-sync/--strict-cookie-sync）同时使用".to_string(),
+        ));
+    }
+    if has_flag(&parsed.pass, FLAG_STATE) && has_cookie_flags {
+        return Err(WrapperError::ConflictingFlags(
+            "显式 --state 不能与 Cookie 参数（--cookie-source/--no-cookie-sync/--strict-cookie-sync）同时使用".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// 环境变量 `AGENT_BROWSER_STATE` 与 CLI Cookie 参数的冲突校验。
+///
+/// # Errors
+///
+/// 设置了 `AGENT_BROWSER_STATE` 且同时出现 CLI Cookie 参数时返回错误。
+pub fn validate_env_state_conflicts(
+    parsed: &WrapperArgs,
+    env_state_set: bool,
+) -> Result<(), WrapperError> {
+    if env_state_set
+        && (parsed.no_cookie_sync || parsed.strict_cookie_sync || parsed.cookie_source.is_some())
+    {
+        return Err(WrapperError::ConflictingFlags(
+            "设置 AGENT_BROWSER_STATE 时不能同时使用 --cookie-source/--no-cookie-sync/--strict-cookie-sync".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn looks_like_remote_spec(token: &str) -> bool {
@@ -871,10 +915,8 @@ mod tests {
         assert_eq!(parsed.remote, Some(RemoteSpec::Default));
         assert_eq!(parsed.pass, args(&["open", "https://x"]));
 
-        let parsed = parse_args(&args(&["--remote", "--no-cookie-sync", "open"])).unwrap();
-        assert_eq!(parsed.remote, Some(RemoteSpec::Default));
-        assert!(parsed.no_cookie_sync);
-        assert_eq!(parsed.pass, args(&["open"]));
+        // 外部目标与 Cookie 参数冲突直接拒绝
+        assert!(parse_args(&args(&["--remote", "--no-cookie-sync", "open"])).is_err());
 
         // 默认端口来自配置
         let mut inp = input(&parsed, "/s.json");
@@ -951,11 +993,39 @@ mod tests {
     }
 
     #[test]
-    fn remote_wins_over_no_cookie_sync() {
-        let parsed =
-            parse_args(&args(&["--remote", "--no-cookie-sync", "--session", "s", "open"])).unwrap();
-        let plan = build_plan(&input(&parsed, "/s.json"));
-        assert_eq!(plan.mode, LaunchMode::External);
+    fn external_targets_conflict_with_cookie_flags_and_each_other() {
+        for raw in [
+            vec!["--remote", "--no-cookie-sync", "--session", "s", "open"],
+            vec!["--remote", "--strict-cookie-sync", "--session", "s", "open"],
+            vec!["--node", "mac-1", "--cookie-source", "@local", "open"],
+            vec!["--cdp", "9222", "--cookie-source", "mac-2", "open"],
+            vec!["--auto-connect", "--no-cookie-sync", "open"],
+            vec!["--remote", "--cdp", "9222", "open"],
+            vec!["--remote", "--auto-connect", "open"],
+            vec!["--cdp", "9222", "--auto-connect", "open"],
+            vec!["--remote", "--pin-tab", "open"],
+        ] {
+            assert!(parse_args(&args(&raw)).is_err(), "应拒绝 {raw:?}");
+        }
+        assert!(
+            parse_args(&args(&["--state", "/mine.json", "--cookie-source", "@local", "open"]))
+                .is_err()
+        );
+        assert!(parse_args(&args(&["--state", "/mine.json", "--no-cookie-sync", "open"])).is_err());
+        assert!(parse_args(&args(&["--no-cookie-sync", "--strict-cookie-sync", "open"])).is_err());
+        assert!(
+            parse_args(&args(&["--no-cookie-sync", "--cookie-source", "@local", "open"])).is_err()
+        );
+    }
+
+    #[test]
+    fn env_state_conflicts_with_cli_cookie_flags() {
+        let parsed = parse_args(&args(&["--cookie-source", "@local", "open"])).unwrap();
+        assert!(validate_env_state_conflicts(&parsed, true).is_err());
+        let parsed = parse_args(&args(&["open"])).unwrap();
+        assert!(validate_env_state_conflicts(&parsed, true).is_ok());
+        let parsed = parse_args(&args(&["--cookie-source", "@local", "open"])).unwrap();
+        assert!(validate_env_state_conflicts(&parsed, false).is_ok());
     }
 
     #[test]
@@ -1003,22 +1073,29 @@ mod tests {
     fn cookie_source_flag_and_equals_are_consumed_and_validated() {
         let parsed =
             parse_args(&args(&["--cookie-source", "mac-2", "--session", "s", "open"])).unwrap();
-        assert_eq!(parsed.cookie_source.as_deref(), Some("mac-2"));
+        assert_eq!(parsed.cookie_source, Some(CookieSource::Node("mac-2".into())));
         assert_eq!(parsed.pass, args(&["--session", "s", "open"]));
         let parsed = parse_args(&args(&["--cookie-source=mac-3", "open"])).unwrap();
-        assert_eq!(parsed.cookie_source.as_deref(), Some("mac-3"));
+        assert_eq!(parsed.cookie_source, Some(CookieSource::Node("mac-3".into())));
         assert_eq!(parsed.pass, args(&["open"]));
+        let parsed = parse_args(&args(&["--cookie-source", "@local", "open"])).unwrap();
+        assert_eq!(parsed.cookie_source, Some(CookieSource::Local));
         let parsed = parse_args(&args(&["--cookie-source", "open", "https://x"])).unwrap();
-        assert_eq!(parsed.cookie_source.as_deref(), Some("open"));
+        assert_eq!(parsed.cookie_source, Some(CookieSource::Node("open".into())));
         assert_eq!(parsed.pass, args(&["https://x"]));
         for bad in [
             "--cookie-source=../evil",
             "--cookie-source=default",
             "--cookie-source=",
             "--cookie-source=-h",
+            "--cookie-source=@other",
         ] {
             assert!(parse_args(&args(&[bad, "open"])).is_err(), "应拒绝 {bad}");
         }
+        assert!(CookieSource::parse("default").is_err());
+        assert!(CookieSource::parse("").is_err());
+        assert_eq!(CookieSource::parse("@local").unwrap(), CookieSource::Local);
+        assert_eq!(CookieSource::parse(" mac-2 ").unwrap(), CookieSource::Node("mac-2".into()));
         // `--` 之后原样透传
         let parsed = parse_args(&args(&["--", "--cookie-source", "mac-2", "open"])).unwrap();
         assert!(parsed.cookie_source.is_none());
@@ -1026,27 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn list_query_flags_are_parsed_after_list_flag() {
-        let parsed =
-            parse_args(&args(&["--list-nodes", "--hub", "win11", "--all", "--json"])).unwrap();
-        assert!(parsed.list_nodes);
-        assert_eq!(parsed.list_hub.as_deref(), Some("win11"));
-        assert!(parsed.list_all);
-        assert!(parsed.list_json);
-        assert_eq!(parsed.pass, Vec::<String>::new());
-
-        let parsed = parse_args(&args(&["--list-cookie-sources", "--json"])).unwrap();
-        assert!(parsed.list_cookie_sources);
-        assert!(parsed.list_json);
-        assert!(!parsed.list_nodes);
-
-        assert!(parse_args(&args(&["--list-nodes", "--list-cookie-sources"])).is_err());
-        assert!(parse_args(&args(&["--list-nodes", "--hub", "bad hub"])).is_err());
-        assert!(parse_args(&args(&["--list-nodes", "--hub"])).is_err());
-        let parsed =
-            parse_args(&args(&["--json", "--hub=10.66.0.5:7940", "--list-nodes"])).unwrap();
-        assert_eq!(parsed.list_hub.as_deref(), Some("10.66.0.5:7940"));
-        assert!(parsed.list_json);
+    fn node_hub_specs_parse_and_query_flags_are_passthrough() {
         let parsed = parse_args(&args(&["--node", "10.66.0.5:7940/n37:9222", "open"])).unwrap();
         let node = parsed.node.unwrap();
         assert_eq!(node.hub.as_deref(), Some("10.66.0.5:7940"));
@@ -1057,13 +1114,17 @@ mod tests {
         assert_eq!(node.hub.as_deref(), Some("win11"));
         assert_eq!(node.node_id, "leaf");
         assert_eq!(node.port, None);
-        // 普通透传模式不消费 --json / --all / --hub
-        let parsed = parse_args(&args(&["--json", "open"])).unwrap();
-        assert!(!parsed.list_json);
-        assert_eq!(parsed.pass, args(&["--json", "open"]));
-        let parsed = parse_args(&args(&["--", "--list-nodes"])).unwrap();
-        assert!(!parsed.list_nodes);
-        assert_eq!(parsed.pass, args(&["--", "--list-nodes"]));
+        // 查询已改为子命令；根级 --json / --all / --hub / --list-* 不再被 abw 消费
+        for raw in [
+            vec!["--json", "open"],
+            vec!["--all", "open"],
+            vec!["--hub", "win11", "open"],
+            vec!["--list-nodes"],
+            vec!["--list-cookie-sources"],
+        ] {
+            let parsed = parse_args(&args(&raw)).unwrap();
+            assert_eq!(parsed.pass, args(&raw));
+        }
     }
 
     #[test]

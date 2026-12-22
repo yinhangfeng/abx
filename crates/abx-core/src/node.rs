@@ -53,7 +53,7 @@ pub enum ErrorCode {
     Forbidden,
 }
 
-/// 一个节点可供 `abw --list-nodes` 展示的 Chrome 状态。
+/// 一个节点可供 `abw nodes` 展示的 Chrome 状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChromeNodeInfo {

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use abx_core::config::{COOKIE_SINK_PORT, Config, CookieSyncMode};
-use abx_core::state::CHROME_EPOCH_OFFSET_SECS;
+use abx_core::state::{CHROME_EPOCH_OFFSET_SECS, SidecarRow, StateBuildStats};
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
@@ -297,6 +297,68 @@ pub fn sync_options_for_source(
     })
 }
 
+/// `abw` 本机 Chrome 登录态的专用 state 路径。
+///
+/// - source 角色：与默认 `state_path` 相同（`<cache>/state.json`）；
+/// - 其他角色（sink/off）：独立放在 `<cache>/states/@local.json`，避免覆盖要推送给
+///   远端 sink 的默认快照或 sink 上默认 source 的 state。
+#[must_use]
+pub fn local_state_path(loaded: &LoadedConfig) -> PathBuf {
+    if loaded.config.node.cookie_sync == CookieSyncMode::Source {
+        loaded.state_path().to_path_buf()
+    } else {
+        loaded.paths.cache_dir.join("states").join("@local.json")
+    }
+}
+
+/// 构造本机 Chrome 导出的 state 写入选项（不读取 sidecar）。
+#[must_use]
+pub fn local_sync_options(loaded: &LoadedConfig) -> crate::sync::SyncOptions {
+    crate::sync::SyncOptions {
+        state_path: local_state_path(loaded),
+        sidecar_db: loaded.sidecar_db().to_path_buf(),
+        rules: loaded.rules.clone(),
+        max_cookies: loaded.max_cookies,
+        force: true,
+        now_unix_secs: unix_now(),
+    }
+}
+
+/// 把一条 `agentcookie export` 结果转换为 sidecar 行（保留 host-only/domain、Secure、
+/// HttpOnly、SameSite 与过期时间）。
+#[must_use]
+pub fn exported_cookie_row(cookie: &ExportedCookie, now_unix_secs: i64) -> SidecarRow {
+    let persistent = cookie.expiration_date.is_some();
+    let expires_text = cookie
+        .expiration_date
+        .map_or(0, |secs| {
+            #[allow(clippy::cast_possible_truncation)]
+            let secs = secs.floor() as i128;
+            (secs + CHROME_EPOCH_OFFSET_SECS) * 1_000_000
+        })
+        .to_string();
+    let samesite = match cookie.same_site.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("none") => 0,
+        Some("lax") => 1,
+        Some("strict") => 2,
+        _ => -1,
+    };
+    let now_micros = (i128::from(now_unix_secs) + CHROME_EPOCH_OFFSET_SECS) * 1_000_000;
+    SidecarRow {
+        host_key: cookie.domain.clone(),
+        name: cookie.name.clone(),
+        value: cookie.value.clone(),
+        path: if cookie.path.is_empty() { "/".to_string() } else { cookie.path.clone() },
+        expires_utc: Some(expires_text),
+        last_access_utc: Some(now_micros.to_string()),
+        is_secure: cookie.secure,
+        is_httponly: cookie.http_only,
+        has_expires: persistent,
+        is_persistent: persistent,
+        samesite,
+    }
+}
+
 /// 把导出的 cookie 写入某个 source 的 sidecar SQLite（原子替换，0600）。
 ///
 /// # Errors
@@ -333,43 +395,27 @@ pub fn write_source_sidecar(
             );",
         )
         .context("创建 cookies 表失败")?;
-        let now_micros = (i128::from(now_unix_secs) + CHROME_EPOCH_OFFSET_SECS) * 1_000_000;
-        let now_micros_text = now_micros.to_string();
+        let now_micros_text =
+            ((i128::from(now_unix_secs) + CHROME_EPOCH_OFFSET_SECS) * 1_000_000).to_string();
         for cookie in cookies {
-            let persistent = cookie.expiration_date.is_some();
-            let expires_text = cookie
-                .expiration_date
-                .map_or(0, |secs| {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let secs = secs.floor() as i128;
-                    (secs + CHROME_EPOCH_OFFSET_SECS) * 1_000_000
-                })
-                .to_string();
-            let samesite = match cookie.same_site.as_deref().map(str::to_ascii_lowercase).as_deref()
-            {
-                Some("none") => 0,
-                Some("lax") => 1,
-                Some("strict") => 2,
-                _ => -1,
-            };
-            let path_value = if cookie.path.is_empty() { "/" } else { cookie.path.as_str() };
+            let row = exported_cookie_row(cookie, now_unix_secs);
             conn.execute(
                 "INSERT INTO cookies (creation_utc, host_key, name, value, path, expires_utc, \
                  is_secure, is_httponly, last_access_utc, has_expires, is_persistent, samesite) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     now_micros_text,
-                    cookie.domain,
-                    cookie.name,
-                    cookie.value,
-                    path_value,
-                    expires_text,
-                    i64::from(cookie.secure),
-                    i64::from(cookie.http_only),
-                    now_micros_text,
-                    i64::from(persistent),
-                    i64::from(persistent),
-                    samesite,
+                    row.host_key,
+                    row.name,
+                    row.value,
+                    row.path,
+                    row.expires_utc,
+                    i64::from(row.is_secure),
+                    i64::from(row.is_httponly),
+                    row.last_access_utc,
+                    i64::from(row.has_expires),
+                    i64::from(row.is_persistent),
+                    row.samesite,
                 ],
             )
             .context("写入 sidecar cookie 失败")?;
@@ -979,31 +1025,28 @@ async fn source_worker_tick(
     Ok(())
 }
 
-/// 调用本机 agentcookie 二进制执行 `export` 并解析 JSON 数组。
+/// 同步调用本机 agentcookie 二进制执行 `export` 并解析 JSON 数组。
 ///
 /// # Errors
 ///
 /// 找不到 agentcookie、进程失败、超时或输出不是合法 JSON 时返回错误。
-pub async fn export_local_cookies(home: &Path) -> Result<Vec<ExportedCookie>> {
+pub fn export_local_cookies_blocking(home: &Path) -> Result<Vec<ExportedCookie>> {
     let paths = abx_core::paths::Paths::resolve(home, |key| std::env::var(key).ok());
     let get_env = |key: &str| std::env::var(key).ok();
     let sys = crate::system::RealSystem;
     let binary = crate::agentcookie::resolve_binary(&paths, &get_env, &sys).ok_or_else(|| {
-        anyhow!("未找到 agentcookie 二进制（请先执行 abx init 或设置 ABX_AGENTCOOKIE）")
+        anyhow!(
+            "未找到 agentcookie 二进制（请先执行 abx init 或设置 ABX_AGENTCOOKIE；本机 Chrome Cookie 需要它）"
+        )
     })?;
     let config_dir = home.join(".config/agentcookie");
-    let home_owned = home.to_path_buf();
-    let output = tokio::task::spawn_blocking(move || -> Result<std::process::Output> {
-        std::fs::create_dir_all(&config_dir).ok();
-        std::process::Command::new(&binary)
-            .arg("--config-dir")
-            .arg(&config_dir)
-            .arg("export")
-            .output()
-            .with_context(|| format!("执行 agentcookie export 失败: {}", binary.display()))
-    })
-    .await
-    .context("agentcookie export 任务失败")??;
+    std::fs::create_dir_all(&config_dir).ok();
+    let output = std::process::Command::new(&binary)
+        .arg("--config-dir")
+        .arg(&config_dir)
+        .arg("export")
+        .output()
+        .with_context(|| format!("执行 agentcookie export 失败: {}", binary.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!(
@@ -1013,11 +1056,37 @@ pub async fn export_local_cookies(home: &Path) -> Result<Vec<ExportedCookie>> {
         ));
     }
     serde_json::from_slice::<Vec<ExportedCookie>>(&output.stdout).with_context(|| {
-        format!(
-            "解析 agentcookie export 输出失败（目录 {}）",
-            home_owned.join(".config/agentcookie").display()
-        )
+        format!("解析 agentcookie export 输出失败（目录 {}）", config_dir.display())
     })
+}
+
+/// 调用本机 agentcookie 二进制执行 `export` 并解析 JSON 数组。
+///
+/// # Errors
+///
+/// 同 [`export_local_cookies_blocking`]。
+pub async fn export_local_cookies(home: &Path) -> Result<Vec<ExportedCookie>> {
+    let home_owned = home.to_path_buf();
+    tokio::task::spawn_blocking(move || export_local_cookies_blocking(&home_owned))
+        .await
+        .context("agentcookie export 任务失败")?
+}
+
+/// 按需导出本机 Chrome Cookie 并写入 storageState（不创建本地 sidecar）。
+///
+/// 每次调用都会重新导出并覆盖目标 state；即使导出结果为空也写入空 state，
+/// 从而反映用户在 Chrome 中已退出登录。state 文件由 [`crate::sync::write_state_rows`]
+/// 以 `0600` 原子写入。
+///
+/// # Errors
+///
+/// agentcookie 缺失/失败、输出非法或写入 state 失败时返回错误。
+pub fn refresh_local_state(loaded: &LoadedConfig) -> Result<StateBuildStats> {
+    let options = local_sync_options(loaded);
+    let cookies = export_local_cookies_blocking(&loaded.paths.home)?;
+    let rows: Vec<SidecarRow> =
+        cookies.iter().map(|cookie| exported_cookie_row(cookie, options.now_unix_secs)).collect();
+    crate::sync::write_state_rows(&options, &rows)
 }
 
 /// 是否配置了可用的 source 目标（供 init/status 提示）。
@@ -1031,7 +1100,7 @@ pub fn enabled_target_count(node: &abx_core::config::NodeConfig) -> usize {
 /// # Errors
 ///
 /// 同 [`crate::sync::read_sidecar`]。
-pub fn read_source_rows(path: &Path) -> Result<Vec<abx_core::state::SidecarRow>> {
+pub fn read_source_rows(path: &Path) -> Result<Vec<SidecarRow>> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1042,7 +1111,7 @@ pub fn read_source_rows(path: &Path) -> Result<Vec<abx_core::state::SidecarRow>>
          is_persistent, samesite FROM cookies",
     )?;
     let rows = stmt.query_map([], |row| {
-        Ok(abx_core::state::SidecarRow {
+        Ok(SidecarRow {
             host_key: row.get::<_, String>(0)?,
             name: row.get::<_, String>(1)?,
             value: row.get::<_, String>(2)?,

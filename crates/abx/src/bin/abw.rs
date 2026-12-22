@@ -9,55 +9,94 @@ use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use abx::agent_browser::{AgentBrowser, SessionQuerier};
 use abx::config::LoadedConfig;
 use abx::registry::RegistryStore;
+use abx_core::config::CookieSyncMode;
 use abx_core::paths::Paths;
 use abx_core::wrapper::{
-    FLAG_AUTO_CONNECT, FLAG_CDP, LaunchMode, Plan, PlanInput, RemoteSpec, SessionScope,
-    WrapperArgs, build_plan, has_flag, is_info_command, is_truthy, parse_args,
-    resolve_session_name, strip_state_injection,
+    COOKIE_SOURCE_LOCAL, CookieSource, FLAG_AUTO_CONNECT, FLAG_CDP, FLAG_STATE, LaunchMode, Plan,
+    PlanInput, RemoteSpec, SessionScope, WrapperArgs, build_plan, has_flag, is_info_command,
+    is_truthy, is_valid_hub_selector, parse_args, resolve_session_name, strip_state_injection,
+    validate_env_state_conflicts,
 };
 
 const HELP: &str = "\
 --- abw 扩展 ---
 
-abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）
+abw — agent-browser wrapper（按需准备 Cookie state 并注入 --state）
 
 用法:
   abw [选项] [--] <agent-browser 参数...>
+  abw nodes [--hub <HUB>] [--all] [--json]
+  abw cookie-sources [--json]
   abw skill install [--force] [--dry-run]
   abw skill uninstall [--dry-run]
 
-选项:
-  --no-cookie-sync          关闭 cookie 同步：不刷新 state、不注入 --state，
-                            并在注册表把该 session 标记为 disabled（watcher 不碰）
+Cookie 来源:
+  --cookie-source <NODE_ID|@local>
+                            指定用于新受管 session 的 Cookie 来源：
+                            @local 或本机 [node].id → 本机 Chrome（按需导出，不创建 sidecar）
+                            其他 node id → sink 上该 source 的快照
+                            省略时按角色：source→本机 Chrome；sink→默认 source 快照；
+                            off→不注入。也可用环境变量 ABX_COOKIE_SOURCE
+  --no-cookie-sync          关闭 Cookie 读取/注入，并把 session 标记为 disabled；
                             也可用环境变量 ABX_NO_COOKIE_SYNC=1
-  --strict-cookie-sync      state 同步失败时中止（默认只告警并继续启动）
+  --strict-cookie-sync      刷新/导出失败时中止（默认只告警并继续启动；本机导出失败时
+                            本次不注入旧 state）
+
+外部 Chrome 目标（连接原浏览器，不导出/不注入 Cookie，也不新起浏览器）:
+  --remote [PORT|HOST:PORT] 连接本机正在运行的 Chrome：展开为 --cdp <PORT> --pin-tab
+                            （默认端口取配置 remote.port / ABX_REMOTE_PORT / 9222）
+  --node [<HUB>/]<ID[:PORT]> 经 abx 节点网络连接远端节点 Chrome：先建立本地转发，
+                            再展开为 --cdp <本地端口> --pin-tab
+  --cdp / --auto-connect    透传给 agent-browser 连接已有 Chrome（同样属于外部目标）
+  以上外部目标只能选一种，且不能与任何 Cookie 参数或显式 --state 同时使用。
+
+Session:
   --session-scope <worktree|cwd|git-root|off>
                             未显式传 --session / AGENT_BROWSER_SESSION 时，按所选作用域
                             自动生成 session id（abw-<scope>-<hash>）并注入 --session；
                             off 显式关闭；也可用环境变量 ABX_SESSION_SCOPE 设置
-  --cookie-source <SOURCE>  使用 sink 上指定 source 的 cookie（默认用 sink 的默认 source；
-                            也可用环境变量 ABX_COOKIE_SOURCE；非默认 source 的 state 独立存放）
-  --remote [PORT|HOST:PORT] 连接 Mac Chrome：展开为 --cdp <PORT> --pin-tab
-                            （默认端口取配置 remote.port / ABX_REMOTE_PORT / 9222）
-  --node [<HUB>/]<ID[:PORT]> 经 abx 节点网络连接远端节点 Chrome：先建立本地转发，
-                            再展开为 --cdp <本地端口> --pin-tab
-                            （只配置一个 hub 时可省略 <HUB>/，多 hub 时用它选择
-                            经哪个已配置 hub 路由；端口缺省取 remote.port / 9222；
-                            不能与 --remote / --cdp / --auto-connect / --pin-tab 同时使用）
-  --list-nodes [--hub <HUB>] [--all] [--json]
-                            查询当前可连接的节点 Chrome（默认只显示 online 且允许访问的节点；
-                            --all 同时显示离线/被拒绝节点及原因）
-  --list-cookie-sources [--json]
-                            查询 sink 上可用的 cookie source 与默认 source
   -h, --help                显示 agent-browser --help 与 abw 扩展（本页）
   -V, --version             显示 abw 版本
 
-子命令:
+查询子命令:
+  abw nodes [--hub <HUB>] [--all] [--json]
+                            查询当前可连接的节点 Chrome（默认只显示 online 且允许访问的节点；
+                            --all 同时显示离线/被拒绝节点及原因）
+  abw cookie-sources [--json]
+                            查询 sink 上可用的 cookie source 与默认 source
+
+其他子命令:
   skill install|uninstall   管理改版 agent-browser skill（见 abw skill --help）
 
-其余参数（包括 --session、--state、--cdp、--auto-connect 以及 `<子命令> --help` 等）
-原样透传给 agent-browser；`--` 之后的内容一律透传。信息命令 `abw skills get core` /
+默认行为: 对新建受管 session 刷新/导出 Cookie state 并注入 --state；已运行 session
+的后续命令不重复注入。显式 --state / AGENT_BROWSER_STATE 不会被覆盖。其余参数
+（包括 --session、--state、`<子命令> --help` 等）原样透传给 agent-browser；
+`--` 之后的内容一律透传。信息命令 `abw skills get core` /
 `abw session id --scope worktree` 不刷新 state、不注入 --state。
+";
+
+const NODES_HELP: &str = "\
+abw nodes — 查询当前可连接的节点 Chrome
+
+用法:
+  abw nodes [--hub <HUB>] [--all] [--json]
+
+选项:
+  --hub <HUB>  只查询指定 hub（名称或地址；默认查询所有已配置 hub）
+  --all        同时显示离线/被拒绝节点及原因（默认只显示 online 且允许访问的节点）
+  --json       输出 JSON envelope（ok/data/errors）
+  -h, --help   显示本帮助
+";
+
+const COOKIE_SOURCES_HELP: &str = "\
+abw cookie-sources — 查询 sink 上可用的 cookie source
+
+用法:
+  abw cookie-sources [--json]
+
+选项:
+  --json       输出 JSON envelope（ok/data/default/sources）
+  -h, --help   显示本帮助
 ";
 
 const SKILL_HELP: &str = "\
@@ -93,6 +132,17 @@ fn print_help(exit: ExitCode) -> ExitCode {
     exit
 }
 
+/// 当前受管 session 使用的 Cookie 来源（已按配置角色解析）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CookieChoice {
+    /// 本机 Chrome：按需导出，不创建 sidecar。
+    Local,
+    /// sink 上某个 source 快照；None 表示默认 source。
+    Snapshot(Option<String>),
+    /// `cookie_sync=off` 且未显式指定来源（或环境变量禁用）：不注入。
+    Off,
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -109,8 +159,13 @@ fn main() -> ExitCode {
             _ => {}
         }
     }
-    if argv.first().is_some_and(|arg| arg == "skill") {
-        return run_skill_command(&argv[1..]);
+    if let Some(first) = argv.first().map(String::as_str) {
+        match first {
+            "skill" => return run_skill_command(&argv[1..]),
+            "nodes" => return run_nodes_command(&argv[1..]),
+            "cookie-sources" => return run_cookie_sources_command(&argv[1..]),
+            _ => {}
+        }
     }
     let mut parsed = match parse_args(&argv) {
         Ok(parsed) => parsed,
@@ -119,51 +174,78 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if parsed.list_nodes || parsed.list_cookie_sources {
-        if !parsed.pass.is_empty() {
-            eprintln!("abw: 查询选项不接受额外参数：{}", parsed.pass.join(" "));
-            return ExitCode::from(2);
-        }
-        let loaded = load_config_lenient();
-        return if parsed.list_nodes {
-            run_list_nodes(&loaded, &parsed)
-        } else {
-            run_list_cookie_sources(&loaded, &parsed)
-        };
-    }
     if parsed.pass.is_empty() {
         eprint!("{HELP}");
         return ExitCode::from(2);
     }
     let loaded = load_config_lenient();
-    let cookie_source = match resolve_cookie_source(&parsed) {
-        Ok(source) => source,
-        Err(err) => {
-            eprintln!("abw: {err}");
-            return ExitCode::from(2);
-        }
-    };
-    if let Some(source) = cookie_source.as_deref()
-        && let Err(err) = validate_available_cookie_source(&loaded, source)
-    {
+    let env_state_set = std::env::var_os("AGENT_BROWSER_STATE").is_some_and(|v| !v.is_empty());
+    if let Err(err) = validate_env_state_conflicts(&parsed, env_state_set) {
         eprintln!("abw: {err}");
         return ExitCode::from(2);
     }
-    let sync_options =
-        match abx::cookie_sync::sync_options_for_source(&loaded, cookie_source.as_deref(), false) {
-            Ok(options) => options,
+    let info_only = is_info_command(&parsed.pass);
+    let external_mode = parsed.remote.is_some()
+        || parsed.node.is_some()
+        || has_flag(&parsed.pass, FLAG_CDP)
+        || has_flag(&parsed.pass, FLAG_AUTO_CONNECT);
+    let explicit_state = env_state_set || has_flag(&parsed.pass, FLAG_STATE);
+    // 信息命令、外部目标、显式 state 与 --no-cookie-sync 不解析 Cookie 来源；
+    // 环境变量里的历史偏好不应破坏这些命令。
+    let skip_cookie_selection =
+        info_only || external_mode || explicit_state || parsed.no_cookie_sync;
+    let cookie_request = if skip_cookie_selection {
+        None
+    } else {
+        match resolve_cookie_source(&parsed) {
+            Ok(source) => source,
             Err(err) => {
-                eprintln!("abw: {err:#}");
+                eprintln!("abw: {err}");
                 return ExitCode::from(2);
             }
-        };
-    if let Some(node) = parsed.node.clone()
-        && !is_info_command(&parsed.pass)
-    {
-        if let Some(err) = node_arg_conflict(&parsed) {
-            eprintln!("abw: {err}");
-            return ExitCode::from(2);
         }
+    };
+    let choice = if skip_cookie_selection {
+        if info_only || external_mode || explicit_state { None } else { Some(CookieChoice::Off) }
+    } else {
+        match resolve_cookie_choice(&loaded, &parsed, cookie_request.as_ref()) {
+            Ok(choice) => Some(choice),
+            Err(err) => {
+                eprintln!("abw: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let mut state_path = loaded.state_path().to_path_buf();
+    let mut snapshot_options: Option<abx::sync::SyncOptions> = None;
+    let mut registry_cookie_source: Option<String> = None;
+    match &choice {
+        Some(CookieChoice::Local) => {
+            state_path = abx::cookie_sync::local_state_path(&loaded);
+            registry_cookie_source = Some(COOKIE_SOURCE_LOCAL.to_string());
+        }
+        Some(CookieChoice::Snapshot(source)) => {
+            let options = match abx::cookie_sync::sync_options_for_source(
+                &loaded,
+                source.as_deref(),
+                false,
+            ) {
+                Ok(options) => options,
+                Err(err) => {
+                    eprintln!("abw: {err:#}");
+                    return ExitCode::from(2);
+                }
+            };
+            state_path.clone_from(&options.state_path);
+            registry_cookie_source =
+                abx::cookie_sync::normalized_source_key(&loaded, source.as_deref()).ok().flatten();
+            snapshot_options = Some(options);
+        }
+        Some(CookieChoice::Off) | None => {}
+    }
+    if let Some(node) = parsed.node.clone()
+        && !info_only
+    {
         match prepare_node_forward(&loaded, &node, &mut parsed) {
             Ok(()) => {}
             Err(err) => {
@@ -182,7 +264,7 @@ fn main() -> ExitCode {
             return ExitCode::from(127);
         }
     };
-    let state_path_text = sync_options.state_path.to_string_lossy().into_owned();
+    let state_path_text = state_path.to_string_lossy().into_owned();
     let env_session = std::env::var("AGENT_BROWSER_SESSION").ok();
     let session_scope = match resolve_session_scope(&parsed) {
         Ok(scope) => scope,
@@ -193,14 +275,21 @@ fn main() -> ExitCode {
     };
     let auto_session = if let Some(scope) =
         session_scope.filter(|scope| *scope != SessionScope::Off)
-        && !is_info_command(&parsed.pass)
+        && !info_only
         && resolve_session_name(&parsed.pass, env_session.as_deref()).is_none()
     {
         derive_scoped_session(&browser, scope)
     } else {
         None
     };
-    let mut plan = make_plan(&loaded, &parsed, &state_path_text, auto_session.as_deref());
+    let disable_cookie_default = matches!(choice, Some(CookieChoice::Off));
+    let mut plan = make_plan(
+        &loaded,
+        &parsed,
+        &state_path_text,
+        auto_session.as_deref(),
+        disable_cookie_default,
+    );
     // 同一 session 已在运行时不要重复传 --state：agent-browser 会重置当前页面。
     if plan.inject_state
         && let Some(session) = plan.session.as_deref()
@@ -210,44 +299,66 @@ fn main() -> ExitCode {
         plan.inject_state = false;
     }
     if plan.refresh_state {
-        match abx::sync::sync(&sync_options) {
-            Ok(outcome) => {
-                if cookie_source.is_some() && !outcome.sidecar_exists {
+        match &choice {
+            Some(CookieChoice::Local) => {
+                // 本机 Chrome 导出只发生在新受管 session 最终要注入 --state 时；
+                // 已运行 session 的后续命令（inject_state=false）不读取 Chrome。
+                if plan.inject_state
+                    && let Err(err) = abx::cookie_sync::refresh_local_state(&loaded)
+                {
+                    if parsed.strict_cookie_sync {
+                        eprintln!("abw: 导出本机 Chrome Cookie 失败: {err:#}");
+                        return ExitCode::from(1);
+                    }
                     eprintln!(
-                        "abw: cookie source `{}` 尚无快照（{} 不存在）",
-                        cookie_source.as_deref().unwrap_or_default(),
-                        sync_options.sidecar_db.display()
+                        "abw: 警告：导出本机 Chrome Cookie 失败（本次不注入 --state）: {err:#}"
                     );
-                    return ExitCode::from(1);
+                    if let Some(pos) = plan.argv.iter().position(|arg| arg == "--state") {
+                        plan.argv.drain(pos..pos + 2);
+                    }
+                    plan.inject_state = false;
                 }
             }
-            Err(err) => {
-                if parsed.strict_cookie_sync {
-                    eprintln!("abw: 刷新 cookie state 失败: {err:#}");
-                    return ExitCode::from(1);
+            Some(CookieChoice::Snapshot(source)) => {
+                if let Some(options) = &snapshot_options {
+                    match abx::sync::sync(options) {
+                        Ok(outcome) => {
+                            if let Some(source_id) = source
+                                && !outcome.sidecar_exists
+                            {
+                                eprintln!(
+                                    "abw: cookie source `{source_id}` 尚无快照（{} 不存在）",
+                                    options.sidecar_db.display()
+                                );
+                                return ExitCode::from(1);
+                            }
+                        }
+                        Err(err) => {
+                            if parsed.strict_cookie_sync {
+                                eprintln!("abw: 刷新 cookie state 失败: {err:#}");
+                                return ExitCode::from(1);
+                            }
+                            eprintln!("abw: 警告：刷新 cookie state 失败（继续启动）: {err:#}");
+                        }
+                    }
                 }
-                eprintln!("abw: 警告：刷新 cookie state 失败（继续启动）: {err:#}");
             }
+            Some(CookieChoice::Off) | None => {}
         }
     }
-    if plan.inject_state && !sync_options.state_path.exists() {
-        if let Some(pos) = plan.argv.iter().position(|arg| arg == "--state") {
-            plan.argv.drain(pos..pos + 2);
-        }
+    if plan.inject_state && !state_path.exists() {
+        plan.argv = strip_state_injection(&plan.argv, &state_path_text);
         plan.inject_state = false;
         eprintln!(
-            "abw: 警告：state 文件不存在（{}），本次不注入 --state；请先运行 abx sync",
-            sync_options.state_path.display()
+            "abw: 警告：state 文件不存在（{}），本次不注入 --state；请检查 --cookie-source 或先运行 `abx sync`",
+            state_path.display()
         );
     }
     if plan.register
         && !plan.info_only
         && let Some(session) = &plan.session
     {
-        let normalized = abx::cookie_sync::normalized_source_key(&loaded, cookie_source.as_deref())
-            .ok()
-            .flatten();
-        update_registry(&loaded, session, plan.mode, normalized.as_deref());
+        update_registry(&loaded, session, plan.mode, registry_cookie_source.as_deref());
     }
     run_browser(&browser, &plan)
 }
@@ -382,25 +493,6 @@ fn load_config_lenient() -> LoadedConfig {
     }
 }
 
-/// `--node` 与显式端点参数互斥（`--node` 自己会展开 `--cdp <本地端口> --pin-tab`）。
-fn node_arg_conflict(parsed: &WrapperArgs) -> Option<String> {
-    if parsed.remote.is_some() {
-        return Some("--node 不能与 --remote 同时使用".to_string());
-    }
-    if has_flag(&parsed.pass, FLAG_CDP) {
-        return Some(
-            "--node 不能与 --cdp 同时使用（--node 会展开为 --cdp <本地端口>）".to_string(),
-        );
-    }
-    if has_flag(&parsed.pass, FLAG_AUTO_CONNECT) {
-        return Some("--node 不能与 --auto-connect 同时使用".to_string());
-    }
-    if has_flag(&parsed.pass, "--pin-tab") {
-        return Some("--node 不能与 --pin-tab 同时使用（--node 会展开为 --pin-tab）".to_string());
-    }
-    None
-}
-
 /// 为 `--node` 建立到远端 node 的本地 TCP 转发，并把参数改写成指向本地端口的 `--remote`。
 fn prepare_node_forward(
     loaded: &LoadedConfig,
@@ -498,9 +590,114 @@ fn validate_available_cookie_source(loaded: &LoadedConfig, source: &str) -> Resu
             .collect();
     let default = abx::cookie_sync::default_source(loaded).unwrap_or_else(|| "（无）".to_string());
     Err(format!(
-        "未知的 cookie source `{source}`；可用 source: {}；默认 source: {default}（可用 `abw --list-cookie-sources` 查看）",
+        "未知的 cookie source `{source}`；可用 source: {}；默认 source: {default}（可用 `abw cookie-sources` 查看）",
         if available.is_empty() { "（无）".to_string() } else { available.join(", ") }
     ))
+}
+
+/// `abw nodes` 的解析结果。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct NodesQuery {
+    hub: Option<String>,
+    all: bool,
+    json: bool,
+}
+
+enum ParsedQuery<T> {
+    Run(T),
+    Help,
+}
+
+fn parse_nodes_query(args: &[String]) -> Result<ParsedQuery<NodesQuery>, String> {
+    let mut query = NodesQuery::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => return Ok(ParsedQuery::Help),
+            "--all" => query.all = true,
+            "--json" => query.json = true,
+            "--hub" => {
+                let Some(value) = args.get(i + 1) else {
+                    return Err("--hub 缺少取值".to_string());
+                };
+                if value.starts_with('-') {
+                    return Err(format!("--hub 缺少取值：{value}"));
+                }
+                if !is_valid_hub_selector(value) {
+                    return Err(format!(
+                        "无效的 --hub 取值 `{value}`（需要已配置的 hub 名称或地址）"
+                    ));
+                }
+                query.hub = Some(value.clone());
+                i += 2;
+                continue;
+            }
+            other if other.starts_with("--hub=") => {
+                let value = &other["--hub=".len()..];
+                if !is_valid_hub_selector(value) {
+                    return Err(format!(
+                        "无效的 --hub 取值 `{value}`（需要已配置的 hub 名称或地址）"
+                    ));
+                }
+                query.hub = Some(value.to_string());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("未知选项 `{other}`"));
+            }
+            other => {
+                return Err(format!("不接受额外参数 `{other}`"));
+            }
+        }
+        i += 1;
+    }
+    Ok(ParsedQuery::Run(query))
+}
+
+fn parse_cookie_sources_query(args: &[String]) -> Result<ParsedQuery<bool>, String> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(ParsedQuery::Help),
+            "--json" => json = true,
+            other => return Err(format!("不接受参数 `{other}`（仅支持 --json）")),
+        }
+    }
+    Ok(ParsedQuery::Run(json))
+}
+
+fn run_nodes_command(args: &[String]) -> ExitCode {
+    match parse_nodes_query(args) {
+        Ok(ParsedQuery::Help) => {
+            print!("{NODES_HELP}");
+            ExitCode::SUCCESS
+        }
+        Ok(ParsedQuery::Run(query)) => {
+            let loaded = load_config_lenient();
+            run_list_nodes(&loaded, &query)
+        }
+        Err(err) => {
+            eprintln!("abw nodes: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_cookie_sources_command(args: &[String]) -> ExitCode {
+    match parse_cookie_sources_query(args) {
+        Ok(ParsedQuery::Help) => {
+            print!("{COOKIE_SOURCES_HELP}");
+            ExitCode::SUCCESS
+        }
+        Ok(ParsedQuery::Run(json)) => {
+            let loaded = load_config_lenient();
+            run_list_cookie_sources(&loaded, json)
+        }
+        Err(err) => {
+            eprintln!("abw cookie-sources: {err}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn resolve_hub_socket(hub: &abx_core::config::NodeHub) -> Result<std::net::SocketAddr, String> {
@@ -514,11 +711,9 @@ fn resolve_hub_socket(hub: &abx_core::config::NodeHub) -> Result<std::net::Socke
 }
 
 #[allow(clippy::too_many_lines)]
-fn run_list_nodes(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
+fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
     let hubs = &loaded.config.node.hubs;
-    let selected: Vec<&abx_core::config::NodeHub> = if let Some(selector) =
-        parsed.list_hub.as_deref()
-    {
+    let selected: Vec<&abx_core::config::NodeHub> = if let Some(selector) = query.hub.as_deref() {
         let matched: Vec<_> =
             hubs.iter().filter(|hub| hub.name == selector || hub.address == selector).collect();
         if matched.is_empty() {
@@ -589,7 +784,7 @@ fn run_list_nodes(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
             Ok(nodes) => {
                 any_ok = true;
                 for node in nodes {
-                    if !(parsed.list_all || (node.online && node.allowed)) {
+                    if !(query.all || (node.online && node.allowed)) {
                         continue;
                     }
                     entries.push(serde_json::json!({
@@ -617,7 +812,7 @@ fn run_list_nodes(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
         a["hub"].as_str().unwrap_or_default().cmp(b["hub"].as_str().unwrap_or_default())
     });
     let ok = any_ok && errors.is_empty();
-    if parsed.list_json {
+    if query.json {
         let envelope = serde_json::json!({
             "ok": ok,
             "data": { "nodes": entries },
@@ -626,7 +821,7 @@ fn run_list_nodes(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
         println!("{envelope}");
     } else {
         if entries.is_empty() {
-            if parsed.list_all {
+            if query.all {
                 println!("没有可查询的节点（仅显示已批准节点）");
             } else {
                 println!("没有可连接的节点 Chrome（使用 --all 查看离线或被拒绝的节点）");
@@ -674,14 +869,10 @@ fn run_list_nodes(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
     if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
-fn run_list_cookie_sources(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
-    if parsed.list_hub.is_some() || parsed.list_all {
-        eprintln!("abw: --list-cookie-sources 不支持 --hub/--all（仅支持 --json 选项）");
-        return ExitCode::from(2);
-    }
+fn run_list_cookie_sources(loaded: &LoadedConfig, json: bool) -> ExitCode {
     let statuses = abx::cookie_sync::collect_source_statuses(loaded, &abx::system::RealSystem);
     let default = abx::cookie_sync::default_source(loaded);
-    if parsed.list_json {
+    if json {
         let envelope = serde_json::json!({
             "ok": true,
             "data": {
@@ -713,21 +904,52 @@ fn run_list_cookie_sources(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitC
     ExitCode::SUCCESS
 }
 
-fn resolve_cookie_source(parsed: &WrapperArgs) -> Result<Option<String>, String> {
-    let raw = parsed
-        .cookie_source
-        .clone()
-        .or_else(|| std::env::var("ABX_COOKIE_SOURCE").ok())
-        .filter(|value| !value.trim().is_empty());
-    let Some(raw) = raw else {
+fn resolve_cookie_source(parsed: &WrapperArgs) -> Result<Option<CookieSource>, String> {
+    if let Some(source) = &parsed.cookie_source {
+        return Ok(Some(source.clone()));
+    }
+    let Some(raw) =
+        std::env::var("ABX_COOKIE_SOURCE").ok().filter(|value| !value.trim().is_empty())
+    else {
         return Ok(None);
     };
-    let id = raw.trim();
-    if id == "default" {
-        return Ok(None);
+    CookieSource::parse(&raw)
+        .map(Some)
+        .map_err(|_| format!("无效的 ABX_COOKIE_SOURCE 取值 `{raw}`（需要节点 id 或 @local）"))
+}
+
+fn local_node_id(loaded: &LoadedConfig) -> Option<&str> {
+    loaded.config.node.id.as_deref().map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn resolve_cookie_choice(
+    loaded: &LoadedConfig,
+    parsed: &WrapperArgs,
+    request: Option<&CookieSource>,
+) -> Result<CookieChoice, String> {
+    if parsed.no_cookie_sync {
+        return Ok(CookieChoice::Off);
     }
-    abx::cookie_sync::validate_source_id(id).map_err(|err| err.to_string())?;
-    Ok(Some(id.to_string()))
+    let env_no_cookie_sync = std::env::var("ABX_NO_COOKIE_SYNC").is_ok_and(|v| is_truthy(&v));
+    if request.is_none() && env_no_cookie_sync && !parsed.strict_cookie_sync {
+        return Ok(CookieChoice::Off);
+    }
+    match request {
+        Some(CookieSource::Local) => Ok(CookieChoice::Local),
+        Some(CookieSource::Node(id)) => {
+            if local_node_id(loaded) == Some(id.as_str()) {
+                Ok(CookieChoice::Local)
+            } else {
+                validate_available_cookie_source(loaded, id)?;
+                Ok(CookieChoice::Snapshot(Some(id.clone())))
+            }
+        }
+        None => match loaded.config.node.cookie_sync {
+            CookieSyncMode::Source => Ok(CookieChoice::Local),
+            CookieSyncMode::Sink => Ok(CookieChoice::Snapshot(None)),
+            CookieSyncMode::Off => Ok(CookieChoice::Off),
+        },
+    }
 }
 
 fn resolve_session_scope(parsed: &WrapperArgs) -> Result<Option<SessionScope>, String> {
@@ -772,13 +994,13 @@ fn make_plan(
     parsed: &WrapperArgs,
     state_path: &str,
     auto_session: Option<&str>,
+    disable_cookie_default: bool,
 ) -> Plan {
-    let env_no_cookie_sync = std::env::var("ABX_NO_COOKIE_SYNC").is_ok_and(|v| is_truthy(&v));
     let env_state_set = std::env::var_os("AGENT_BROWSER_STATE").is_some_and(|v| !v.is_empty());
     let env_session = std::env::var("AGENT_BROWSER_SESSION").ok();
     let input = PlanInput {
         args: parsed,
-        env_no_cookie_sync,
+        env_no_cookie_sync: disable_cookie_default,
         env_state_set,
         env_session: env_session.as_deref(),
         auto_session,
