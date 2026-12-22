@@ -360,13 +360,13 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
             {
                 return;
             }
-            let Some(source_node) =
+            let Some(source) =
                 verify_source_identity(&state, &mut socket, peer, req_id, &source_node, &node_key)
                     .await
             else {
                 return;
             };
-            handle_authorize(&state, socket, req_id, source_node, target_node, target_port).await;
+            handle_authorize(&state, socket, req_id, source, target_node, target_port).await;
         }
         NodeMessage::ListChrome { token, source_node, node_key } => {
             if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
@@ -374,21 +374,38 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
             {
                 return;
             }
-            let Some(source_node) =
+            let Some(source) =
                 verify_source_identity(&state, &mut socket, peer, req_id, &source_node, &node_key)
                     .await
             else {
                 return;
             };
-            handle_list_chrome(&state, socket, req_id, &source_node).await;
+            handle_list_chrome(&state, socket, req_id, &source.node_id).await;
         }
-        NodeMessage::RelayOpen { token, target_node, target_port, grant } => {
+        NodeMessage::RelayOpen {
+            token,
+            source_node,
+            node_key,
+            target_node,
+            target_port,
+            grant,
+        } => {
             if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
                 .await
             {
                 return;
             }
-            handle_relay_open(state, socket, req_id, target_node, target_port, grant).await;
+            handle_relay_open(
+                state,
+                socket,
+                req_id,
+                source_node,
+                node_key,
+                target_node,
+                target_port,
+                grant,
+            )
+            .await;
         }
         NodeMessage::RelayJoin { token, stream_id, node_id } => {
             if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
@@ -398,13 +415,13 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
             }
             handle_relay_join(&state, socket, req_id, &stream_id, &node_id).await;
         }
-        NodeMessage::Connect { token, target_port, grant } => {
+        NodeMessage::Connect { token, source_node, node_key, target_port, grant } => {
             if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
                 .await
             {
                 return;
             }
-            handle_connect(&state, socket, req_id, target_port, grant).await;
+            handle_connect(&state, socket, req_id, source_node, node_key, target_port, grant).await;
         }
         _ => {
             let _ = send_error(&mut socket, req_id, "不支持的首条消息").await;
@@ -669,6 +686,12 @@ async fn fail_pending_for_node(state: &HubState, node_id: &str, message: &str) {
     }
 }
 
+/// 经 hub 校验后的发起节点身份与登记密钥摘要。
+struct VerifiedSource {
+    node_id: String,
+    key_hash: String,
+}
+
 async fn verify_source_identity(
     state: &HubState,
     socket: &mut TcpStream,
@@ -676,10 +699,11 @@ async fn verify_source_identity(
     req_id: Option<&str>,
     source_node: &str,
     node_key: &str,
-) -> Option<String> {
+) -> Option<VerifiedSource> {
     if source_node == "hub" {
         if peer.ip().is_loopback() {
-            return Some("hub".to_string());
+            // hub 本机来源没有 `[node].node_key`，以空摘要标记 loopback 特判。
+            return Some(VerifiedSource { node_id: "hub".to_string(), key_hash: String::new() });
         }
         let _ =
             send_error_code(socket, req_id, ErrorCode::Forbidden, "hub 本机身份仅允许来自回环地址")
@@ -693,7 +717,27 @@ async fn verify_source_identity(
     match enroll::registration_allowed_with_key(&state.nodes_path, source_node, node_key)
         .unwrap_or_else(|err| Err(err.to_string()))
     {
-        Ok(()) => Some(source_node.to_string()),
+        Ok(()) => match enroll::approved_key_hash(&state.nodes_path, source_node) {
+            Ok(Some(key_hash)) => {
+                Some(VerifiedSource { node_id: source_node.to_string(), key_hash })
+            }
+            Ok(None) => {
+                let _ = send_error_code(
+                    socket,
+                    req_id,
+                    ErrorCode::InvalidIdentity,
+                    format!("节点 `{source_node}` 未处于已批准状态"),
+                )
+                .await;
+                None
+            }
+            Err(err) => {
+                let _ =
+                    send_error_code(socket, req_id, ErrorCode::InvalidIdentity, err.to_string())
+                        .await;
+                None
+            }
+        },
         Err(reason) => {
             let _ = send_error_code(socket, req_id, ErrorCode::InvalidIdentity, reason).await;
             None
@@ -701,14 +745,16 @@ async fn verify_source_identity(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "授权处理覆盖 hub 自身与向目标节点转发两条分支")]
 async fn handle_authorize(
     state: &HubState,
     mut socket: TcpStream,
     req_id: Option<&str>,
-    source_node: String,
+    source: VerifiedSource,
     target_node: String,
     target_port: u16,
 ) {
+    let VerifiedSource { node_id: source_node, key_hash: source_key_hash } = source;
     if target_port == 0 {
         send_error(&mut socket, req_id, "target_port 无效").await;
         return;
@@ -717,7 +763,7 @@ async fn handle_authorize(
     if target_is_self {
         let policy = current_chrome_policy(state.token_path.as_deref(), &state.policy);
         match policy.decide(None, &source_node, target_port, &state.allowed_ports) {
-            Ok(()) => match state.grants.issue(None, &source_node, target_port) {
+            Ok(()) => match state.grants.issue(None, &source_node, &source_key_hash, target_port) {
                 Ok((grant, expires_in_secs)) => {
                     let _ = write_reply(
                         &mut socket,
@@ -765,6 +811,7 @@ async fn handle_authorize(
         .send(NodeMessage::AccessRequest {
             request_id: request_id.clone(),
             source_node,
+            source_key_hash,
             target_port,
         })
         .is_err()
@@ -959,11 +1006,17 @@ async fn handle_lookup(
     let _ = write_reply(&mut socket, req_id, &msg).await;
 }
 
-#[expect(clippy::too_many_lines, reason = "中继打开需处理身份、授权、目标连接与错误回包")]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "中继打开需处理发起身份透传、授权、目标连接与错误回包"
+)]
 async fn handle_relay_open(
     state: Arc<HubState>,
     mut socket: TcpStream,
     req_id: Option<&str>,
+    source_node: String,
+    node_key: String,
     target_node: String,
     target_port: u16,
     grant: Option<String>,
@@ -996,13 +1049,14 @@ async fn handle_relay_open(
                 .await;
                 return;
             };
-            let pending = match state.grants.consume(grant, None, target_port) {
-                Ok(pending) => pending,
-                Err(message) => {
-                    send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
-                    return;
-                }
-            };
+            let pending =
+                match state.grants.consume(grant, None, target_port, &source_node, &node_key) {
+                    Ok(pending) => pending,
+                    Err(message) => {
+                        send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
+                        return;
+                    }
+                };
             if let Err(message) =
                 policy.decide(None, &pending.source_node, target_port, &state.allowed_ports)
             {
@@ -1056,7 +1110,13 @@ async fn handle_relay_open(
         },
     );
     if target_tx
-        .send(NodeMessage::RelayRequest { stream_id: stream_id.clone(), target_port, grant })
+        .send(NodeMessage::RelayRequest {
+            stream_id: stream_id.clone(),
+            source_node,
+            node_key,
+            target_port,
+            grant,
+        })
         .is_err()
     {
         state.pending_relays.lock().await.remove(&stream_id);
@@ -1137,6 +1197,8 @@ async fn handle_connect(
     state: &HubState,
     mut socket: TcpStream,
     req_id: Option<&str>,
+    source_node: String,
+    node_key: String,
     target_port: u16,
     grant: Option<String>,
 ) {
@@ -1165,7 +1227,8 @@ async fn handle_connect(
             .await;
             return;
         };
-        let pending = match state.grants.consume(grant, None, target_port) {
+        let pending = match state.grants.consume(grant, None, target_port, &source_node, &node_key)
+        {
             Ok(pending) => pending,
             Err(message) => {
                 send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;

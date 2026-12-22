@@ -200,13 +200,17 @@ pub fn extension_section() -> &'static str {
   （无需手工复制 token 或 shared_secret）。Linux node 默认 cookie sink（内置 9998 sink + `abx watch`），macOS node 默认 cookie source
   （本机 `agentcookie export`，由 `abx node` 内置 worker 加密推送，不安装 agentcookie 服务）。添加 hub 默认仅入网，不同步登录态。
   只有用户明确授权向指定目标共享登录态时，才在源节点用 `abx node peer list` 核对目标名称，
-  再执行 `abx node peer set <名称> --send-cookie on`。多个 source 推同一 sink 时首个成功推送者为默认，其他 source 用
+  再执行 `abx node peer set <名称> --send-cookie on`；也可用 `abx node peer add <目标名> <hub>/<节点id>` 添加其他节点，
+  用 `abx node peer set <目标名> --send-cookie on|off --allow-chrome on|off` 调整出站 cookie / 入站 Chrome 权限，
+  `abx node peer on|off|remove <目标名>` 启停或删除。本机 Chrome 入站策略用 `abx node chrome-access [all|allowlist]` 查看/设置（默认 `all`）；
+  `allowlist` 时仅放行已启用 `--allow-chrome on` 的来源节点。多个 source 推同一 sink 时首个成功推送者为默认，其他 source 用
   `abw --cookie-source <source-id>` / `ABX_COOKIE_SOURCE` 选择，`abx sync|watch|inject` 支持 `--source`。
 - 查看状态与排错：`abx hub nodes`、`abx status`、`abx doctor`（均支持 `--json`）。
 - 连接另一台机器的 Chrome：`abw --node <节点id[:port]> open https://example.com`，展开为本地转发 +
   `--cdp <本地端口> --pin-tab`；目标 Chrome 需先打开 `chrome://inspect/#remote-debugging` 并开启
-  「Allow remote debugging」（端口缺省取配置 `remote.port` / 9222）。也可用
-  `abx connect --node <节点id> --local 127.0.0.1:9222` 手动建立端口转发。
+  「Allow remote debugging」（端口缺省取配置 `remote.port` / 9222）。目标节点若为 `chrome_access = "allowlist"`，需先在目标节点
+  用 `abx node peer add <来源节点> <hub>/<来源节点> --allow-chrome on` 放行来源（`abw --node` / `abx connect` 会自动申请一次性 grant）。
+  也可用 `abx connect --node <节点id> --local 127.0.0.1:9222` 手动建立端口转发。
 - 本机 Chrome：`abw --remote open https://example.com` 展开为 `--cdp 9222 --pin-tab`。
 
 ### 排错
@@ -460,6 +464,8 @@ mod tests {
             "abx init --as node",
             "abx node hub add",
             "abx node peer set <peer-name> --send-cookie on",
+            "abx node peer",
+            "abx node chrome-access",
             "abx hub approve",
             "abw --node",
             "chrome://inspect/#remote-debugging",
@@ -489,6 +495,14 @@ mod tests {
         assert!(!out.contains("`agent-browser "));
         assert!(out.contains(EXTENSION_HEADING));
         assert!(out.contains(SKILL_MARKER));
+        for kw in ["abx node peer list", "abx node peer set", "abx node chrome-access"] {
+            assert!(out.contains(kw), "abx 扩展段缺少 {kw}");
+        }
+        assert!(!out.contains("abx node cookie"), "扩展段不应再提及已删除的 abx node cookie");
+        assert!(
+            !out.contains("abx node hub cookie"),
+            "扩展段不应再提及已删除的 abx node hub cookie"
+        );
     }
 
     #[test]

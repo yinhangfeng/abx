@@ -399,6 +399,7 @@ pub(crate) fn current_chrome_policy(
 pub(crate) struct PendingGrant {
     pub hub_name: Option<String>,
     pub source_node: String,
+    pub source_key_hash: String,
     pub target_port: u16,
     pub expires_at: Instant,
 }
@@ -417,11 +418,12 @@ impl GrantStore {
         map.retain(|_, grant| grant.expires_at > now);
     }
 
-    /// 签发一个绑定 `(hub, source, port)` 的一次性 grant（16 字节 CSPRNG，30s TTL）。
+    /// 签发一个绑定 `(hub, source, source_key_hash, port)` 的一次性 grant（16 字节 CSPRNG，30s TTL）。
     pub(crate) fn issue(
         &self,
         hub_name: Option<String>,
         source_node: &str,
+        source_key_hash: &str,
         target_port: u16,
     ) -> Result<(String, u64), String> {
         let now = Instant::now();
@@ -436,6 +438,7 @@ impl GrantStore {
             PendingGrant {
                 hub_name,
                 source_node: source_node.to_string(),
+                source_key_hash: source_key_hash.to_string(),
                 target_port,
                 expires_at: now + Duration::from_secs(GRANT_TTL_SECS),
             },
@@ -443,12 +446,16 @@ impl GrantStore {
         Ok((grant, GRANT_TTL_SECS))
     }
 
-    /// 校验并消费 grant；过期、端口/ hub 不匹配或重放均拒绝。
+    /// 校验并消费 grant；过期、端口/ hub / 来源节点不匹配、来源密钥校验失败或重放均拒绝。
+    ///
+    /// 校验失败时保留 grant，避免其他节点凭伪造来源烧毁合法来源的 grant。
     pub(crate) fn consume(
         &self,
         grant: &str,
         hub_name: Option<&str>,
         target_port: u16,
+        source_node: &str,
+        node_key: &str,
     ) -> Result<PendingGrant, String> {
         let now = Instant::now();
         let mut map = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -458,6 +465,19 @@ impl GrantStore {
         };
         if entry.target_port != target_port || entry.hub_name.as_deref() != hub_name {
             return Err("Chrome 访问 grant 与当前目标端口/hub 不匹配".to_string());
+        }
+        if entry.source_node != source_node {
+            return Err("Chrome 访问 grant 与当前来源节点不匹配".to_string());
+        }
+        let key = node_key.trim();
+        let key_ok = if entry.source_key_hash.is_empty() {
+            // hub 本机来源（loopback 特判）没有 `[node].node_key`。
+            source_node == "hub" && key.is_empty()
+        } else {
+            !key.is_empty() && token_matches(&entry.source_key_hash, &enroll::key_hash(key))
+        };
+        if !key_ok {
+            return Err("Chrome 访问 grant 来源密钥校验失败".to_string());
         }
         map.remove(grant).ok_or_else(|| "Chrome 访问 grant 已被使用".to_string())
     }
@@ -647,16 +667,29 @@ mod policy_tests {
     }
 
     #[test]
-    fn grant_store_is_single_use_and_bound_to_hub_and_port() {
+    fn grant_store_is_single_use_and_bound_to_hub_source_and_port() {
         let store = GrantStore::default();
-        let (grant, ttl) = store.issue(Some("hub".into()), "source", 9222).unwrap();
+        let source_key_hash = enroll::key_hash("source-key");
+        let (grant, ttl) =
+            store.issue(Some("hub".into()), "source", &source_key_hash, 9222).unwrap();
         assert_eq!(ttl, GRANT_TTL_SECS);
-        assert!(store.consume(&grant, Some("other"), 9222).is_err());
-        assert!(store.consume(&grant, Some("hub"), 9333).is_err());
-        let pending = store.consume(&grant, Some("hub"), 9222).unwrap();
+        assert!(store.consume(&grant, Some("other"), 9222, "source", "source-key").is_err());
+        assert!(store.consume(&grant, Some("hub"), 9333, "source", "source-key").is_err());
+        assert!(store.consume(&grant, Some("hub"), 9222, "other", "source-key").is_err());
+        assert!(store.consume(&grant, Some("hub"), 9222, "source", "wrong-key").is_err());
+        assert!(store.consume(&grant, Some("hub"), 9222, "source", "").is_err());
+        // 校验失败不应烧毁合法来源的 grant。
+        let pending = store.consume(&grant, Some("hub"), 9222, "source", "source-key").unwrap();
         assert_eq!(pending.source_node, "source");
+        assert_eq!(pending.source_key_hash, source_key_hash);
         assert_eq!(pending.target_port, 9222);
-        assert!(store.consume(&grant, Some("hub"), 9222).is_err());
+        assert!(store.consume(&grant, Some("hub"), 9222, "source", "source-key").is_err());
+
+        // hub 本机来源以空密钥摘要标记，只接受空的 node_key。
+        let (hub_grant, _) = store.issue(None, "hub", "", 9222).unwrap();
+        assert!(store.consume(&hub_grant, None, 9222, "hub", "unexpected-key").is_err());
+        let pending = store.consume(&hub_grant, None, 9222, "hub", "").unwrap();
+        assert_eq!(pending.source_node, "hub");
     }
 
     #[test]
@@ -668,15 +701,16 @@ mod policy_tests {
             PendingGrant {
                 hub_name: None,
                 source_node: "source".into(),
+                source_key_hash: String::new(),
                 target_port: 9222,
                 expires_at: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
             },
         );
-        assert!(store.consume(&expired, None, 9222).is_err());
+        assert!(store.consume(&expired, None, 9222, "source", "").is_err());
 
         for index in 0..MAX_PENDING_GRANTS {
-            store.issue(None, &format!("source-{index}"), 9222).unwrap();
+            store.issue(None, &format!("source-{index}"), "", 9222).unwrap();
         }
-        assert!(store.issue(None, "overflow", 9222).is_err());
+        assert!(store.issue(None, "overflow", "", 9222).is_err());
     }
 }

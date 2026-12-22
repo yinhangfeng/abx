@@ -54,9 +54,12 @@ fn grant_required(err: &anyhow::Error) -> bool {
     text.contains("allowlist") || text.contains("grant")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_direct(
     addr: &str,
     token: &str,
+    source_node: &str,
+    node_key: &str,
     target_port: u16,
     grant: Option<&str>,
 ) -> Result<TcpStream> {
@@ -68,6 +71,8 @@ async fn try_direct(
             &mut socket,
             &NodeMessage::Connect {
                 token: token.to_string(),
+                source_node: source_node.to_string(),
+                node_key: node_key.to_string(),
                 target_port,
                 grant: grant.map(str::to_string),
             },
@@ -83,9 +88,12 @@ async fn try_direct(
     tokio::time::timeout(DIRECT_CONNECT_TIMEOUT, connect).await.context("直连握手超时")?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_relay(
     hub_addr: SocketAddr,
     token: &str,
+    source_node: &str,
+    node_key: &str,
     target_node: &str,
     target_port: u16,
     grant: Option<&str>,
@@ -99,6 +107,8 @@ async fn open_relay(
         &mut socket,
         &NodeMessage::RelayOpen {
             token: token.to_string(),
+            source_node: source_node.to_string(),
+            node_key: node_key.to_string(),
             target_node: target_node.to_string(),
             target_port,
             grant: grant.map(str::to_string),
@@ -193,9 +203,8 @@ pub async fn open_tunnel_with_identity(
         return Err(anyhow!("target_port 无效"));
     }
     let direct_addr = lookup_direct(hub_addr, token, target_node).await?;
-    let mut grant: Option<String> = None;
     if let Some(addr) = direct_addr.as_deref() {
-        match try_direct(addr, token, target_port, None).await {
+        match try_direct(addr, token, source_node, node_key, target_port, None).await {
             Ok(stream) => {
                 log("connect", &format!("直连 {target_node} ({addr}:{target_port})"));
                 return Ok(stream);
@@ -211,17 +220,20 @@ pub async fn open_tunnel_with_identity(
                     target_port,
                 )
                 .await?;
-                match try_direct(addr, token, target_port, Some(&issued)).await {
+                match try_direct(addr, token, source_node, node_key, target_port, Some(&issued))
+                    .await
+                {
                     Ok(stream) => {
                         log("connect", &format!("直连 {target_node} ({addr}:{target_port})"));
                         return Ok(stream);
                     }
                     Err(err) => {
+                        // 直连握手可能在目标节点 consume 之后失败（例如回包丢失），该 grant 已作废；
+                        // 不再复用，改走中继时按需重新申请。
                         log(
                             "connect",
                             &format!("携 grant 直连 {target_node} 失败，改走 hub 中继: {err:#}"),
                         );
-                        grant = Some(issued);
                     }
                 }
             }
@@ -232,12 +244,7 @@ pub async fn open_tunnel_with_identity(
     } else {
         log("connect", &format!("{target_node} 无直连地址，走 hub 中继"));
     }
-    if let Some(existing) = grant.as_deref() {
-        let stream = open_relay(hub_addr, token, target_node, target_port, Some(existing)).await?;
-        log("connect", &format!("经 hub 中继连接 {target_node}:{target_port}"));
-        return Ok(stream);
-    }
-    match open_relay(hub_addr, token, target_node, target_port, None).await {
+    match open_relay(hub_addr, token, source_node, node_key, target_node, target_port, None).await {
         Ok(stream) => {
             log("connect", &format!("经 hub 中继连接 {target_node}:{target_port}"));
             Ok(stream)
@@ -247,8 +254,16 @@ pub async fn open_tunnel_with_identity(
             let issued =
                 authorize_grant(hub_addr, token, source_node, node_key, target_node, target_port)
                     .await?;
-            let stream =
-                open_relay(hub_addr, token, target_node, target_port, Some(&issued)).await?;
+            let stream = open_relay(
+                hub_addr,
+                token,
+                source_node,
+                node_key,
+                target_node,
+                target_port,
+                Some(&issued),
+            )
+            .await?;
             log("connect", &format!("经 hub 中继连接 {target_node}:{target_port}"));
             Ok(stream)
         }

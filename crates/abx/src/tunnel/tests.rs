@@ -310,6 +310,8 @@ async fn rejects_wrong_token_on_all_hub_and_node_paths() {
         NodeMessage::Lookup { token: "wrong".to_string(), node_id: "leaf".to_string() },
         NodeMessage::RelayOpen {
             token: "wrong".to_string(),
+            source_node: String::new(),
+            node_key: String::new(),
             target_node: "leaf".to_string(),
             target_port: echo_addr.port(),
             grant: None,
@@ -321,6 +323,8 @@ async fn rejects_wrong_token_on_all_hub_and_node_paths() {
         },
         NodeMessage::Connect {
             token: "wrong".to_string(),
+            source_node: String::new(),
+            node_key: String::new(),
             target_port: echo_addr.port(),
             grant: None,
         },
@@ -336,6 +340,8 @@ async fn rejects_wrong_token_on_all_hub_and_node_paths() {
         leaf_addr,
         &NodeMessage::Connect {
             token: "wrong".to_string(),
+            source_node: String::new(),
+            node_key: String::new(),
             target_port: echo_addr.port(),
             grant: None,
         },
@@ -462,6 +468,8 @@ async fn rejects_ports_outside_whitelist_on_direct_and_relay() {
         leaf_addr,
         &NodeMessage::Connect {
             token: "secret".to_string(),
+            source_node: String::new(),
+            node_key: String::new(),
             target_port: echo_addr.port(),
             grant: None,
         },
@@ -476,6 +484,8 @@ async fn rejects_ports_outside_whitelist_on_direct_and_relay() {
         hub_addr,
         &NodeMessage::RelayOpen {
             token: "secret".to_string(),
+            source_node: String::new(),
+            node_key: String::new(),
             target_node: "hub".to_string(),
             target_port: echo_addr.port(),
             grant: None,
@@ -1084,6 +1094,8 @@ async fn chrome_allowlist_issues_single_use_grant_and_rejects_untrusted_sources(
         leaf_addr,
         &NodeMessage::Connect {
             token: "secret".to_string(),
+            source_node: String::new(),
+            node_key: String::new(),
             target_port: echo_addr.port(),
             grant: None,
         },
@@ -1126,11 +1138,45 @@ async fn chrome_allowlist_issues_single_use_grant_and_rejects_untrusted_sources(
         }
         other => panic!("期望 AuthorizeOk，得到 {other:?}"),
     };
+    // 其他已批准节点冒用 grant 会被拒绝，且不能烧毁合法来源的 grant。
+    let stolen = raw_exchange(
+        leaf_addr,
+        &NodeMessage::Connect {
+            token: "secret".to_string(),
+            source_node: "fake".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
+            target_port: echo_addr.port(),
+            grant: Some(grant.clone()),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&stolen, NodeMessage::Error { code: Some(ErrorCode::Forbidden), message, .. } if message.contains("来源节点不匹配")),
+        "跨来源冒用 grant 应被拒绝，得到 {stolen:?}"
+    );
+    // 同一节点伪造 node_key 同样被拒绝且不烧毁 grant。
+    let forged_key = raw_exchange(
+        leaf_addr,
+        &NodeMessage::Connect {
+            token: "secret".to_string(),
+            source_node: "source".to_string(),
+            node_key: "wrong-key".to_string(),
+            target_port: echo_addr.port(),
+            grant: Some(grant.clone()),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&forged_key, NodeMessage::Error { code: Some(ErrorCode::Forbidden), message, .. } if message.contains("来源密钥校验失败")),
+        "伪造 node_key 使用 grant 应被拒绝，得到 {forged_key:?}"
+    );
     let mut stream = TcpStream::connect(leaf_addr).await.unwrap();
     write_message(
         &mut stream,
         &NodeMessage::Connect {
             token: "secret".to_string(),
+            source_node: "source".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
             target_port: echo_addr.port(),
             grant: Some(grant.clone()),
         },
@@ -1144,6 +1190,8 @@ async fn chrome_allowlist_issues_single_use_grant_and_rejects_untrusted_sources(
         leaf_addr,
         &NodeMessage::Connect {
             token: "secret".to_string(),
+            source_node: "source".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
             target_port: echo_addr.port(),
             grant: Some(grant),
         },
@@ -1232,6 +1280,176 @@ async fn chrome_allowlist_issues_single_use_grant_and_rejects_untrusted_sources(
     .await
     .expect_err("应拒绝连接");
     assert!(format!("{err:#}").contains("未允许节点"), "{err:#}");
+
+    leaf_task.abort();
+    hub_task.abort();
+    echo_task.abort();
+}
+
+async fn spawn_allowlist_leaf(
+    dir: &Path,
+    hub_addr: SocketAddr,
+    id: &str,
+    advertise: String,
+    allowed_ports: Vec<u16>,
+) -> (SocketAddr, JoinHandle<()>) {
+    let config_path = dir.join(format!("{id}.toml"));
+    std::fs::write(
+        &config_path,
+        format!(
+            "[node]\nid = \"{id}\"\nchrome_access = \"allowlist\"\n\n[[node.peers]]\nname = \"source\"\nhub = \"hub\"\nnode_id = \"source\"\nenabled = true\nsend_cookie = false\nallow_chrome = true\n"
+        ),
+    )
+    .unwrap();
+    let listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let leaf_addr = listener.local_addr().unwrap();
+    let node_id = id.to_string();
+    let serve_id = node_id.clone();
+    let handle = tokio::spawn(async move {
+        let _ = serve_node_with_identity(
+            listener,
+            serve_id,
+            "secret".to_string(),
+            Some(TEST_NODE_KEY.to_string()),
+            Some(advertise),
+            hub_addr,
+            allowed_ports,
+            Some(config_path),
+            None,
+            std::future::pending::<()>(),
+        )
+        .await;
+    });
+    wait_online(hub_addr, "secret", &node_id).await;
+    (leaf_addr, handle)
+}
+
+#[tokio::test]
+async fn chrome_allowlist_relay_path_binds_grant_to_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let (echo_addr, echo_task) = echo_server().await;
+    let allowed = vec![echo_addr.port()];
+    let (hub_addr, hub_task) = start_hub("hub", "secret", allowed.clone()).await;
+    let (_leaf_addr, leaf_task) =
+        spawn_allowlist_leaf(dir.path(), hub_addr, "leaf", "127.0.0.1:1".to_string(), allowed)
+            .await;
+
+    // 签发 grant 后由其他已批准节点经中继冒用：目标节点拒绝且不烧毁合法来源的 grant。
+    let auth = raw_exchange(
+        hub_addr,
+        &NodeMessage::Authorize {
+            token: "secret".to_string(),
+            source_node: "source".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
+            target_node: "leaf".to_string(),
+            target_port: echo_addr.port(),
+        },
+    )
+    .await;
+    let grant = match auth {
+        NodeMessage::AuthorizeOk { grant, .. } => grant,
+        other => panic!("期望 AuthorizeOk，得到 {other:?}"),
+    };
+    let stolen = raw_exchange(
+        hub_addr,
+        &NodeMessage::RelayOpen {
+            token: "secret".to_string(),
+            source_node: "fake".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
+            target_node: "leaf".to_string(),
+            target_port: echo_addr.port(),
+            grant: Some(grant.clone()),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&stolen, NodeMessage::Error { message, .. } if message.contains("来源节点不匹配")),
+        "跨来源经中继冒用 grant 应被拒绝，得到 {stolen:?}"
+    );
+    // 未烧毁的 grant 仍可被合法来源经中继消费。
+    let valid = raw_exchange(
+        hub_addr,
+        &NodeMessage::RelayOpen {
+            token: "secret".to_string(),
+            source_node: "source".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
+            target_node: "leaf".to_string(),
+            target_port: echo_addr.port(),
+            grant: Some(grant),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&valid, NodeMessage::RelayOpenOk { .. }),
+        "合法来源经中继应消费成功，得到 {valid:?}"
+    );
+
+    // 直连不可达时 open_tunnel_with_identity 走中继自动申请 grant 并连接成功。
+    let stream = open_tunnel_with_identity(
+        hub_addr,
+        "secret",
+        "source",
+        TEST_NODE_KEY,
+        "leaf",
+        echo_addr.port(),
+    )
+    .await
+    .unwrap();
+    echo_roundtrip(stream, b"relay-grant").await;
+
+    leaf_task.abort();
+    hub_task.abort();
+    echo_task.abort();
+}
+
+#[tokio::test]
+async fn chrome_allowlist_refreshes_grant_after_direct_consume_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let (echo_addr, echo_task) = echo_server().await;
+    let allowed = vec![echo_addr.port()];
+    let (hub_addr, hub_task) = start_hub("hub", "secret", allowed.clone()).await;
+
+    let proxy_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (leaf_addr, leaf_task) =
+        spawn_allowlist_leaf(dir.path(), hub_addr, "leaf", proxy_addr.to_string(), allowed).await;
+
+    // 代理拦截两次直连握手：第一次回传 allowlist 拒绝，第二次节点已消费 grant 并回 ConnectOk，
+    // 代理丢弃该回包模拟直连回包丢失。
+    let proxy_task = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut client, _) = proxy_listener.accept().await.unwrap();
+            let mut leaf = TcpStream::connect(leaf_addr).await.unwrap();
+            let req_line = read_line(&mut client).await.unwrap().expect("代理读取 Connect");
+            leaf.write_all(req_line.as_bytes()).await.unwrap();
+            leaf.write_all(b"\n").await.unwrap();
+            leaf.flush().await.unwrap();
+            let resp_line = read_line(&mut leaf).await.unwrap().expect("代理读取节点回包");
+            if attempt == 0 {
+                client.write_all(resp_line.as_bytes()).await.unwrap();
+                client.write_all(b"\n").await.unwrap();
+                client.flush().await.unwrap();
+            } else {
+                assert!(
+                    resp_line.contains("\"type\":\"connect_ok\""),
+                    "第二次直连应已消费 grant 并返回 ConnectOk，得到 {resp_line}"
+                );
+            }
+        }
+    });
+
+    let stream = open_tunnel_with_identity(
+        hub_addr,
+        "secret",
+        "source",
+        TEST_NODE_KEY,
+        "leaf",
+        echo_addr.port(),
+    )
+    .await
+    .unwrap();
+    echo_roundtrip(stream, b"fresh-grant-after-direct-loss").await;
+    proxy_task.await.unwrap();
 
     leaf_task.abort();
     hub_task.abort();

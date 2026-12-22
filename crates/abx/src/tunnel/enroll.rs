@@ -313,6 +313,20 @@ pub fn registration_allowed_with_key(
     Ok(Ok(()))
 }
 
+/// 读取已批准节点登记的身份密钥摘要，供 allowlist grant 来源绑定。
+///
+/// # Errors
+///
+/// 注册表读取失败时返回错误；未登记或未批准时返回 `Ok(None)`。
+pub fn approved_key_hash(path: &Path, node_id: &str) -> Result<Option<String>> {
+    let registry = load(path)?;
+    Ok(registry
+        .nodes
+        .iter()
+        .find(|r| r.node_id == node_id && r.status == EnrollmentStatus::Approved)
+        .map(|r| r.key_hash.clone()))
+}
+
 /// 批准一个待审批节点（也支持重新批准已吊销节点）。
 ///
 /// # Errors

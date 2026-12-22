@@ -587,9 +587,10 @@ fn run_list_nodes(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
             })),
         }
     }
+    let ok = any_ok && errors.is_empty();
     if parsed.list_json {
         let envelope = serde_json::json!({
-            "ok": any_ok && errors.is_empty(),
+            "ok": ok,
             "data": { "nodes": entries },
             "errors": errors,
         });
@@ -641,12 +642,12 @@ fn run_list_nodes(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
             );
         }
     }
-    if any_ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+    if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
 fn run_list_cookie_sources(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
     if parsed.list_hub.is_some() || parsed.list_all {
-        eprintln!("abw: --list-cookie-sources 仅支持 --json 选项");
+        eprintln!("abw: --list-cookie-sources 不支持 --hub/--all（仅支持 --json 选项）");
         return ExitCode::from(2);
     }
     let statuses = abx::cookie_sync::collect_source_statuses(loaded, &abx::system::RealSystem);

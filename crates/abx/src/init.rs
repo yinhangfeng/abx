@@ -1082,7 +1082,7 @@ fn cleanup_obsolete_cookie_services(
     Ok(())
 }
 
-/// 在 `abx node hub ...` / `abx node cookie ...` 后清理旧版服务并确保 sink 的 watch 服务就绪。
+/// 在 `abx node hub ...` / `abx node peer ...` 后清理旧版服务并确保 sink 的 watch 服务就绪。
 ///
 /// # Errors
 ///

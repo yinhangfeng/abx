@@ -1158,6 +1158,13 @@ fn abw_skill_install_dry_run_then_force_backup_and_uninstall_restore() {
     assert!(text.contains("abw skills get core"), "{text}");
     assert!(text.contains("abx hub approve"), "{text}");
     assert!(text.contains("abw --node"), "{text}");
+    assert!(text.contains("abx node peer list"), "{text}");
+    assert!(text.contains("abx node chrome-access"), "{text}");
+    assert!(!text.contains("abx node cookie"), "扩展段不应再包含已删除的 abx node cookie: {text}");
+    assert!(
+        !text.contains("abx node hub cookie"),
+        "扩展段不应再包含已删除的 abx node hub cookie: {text}"
+    );
     assert!(text.contains("<!-- managed by abx -->"), "{text}");
     assert!(!text.contains("Bash(agent-browser:*)"), "{text}");
 
@@ -1419,7 +1426,7 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     let cfg = format!(
         "[remote]\nport = {echo_port}\n\n[node]\nid = \"mac-1\"\nlisten = \"127.0.0.1:0\"\nnetwork_token = \"secret\"\nallowed_ports = [{echo_port}]\nnode_key = \"{root_key}\"\n\n[[node.hubs]]\nname = \"win11\"\naddress = \"{hub_addr}\"\nnetwork_token = \"secret\"\n"
     );
-    fs::write(cfg_dir.join("config.toml"), cfg).unwrap();
+    fs::write(cfg_dir.join("config.toml"), &cfg).unwrap();
     let nodes_path = home.path().join(".local/share/abx/hub-nodes.json");
     fs::create_dir_all(nodes_path.parent().unwrap()).unwrap();
     fs::write(
@@ -1529,7 +1536,7 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let abw = ChildGuard(abw_child);
+    let abw_guard = ChildGuard(abw_child);
 
     wait_for(|| argv_file.exists(), Duration::from_secs(5), "fake browser 写出 argv");
     let argv_text = fs::read_to_string(&argv_file).unwrap();
@@ -1548,7 +1555,24 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     stream.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"hello-abw-node");
 
-    drop(abw);
+    // 多 hub 部分失败：JSON ok=false 与退出码 1 口径一致，成功 hub 的数据仍返回。
+    let partial_cfg = format!(
+        "{cfg}\n[[node.hubs]]\nname = \"missing\"\naddress = \"127.0.0.1:1\"\nnetwork_token = \"\"\n"
+    );
+    fs::write(cfg_dir.join("config.toml"), partial_cfg).unwrap();
+    let partial = abw(home.path()).args(["--list-nodes", "--json"]).output().unwrap();
+    assert_eq!(
+        partial.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&partial.stderr)
+    );
+    let partial_json: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(partial_json["ok"], false, "{partial_json}");
+    assert_eq!(partial_json["errors"].as_array().unwrap().len(), 1, "{partial_json}");
+    assert!(!partial_json["data"]["nodes"].as_array().unwrap().is_empty(), "{partial_json}");
+
+    drop(abw_guard);
     drop(node);
     drop(hub);
     drop(echo_thread);

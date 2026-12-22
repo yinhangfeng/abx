@@ -143,6 +143,12 @@ pub enum NodeMessage {
     Connect {
         /// 共享令牌。
         token: String,
+        /// 发起节点 id（allowlist 目标用于校验 grant 的来源绑定）。
+        #[serde(default)]
+        source_node: String,
+        /// 按 hub 派生的发起节点身份密钥（目标据此校验 grant 绑定）。
+        #[serde(default)]
+        node_key: String,
         /// 目标端口。
         target_port: u16,
         /// `chrome_access = "allowlist"` 时由 hub 协调目标节点签发的一次性 grant。
@@ -155,6 +161,12 @@ pub enum NodeMessage {
     RelayOpen {
         /// 共享令牌。
         token: String,
+        /// 发起节点 id（allowlist 目标用于校验 grant 的来源绑定）。
+        #[serde(default)]
+        source_node: String,
+        /// 按 hub 派生的发起节点身份密钥（目标据此校验 grant 绑定）。
+        #[serde(default)]
+        node_key: String,
         /// 目标节点 id。
         target_node: String,
         /// 目标端口。
@@ -172,6 +184,12 @@ pub enum NodeMessage {
     RelayRequest {
         /// 中继流 id。
         stream_id: String,
+        /// 发起节点 id（allowlist 目标用于校验 grant 的来源绑定）。
+        #[serde(default)]
+        source_node: String,
+        /// 按 hub 派生的发起节点身份密钥（目标据此校验 grant 绑定）。
+        #[serde(default)]
+        node_key: String,
         /// 目标端口。
         target_port: u16,
         /// 发起方携带的一次性 grant（由 hub 透传给目标节点校验）。
@@ -226,6 +244,9 @@ pub enum NodeMessage {
         request_id: String,
         /// 发起节点 id。
         source_node: String,
+        /// 发起节点密钥摘要（hub 校验身份后附带，供目标节点绑定 grant 来源）。
+        #[serde(default)]
+        source_key_hash: String,
         /// 目标端口。
         target_port: u16,
     },
@@ -317,6 +338,8 @@ mod tests {
     fn roundtrips_tagged_json() {
         let msg = NodeMessage::RelayOpen {
             token: "t".to_string(),
+            source_node: "source".to_string(),
+            node_key: "key".to_string(),
             target_node: "mac-1".to_string(),
             target_port: 9222,
             grant: Some("g".to_string()),

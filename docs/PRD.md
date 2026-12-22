@@ -71,7 +71,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 | managed session | 通过 `abw` 启动且未被 `--no-cookie-sync` 关闭同步的 agent-browser session |
 | external session | `--cdp` / `--auto-connect` / `--remote` 连接外部浏览器的 session，永不注入 |
 | node network | 基于 hub/node 控制连接与直连/中继数据通道的 abx 节点网络，承载 `abx connect` / `abw --node` 与 cookie 转发 |
-| cookie forward | source 节点本地 127.0.0.1:9999 经节点网络转发到目标 sink 节点 127.0.0.1:9998 |
+| cookie 同步 | source 节点内置 worker 经节点网络（应用层加密）直接推送到目标 sink 节点 127.0.0.1:9998，不再创建本地 9999 转发器 |
 
 ## 6. 功能需求
 
@@ -206,7 +206,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 - 免 token 入网：`abx init --as node` 自动生成 `node_key`，节点通过 `abx node hub add` 连接的一个或多个 hub 分别发送 `Enroll` 申请（每个 hub 从 `node_key` 独立派生申请密钥）；hub 用 `hub-nodes.json`（0600，密钥仅存 SHA-256 摘要）管理 `pending/approved/revoked`，`approve` 后节点自动获取并持久化对应 `[[node.hubs]].network_token`；`revoke` 拒绝注册并轮换共享 token，其他已批准节点自动用 `node_key` 重新获取；仅 approved 登记节点可注册，未登记节点即使持有共享 token 也拒绝（无旧模式兼容）。
 - 模型：固定地址节点作为 `hub`（自身也是节点），其余节点主动连接 hub 注册并保持控制长连接；连接方先向 hub `lookup`，有直连地址先尝试直连（900ms 超时），失败或不可达改走 hub 中继。
 - 默认监听 `127.0.0.1:7940`（仅回环）；跨机直连需显式 `--listen 0.0.0.0:7940`（监听非回环会告警）。`abx connect` 默认 `--local 127.0.0.1:0`（系统分配并打印实际地址）。
-- 安全与限额：控制协议与转发连接都校验共享 token（非空、常量时间比较）；`Register`/`Authorize`/`ListChrome` 及 allowlist 授权请求由 hub 校验 `node_key` 派生身份（未登记/密钥不匹配返回 `InvalidIdentity`，`source_node = "hub"` 仅本机回环）；token 只保存在 0600 配置（hub 自身的 `[node].network_token` 与 node 的 `[[node.hubs]].network_token`），不在日志/状态/错误信息中回显；`advertise` 必须是合法 `host:port`；并发连接上限 256（hub/node/本地转发器各自），每节点中继并发上限 256；同一 IP 60s 内鉴权失败 10 次封禁 30s；按 ADR 0017 + 0018，审批即信任且传输仍为明文 TCP 无 TLS（跨公网需 WireGuard/Tailscale/SSH），但资源授权有明确边界：cookie 出站由源节点 `send_cookie` 控制、sink 不做来源白名单；Chrome 入站由目标节点 `chrome_access`（默认 `all`）与 `allow_chrome` 控制，allowlist 连接使用 hub 签发的 30s 一次性 grant（绑定 hub/source/port，最多 1024 条，目标节点实时读配置复核）。
+- 安全与限额：控制协议与转发连接都校验共享 token（非空、常量时间比较）；`Register`/`Authorize`/`ListChrome` 及 allowlist 授权请求由 hub 校验 `node_key` 派生身份（未登记/密钥不匹配返回 `InvalidIdentity`，`source_node = "hub"` 仅本机回环）；token 只保存在 0600 配置（hub 自身的 `[node].network_token` 与 node 的 `[[node.hubs]].network_token`），不在日志/状态/错误信息中回显；`advertise` 必须是合法 `host:port`；并发连接上限 256（hub/node/本地转发器各自），每节点中继并发上限 256；同一 IP 60s 内鉴权失败 10 次封禁 30s；按 ADR 0017 + 0018，审批即信任且传输仍为明文 TCP 无 TLS（跨公网需 WireGuard/Tailscale/SSH），但资源授权有明确边界：cookie 出站由源节点 `send_cookie` 控制、sink 不做来源白名单；Chrome 入站由目标节点 `chrome_access`（默认 `all`）与 `allow_chrome` 控制，allowlist 连接使用 hub 签发的 30s 一次性 grant（绑定 hub/source/来源密钥摘要/port，最多 1024 条；目标节点消费 grant 时校验呈现者 `source_node` 与 `node_key` 摘要，失败不消耗 grant，并实时读配置复核）。
 - 目标端口白名单：默认只允许 `remote.port`（9222），sink 节点自动加入 9998，额外端口需 `[node].allowed_ports`；目标节点与 hub 双侧校验，端口 0 永远拒绝。
 - 中继：`RelayJoin` 必须带 `node_id` 且与 hub 记录的 `target_node` 一致；`stream_id` 由 CSPRNG 生成 16 字节 hex；目标节点失败/不可达通过 `RelayFailed` 快速回传；`pending_relays` 记录过期时间并在失败/超时/取消/新请求/节点离线时清理，晚到 `RelayJoin` 回错误后关闭连接。
 - 协议与连接加固：控制消息使用 `NodeEnvelope` 信封携带 `version`（当前 2，不支持版本断开）与可选 `req_id`（响应原样回显）；所有节点网络 TCP 连接启用 keepalive（30s 空闲 / 10s 间隔 / 3 次重试）；配置、state 与 session 注册表的读改写使用 `.lock` 进程间锁。

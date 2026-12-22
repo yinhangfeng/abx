@@ -377,7 +377,7 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
     let req_id = first.req_id;
     let req_id = req_id.as_deref();
     match first.message {
-        NodeMessage::Connect { token, target_port, grant } => {
+        NodeMessage::Connect { token, source_node, node_key, target_port, grant } => {
             let expected: Vec<String> = state
                 .tokens
                 .iter()
@@ -414,7 +414,13 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
                     return;
                 };
                 let hub_name = matched_hub.as_deref();
-                let pending = match state.grants.consume(grant, hub_name, target_port) {
+                let pending = match state.grants.consume(
+                    grant,
+                    hub_name,
+                    target_port,
+                    &source_node,
+                    &node_key,
+                ) {
                     Ok(pending) => pending,
                     Err(message) => {
                         send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
@@ -672,7 +678,13 @@ async fn hub_session(
                 let msg = incoming?;
                 last_seen = Instant::now();
                 match msg {
-                    Some(NodeMessage::RelayRequest { stream_id, target_port, grant }) => {
+                    Some(NodeMessage::RelayRequest {
+                        stream_id,
+                        source_node,
+                        node_key,
+                        target_port,
+                        grant,
+                    }) => {
                         let policy = current_chrome_policy(config_path.as_deref(), &policy);
                         let mut denied = None;
                         if target_port == 0 {
@@ -682,7 +694,13 @@ async fn hub_session(
                         {
                             match grant.filter(|g| !g.trim().is_empty()) {
                                 Some(value) => {
-                                    match grants.grants.consume(&value, Some(hub_name), target_port) {
+                                    match grants.grants.consume(
+                                        &value,
+                                        Some(hub_name),
+                                        target_port,
+                                        &source_node,
+                                        &node_key,
+                                    ) {
                                         Ok(pending) => {
                                             if let Err(message) = policy.decide(
                                                 Some(hub_name),
@@ -729,11 +747,21 @@ async fn hub_session(
                             );
                         }
                     }
-                    Some(NodeMessage::AccessRequest { request_id, source_node, target_port }) => {
+                    Some(NodeMessage::AccessRequest {
+                        request_id,
+                        source_node,
+                        source_key_hash,
+                        target_port,
+                    }) => {
                         let current = current_chrome_policy(config_path.as_deref(), &policy);
                         let decision = current.decide(Some(hub_name), &source_node, target_port, &allowed_ports);
                         let reply = match decision {
-                            Ok(()) => match grants.grants.issue(Some(hub_name.to_string()), &source_node, target_port) {
+                            Ok(()) => match grants.grants.issue(
+                                Some(hub_name.to_string()),
+                                &source_node,
+                                &source_key_hash,
+                                target_port,
+                            ) {
                                 Ok((grant, expires_in_secs)) => NodeMessage::AccessDecision {
                                     request_id,
                                     allowed: true,
