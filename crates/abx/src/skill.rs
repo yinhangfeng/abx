@@ -160,9 +160,9 @@ pub fn extension_section() -> &'static str {
 
 ### Cookie 来源、同步与关闭
 
-- 来源统一用 `--cookie-source <node-id|@local>`（或 `ABX_COOKIE_SOURCE`；不再接受特殊值 `default`）：
+- 来源统一用 `--cookie-source <source-uid|@local>`（或 `ABX_COOKIE_SOURCE`；不再接受特殊值 `default`）：
   - `@local` 或等于本机 `[node].id`：本机 Chrome。source 角色默认即此；按需调用本机 `agentcookie export` 导出，直接生成 state，不创建 sidecar，用户无需手工运行 `agentcookie export`、`abx sync` 或构造 sidecar。
-  - 其他 node id：sink 上该 source 的快照（sidecar）；省略时 sink 默认用默认 source 快照，off 角色默认不注入。
+  - 其他 source uid（source 节点稳定 uid）：sink 上该 source 的快照（sidecar）；省略时 sink 默认用默认 source 快照，off 角色默认不注入。
 - 本机导出时机与安全：仅新建受管 session 且最终注入 `--state` 时导出；每次新 session 都重新导出覆盖（空导出也写空 state，反映已登出）；已运行 session 的后续命令、信息命令、外部目标、`--no-cookie-sync`、显式 state 不导出。state 权限 `0600`（目录 `0700`），错误/日志不打印 Cookie 值；导出失败默认告警且本次不注入旧 state，`--strict-cookie-sync` 退出 1。source 上用普通 `~/.cache/abx/state.json`，sink/off 上显式本机来源用独立 `~/.cache/abx/states/@local.json`，注册表记 `cookieSource="@local"`（watcher 跳过，不被远端快照覆盖）。
 - 本机读取独立于远端推送授权：不会因为本机 `abw` 读 Chrome 就把 Cookie 发给远端；`send_cookie=off` 仍是出站边界。sink 上使用 `@local` 需该机有可用 agentcookie（`abx init` 默认只在 source 安装，可设 `ABX_AGENTCOOKIE`）。本机导出不改动常驻 source worker“无可用目标不读 Chrome”的优化。
 - 关闭同步：`abw --no-cookie-sync open ...` 或设置 `ABX_NO_COOKIE_SYNC=1`；不读取/刷新/不注入 `--state`，该 session 记为
@@ -200,7 +200,7 @@ pub fn extension_section() -> &'static str {
 - 固定地址机器（通常 Linux 服务器）初始化 hub：`abx init --as hub`。默认监听 `0.0.0.0:7940`，并默认启用
   cookie sink（由 `abx hub` 自身监听 `127.0.0.1:9998` 并安装 `abx watch`）；跨机访问需放行 TCP 7940（协议为明文，仅用于可信局域网 / WireGuard）。
 - 其他机器先在本地初始化为 node（默认角色，无需 `--hub`）：`abx init --as node`；
-  再单独连接一个或多个 hub：`abx node hub add <名称> <hub-host>[:<port>]`（省略端口默认 7940）。节点自动生成 `node_key` 并等待审批；
+  再单独连接一个或多个 hub：`abx node hub add <hub-host>[:<port>]`（省略端口默认 7940；先握手读取 hub 当前显示名与稳定 uid，无需本地别名）。节点自动生成 `node_key` 并等待审批；
   在 hub 上执行 `abx hub pending` 查看申请，再执行 `abx hub approve <节点id>`，节点会自动拿到 token 上线
   （无需手工复制 token 或 shared_secret）。Linux node 默认 cookie sink（内置 9998 sink + `abx watch`），macOS node 默认 cookie source
   （本机 `agentcookie export`，由 `abx node` 内置 worker 加密推送，不安装 agentcookie 服务）。添加 hub 默认仅入网，不同步登录态。
@@ -209,7 +209,7 @@ pub fn extension_section() -> &'static str {
   用 `abx node peer set <目标名> --send-cookie on|off --allow-chrome on|off` 调整出站 cookie / 入站 Chrome 权限，
   `abx node peer on|off|remove <目标名>` 启停或删除。本机 Chrome 入站策略用 `abx node chrome-access [all|allowlist]` 查看/设置（默认 `all`）；
   `allowlist` 时仅放行已启用 `--allow-chrome on` 的来源节点。多个 source 推同一 sink 时首个成功推送者为默认，其他 source 用
-  `abw --cookie-source <node-id|@local>` / `ABX_COOKIE_SOURCE` 选择，`abx sync|watch|inject` 支持 `--source`。
+  `abw --cookie-source <source-uid|@local>` / `ABX_COOKIE_SOURCE` 选择（source 以稳定 uid 上报；旧版显示名默认 source 会在升级后首次认证推送时自动迁移），`abx sync|watch|inject` 支持 `--source`。
 - 查看状态与排错：`abx hub nodes`、`abx status`、`abx doctor`（均支持 `--json`）。
 - 连接另一台机器的 Chrome：`abw --node <节点id[:port]> open https://example.com`，展开为本地转发 +
   `--cdp <本地端口> --pin-tab`；目标 Chrome 需先打开 `chrome://inspect/#remote-debugging` 并开启
@@ -229,7 +229,7 @@ pub fn extension_section() -> &'static str {
 
 - 只同步 cookie：不包含 localStorage / IndexedDB / 缓存；`--state` 只在浏览器首次启动时加载。本机导出的 state 作为缓存保留在 `~/.cache/abx`，下一次新 session 覆盖，不随浏览器退出删除（`abx uninstall` 保留数据与缓存）。
 - DBSC（设备绑定会话凭据）站点（如 Google）无法通过复制 cookie 获得登录态（新起浏览器即使带 Cookie 也可能需要重新登录）。
-- cookie source / sink 与节点网络由管理员通过 `abx init` 统一部署：Linux / hub 默认 cookie sink，macOS node 默认 cookie source；快照经节点网络加密推送，无 agentcookie 远程同步或 `shared_secret`。不同 hub 下相同节点 id 会共用 sink 的 source 目录，建议全网节点 id 唯一。
+- cookie source / sink 与节点网络由管理员通过 `abx init` 统一部署：Linux / hub 默认 cookie sink，macOS node 默认 cookie source；快照经节点网络加密推送，无 agentcookie 远程同步或 `shared_secret`。不同 node 的稳定 uid 不同，显示名重复不会共用 sink 的 source 目录；旧版按显示名目录保留，默认指针随首次新 uid 推送迁移。
 
 <!-- managed by abx -->
 "#
@@ -533,7 +533,7 @@ mod tests {
         let ext = extension_section();
         for kw in [
             "默认",
-            "--cookie-source <node-id|@local>",
+            "--cookie-source <source-uid|@local>",
             "ABX_COOKIE_SOURCE",
             "states/@local.json",
             "abw cookie-sources",

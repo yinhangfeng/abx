@@ -28,6 +28,7 @@ version = "0.2.0-alpha.14"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "toml",
 ]

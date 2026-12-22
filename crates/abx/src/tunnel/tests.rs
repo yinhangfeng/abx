@@ -39,6 +39,7 @@ fn approved_registry(ids: &[&str], path: Option<PathBuf>) -> PathBuf {
         nodes: ids
             .iter()
             .map(|id| enroll::NodeRecord {
+                node_uid: String::new(),
                 node_id: (*id).to_string(),
                 key_hash: enroll::key_hash(TEST_NODE_KEY),
                 status: enroll::EnrollmentStatus::Approved,
@@ -310,6 +311,7 @@ async fn rejects_wrong_token_on_all_hub_and_node_paths() {
 
     let hub_msgs = [
         NodeMessage::Register {
+            node_uid: String::new(),
             token: "wrong".to_string(),
             node_id: "evil".to_string(),
             listen_port: 1234,
@@ -406,6 +408,7 @@ async fn rejects_invalid_advertise_on_register() {
         let resp = raw_exchange(
             hub_addr,
             &NodeMessage::Register {
+                node_uid: String::new(),
                 token: "secret".to_string(),
                 node_id: "leaf".to_string(),
                 listen_port: 7940,
@@ -545,7 +548,7 @@ async fn unreachable_local_port_relays_fail_fast() {
 async fn offline_node_lookup_returns_error() {
     let (hub_addr, hub_task) = start_hub("hub", "secret", vec![9222]).await;
     let err = open_tunnel(hub_addr, "secret", "ghost", 9222).await.unwrap_err();
-    assert!(format!("{err:#}").contains("节点不在线: ghost"));
+    assert!(format!("{err:#}").contains("未找到节点 `ghost`"));
     hub_task.abort();
 }
 
@@ -567,6 +570,7 @@ async fn relay_join_must_match_target_node_identity() {
     write_message(
         &mut control,
         &NodeMessage::Register {
+            node_uid: String::new(),
             token: "secret".to_string(),
             node_id: "fake".to_string(),
             listen_port: 1,
@@ -656,7 +660,11 @@ async fn node_responds_to_control_ping_with_pong() {
     write_reply(
         &mut control,
         register.req_id.as_deref(),
-        &NodeMessage::RegisterOk { node_id: "leaf".to_string() },
+        &NodeMessage::RegisterOk {
+            node_id: "leaf".to_string(),
+            hub_id: "hub".to_string(),
+            hub_uid: "hub".to_string(),
+        },
     )
     .await
     .unwrap();
@@ -820,6 +828,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
     });
     let key = "c".repeat(64);
     let enroll = NodeMessage::Enroll {
+        node_uid: String::new(),
         node_id: "new-node".into(),
         node_key: key.clone(),
         listen_port: 7940,
@@ -831,6 +840,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
     let pending_register = raw_exchange(
         hub_addr,
         &NodeMessage::Register {
+            node_uid: String::new(),
             token: "secret".into(),
             node_id: "new-node".into(),
             listen_port: 7940,
@@ -847,7 +857,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
     enroll::approve_node(&nodes_path, "new-node").unwrap();
     let approved = raw_exchange(hub_addr, &enroll).await;
     match approved {
-        NodeMessage::EnrollOk { node_id, token } => {
+        NodeMessage::EnrollOk { node_id, token, .. } => {
             assert_eq!(node_id, "new-node");
             assert_eq!(token, "secret");
         }
@@ -856,6 +866,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
     let registered = raw_exchange(
         hub_addr,
         &NodeMessage::Register {
+            node_uid: String::new(),
             token: "secret".into(),
             node_id: "new-node".into(),
             listen_port: 7940,
@@ -872,6 +883,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
     let denied_register = raw_exchange(
         hub_addr,
         &NodeMessage::Register {
+            node_uid: String::new(),
             token: "secret".into(),
             node_id: "new-node".into(),
             listen_port: 7940,
@@ -893,6 +905,7 @@ async fn register_rejects_unapproved_node_even_with_valid_shared_token() {
     let resp = raw_exchange(
         hub_addr,
         &NodeMessage::Register {
+            node_uid: String::new(),
             token: "secret".to_string(),
             node_id: "new-node".to_string(),
             listen_port: 7940,
@@ -1658,6 +1671,7 @@ async fn register_rejects_malformed_node_key_before_registry_lookup() {
     let resp = raw_exchange(
         hub_addr,
         &NodeMessage::Register {
+            node_uid: String::new(),
             token: "secret".to_string(),
             node_id: "source".to_string(),
             node_key: "short".to_string(),
@@ -1680,6 +1694,7 @@ async fn enroll_requests_are_rate_limited_per_ip() {
         let resp = raw_exchange(
             hub_addr,
             &NodeMessage::Enroll {
+                node_uid: String::new(),
                 node_id: format!("rate-{index}"),
                 node_key: format!("{index:0>40}"),
                 listen_port: 7940,
@@ -1696,6 +1711,7 @@ async fn enroll_requests_are_rate_limited_per_ip() {
     let still_allowed = raw_exchange(
         hub_addr,
         &NodeMessage::Enroll {
+            node_uid: String::new(),
             node_id: "rate-30".to_string(),
             node_key: "x".repeat(40),
             listen_port: 7940,
@@ -1713,6 +1729,7 @@ async fn enroll_requests_are_rate_limited_per_ip() {
         let invalid = raw_exchange(
             hub_addr,
             &NodeMessage::Enroll {
+                node_uid: String::new(),
                 node_id: format!("bad/{index}"),
                 node_key: "x".repeat(40),
                 listen_port: 7940,
@@ -1728,6 +1745,7 @@ async fn enroll_requests_are_rate_limited_per_ip() {
     let blocked = raw_exchange(
         hub_addr,
         &NodeMessage::Enroll {
+            node_uid: String::new(),
             node_id: "rate-overflow".to_string(),
             node_key: "x".repeat(40),
             listen_port: 7940,

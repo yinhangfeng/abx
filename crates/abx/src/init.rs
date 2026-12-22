@@ -462,6 +462,9 @@ fn build_node_config(
     }
     let hubs = if is_hub { Vec::new() } else { current.hubs.clone() };
     let peers = current.peers.clone();
+    let uid = current
+        .resolved_uid()
+        .or_else(|| node_key.as_deref().map(abx_core::config::node_uid_from_key));
     Ok(abx_core::config::NodeConfig {
         role: Some(if is_hub {
             abx_core::config::NodeRole::Hub
@@ -469,6 +472,7 @@ fn build_node_config(
             abx_core::config::NodeRole::Node
         }),
         id: Some(id.trim().to_string()),
+        uid,
         listen,
         advertise,
         network_token: token.trim().to_string(),
@@ -1632,7 +1636,9 @@ mod tests {
     fn loaded_with_hub(home: &Path, name: &str, address: &str) -> LoadedConfig {
         let mut loaded = loaded_in(home);
         loaded.config.node.hubs.push(abx_core::config::NodeHub {
+            uid: String::new(),
             name: name.to_string(),
+            key_salt: String::new(),
             address: address.to_string(),
             network_token: "tok".into(),
         });
@@ -1640,6 +1646,7 @@ mod tests {
             name: name.to_string(),
             hub: name.to_string(),
             node_id: "hub".to_string(),
+            node_uid: String::new(),
             enabled: true,
             send_cookie: true,
             allow_chrome: false,
@@ -1719,6 +1726,7 @@ mod tests {
             name: "paused".into(),
             hub: "win11".into(),
             node_id: "n37".into(),
+            node_uid: String::new(),
             enabled: false,
             send_cookie: true,
             allow_chrome: false,

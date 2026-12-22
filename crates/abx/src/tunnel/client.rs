@@ -1,3 +1,5 @@
+#![allow(clippy::similar_names)]
+
 //! 客户端与本地转发器：`open_tunnel`（直连优先 + hub 中继兜底）、`abx connect`、`abw --node` 临时转发器。
 
 use std::net::SocketAddr;
@@ -15,11 +17,19 @@ use super::{
     try_acquire_permit, write_request,
 };
 
-pub(super) async fn lookup_direct(
+#[derive(Debug)]
+pub(super) struct LookupTarget {
+    pub node_id: String,
+    pub node_uid: String,
+    pub online: bool,
+    pub direct_addr: Option<String>,
+}
+
+async fn lookup_target_info(
     hub_addr: SocketAddr,
     token: &str,
     node_id: &str,
-) -> Result<Option<String>> {
+) -> Result<LookupTarget> {
     let mut socket = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr))
         .await
         .context("连接 hub 超时")?
@@ -35,16 +45,77 @@ pub(super) async fn lookup_direct(
         .context("等待 LookupOk 超时")?
         .context("读取 LookupOk 失败")?;
     match response {
-        Some(NodeMessage::LookupOk { online, direct_addr, .. }) => {
-            if online {
-                Ok(direct_addr)
-            } else {
-                Err(anyhow!("节点不在线: {node_id}"))
-            }
+        Some(NodeMessage::LookupOk { node_id, node_uid, online, direct_addr }) => {
+            Ok(LookupTarget { node_id, node_uid, online, direct_addr })
         }
         Some(NodeMessage::Error { message, .. }) => Err(anyhow!("hub 查询失败: {message}")),
         Some(other) => Err(anyhow!("hub 返回了意外消息: {other:?}")),
         None => Err(anyhow!("hub 关闭了连接")),
+    }
+}
+
+pub(super) async fn lookup_direct(
+    hub_addr: SocketAddr,
+    token: &str,
+    node_id: &str,
+) -> Result<LookupTarget> {
+    let target = lookup_target_info(hub_addr, token, node_id).await?;
+    if target.online { Ok(target) } else { Err(anyhow!("节点不在线: {}", target.node_id)) }
+}
+
+/// 通过 hub 解析节点选择器（当前显示名、uid 或 `hub`）为 `(node_uid, 当前显示名)`。
+///
+/// 节点允许离线；只要在 hub 注册表中可解析即可（用于 `abx node peer add` 绑定稳定目标）。
+///
+/// # Errors
+///
+/// hub 不可达、返回错误或选择器不存在时返回错误。
+pub async fn resolve_node_identity(
+    hub_addr: SocketAddr,
+    token: &str,
+    selector: &str,
+) -> Result<(String, String)> {
+    let target = lookup_target_info(hub_addr, token, selector).await?;
+    let node_id = target.node_id.trim();
+    let node_uid = target.node_uid.trim();
+    if node_id.is_empty() || (node_uid.is_empty() && node_id.is_empty()) {
+        return Err(anyhow!("hub 未返回节点身份: {selector}"));
+    }
+    if node_uid.is_empty() {
+        return Err(anyhow!("hub 版本过旧，未返回节点 uid；请升级并重启 hub"));
+    }
+    Ok((node_uid.to_string(), node_id.to_string()))
+}
+
+/// 发现 hub 的当前显示名与稳定 uid（用于 `abx node hub add` 写配置前握手）。
+///
+/// # Errors
+///
+/// hub 不可达、版本不支持 `HubInfo` 或返回字段非法时返回错误。
+pub async fn discover_hub(hub_addr: SocketAddr) -> Result<(String, String)> {
+    let mut socket = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr))
+        .await
+        .context("连接 hub 超时")?
+        .with_context(|| format!("连接 hub {hub_addr} 失败"))?;
+    configure_tcp_keepalive(&socket, "node->hub");
+    let req_id = write_request(&mut socket, &NodeMessage::HubInfo).await?;
+    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_reply(&mut socket, &req_id))
+        .await
+        .context("等待 hub 身份信息超时")?
+        .context("读取 hub 身份信息失败")?;
+    match response {
+        Some(NodeMessage::HubInfoOk { node_id, node_uid }) => {
+            super::enroll::validate_node_id(&node_id)
+                .map_err(|err| anyhow!("hub 返回的显示名无效: {err}"))?;
+            super::enroll::validate_node_uid(&node_uid)
+                .map_err(|err| anyhow!("hub 返回的 uid 无效: {err}"))?;
+            Ok((node_id, node_uid))
+        }
+        Some(NodeMessage::Error { message, .. }) => Err(anyhow!("hub 拒绝发现请求: {message}")),
+        Some(other) => {
+            Err(anyhow!("hub 返回了意外消息（可能版本过旧，请两端升级到同一版本）: {other:?}"))
+        }
+        None => Err(anyhow!("hub 在返回身份信息后关闭了连接")),
     }
 }
 
@@ -235,15 +306,28 @@ pub async fn open_tunnel_with_identity(
     if target_port == 0 {
         return Err(anyhow!("target_port 无效"));
     }
-    let direct_addr = lookup_direct(hub_addr, token, target_node).await?;
+    let target = lookup_direct(hub_addr, token, target_node).await?;
+    let target_display = if target.node_id.trim().is_empty() {
+        target_node.to_string()
+    } else {
+        target.node_id.clone()
+    };
+    // 协议内部统一使用稳定 uid 作为目标身份；旧 hub 未返回 uid 时回退原始选择器。
+    let target_node = if target.node_uid.trim().is_empty() {
+        target_node.to_string()
+    } else {
+        target.node_uid.clone()
+    };
+    let target_node = target_node.as_str();
+    let direct_addr = target.direct_addr;
     if let Some(addr) = direct_addr.as_deref() {
         match try_direct(addr, token, source_node, node_key, target_port, None).await {
             Ok(stream) => {
-                log("connect", &format!("直连 {target_node} ({addr}:{target_port})"));
+                log("connect", &format!("直连 {target_display} ({addr}:{target_port})"));
                 return Ok(stream);
             }
             Err(err) if grant_required(&err) => {
-                log("connect", &format!("直连 {target_node} 需要授权，向 hub 申请 grant"));
+                log("connect", &format!("直连 {target_display} 需要授权，向 hub 申请 grant"));
                 let issued = authorize_grant(
                     hub_addr,
                     token,
@@ -257,7 +341,7 @@ pub async fn open_tunnel_with_identity(
                     .await
                 {
                     Ok(stream) => {
-                        log("connect", &format!("直连 {target_node} ({addr}:{target_port})"));
+                        log("connect", &format!("直连 {target_display} ({addr}:{target_port})"));
                         return Ok(stream);
                     }
                     Err(err) => {
@@ -265,25 +349,25 @@ pub async fn open_tunnel_with_identity(
                         // 不再复用，改走中继时按需重新申请。
                         log(
                             "connect",
-                            &format!("携 grant 直连 {target_node} 失败，改走 hub 中继: {err:#}"),
+                            &format!("携 grant 直连 {target_display} 失败，改走 hub 中继: {err:#}"),
                         );
                     }
                 }
             }
             Err(err) => {
-                log("connect", &format!("直连 {target_node} 失败，改走 hub 中继: {err:#}"));
+                log("connect", &format!("直连 {target_display} 失败，改走 hub 中继: {err:#}"));
             }
         }
     } else {
-        log("connect", &format!("{target_node} 无直连地址，走 hub 中继"));
+        log("connect", &format!("{target_display} 无直连地址，走 hub 中继"));
     }
     match open_relay(hub_addr, token, source_node, node_key, target_node, target_port, None).await {
         Ok(stream) => {
-            log("connect", &format!("经 hub 中继连接 {target_node}:{target_port}"));
+            log("connect", &format!("经 hub 中继连接 {target_display}:{target_port}"));
             Ok(stream)
         }
         Err(err) if grant_required(&err) => {
-            log("connect", &format!("中继 {target_node} 需要授权，向 hub 申请 grant"));
+            log("connect", &format!("中继 {target_display} 需要授权，向 hub 申请 grant"));
             let issued =
                 authorize_grant(hub_addr, token, source_node, node_key, target_node, target_port)
                     .await?;
@@ -297,7 +381,7 @@ pub async fn open_tunnel_with_identity(
                 Some(&issued),
             )
             .await?;
-            log("connect", &format!("经 hub 中继连接 {target_node}:{target_port}"));
+            log("connect", &format!("经 hub 中继连接 {target_display}:{target_port}"));
             Ok(stream)
         }
         Err(err) => Err(err),

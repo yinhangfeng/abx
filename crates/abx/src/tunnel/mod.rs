@@ -26,8 +26,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use client::{
-    list_chrome_nodes, open_tunnel, open_tunnel_with_identity, serve_local_forwarder,
-    serve_local_forwarder_with_identity, spawn_forwarder_thread,
+    discover_hub, list_chrome_nodes, open_tunnel, open_tunnel_with_identity, resolve_node_identity,
+    serve_local_forwarder, serve_local_forwarder_with_identity, spawn_forwarder_thread,
     spawn_forwarder_thread_with_identity,
 };
 pub use hub::run_hub;
@@ -352,7 +352,8 @@ impl ChromePolicy {
 
     /// 判定 `source_node` 是否可以访问目标端口。
     ///
-    /// `hub_name` 是本地配置中的 hub 别名（同一 hub 下的入站访问）；hub 自身作为目标时传 `None`。
+    /// `hub_name` 是入站访问所属 hub 的稳定 uid（与 peer.hub 匹配）；hub 自身作为目标时传 `None`。
+    /// `source_node` 是来源节点的稳定 uid（或旧配置/测试中的节点 id）。
     pub(crate) fn decide(
         &self,
         hub_name: Option<&str>,
@@ -371,10 +372,22 @@ impl ChromePolicy {
             return Ok(());
         }
         let matched = self.peers.iter().any(|peer| {
-            peer.enabled
-                && peer.allow_chrome
-                && peer.node_id == source_node
-                && hub_name.is_none_or(|h| peer.hub == h)
+            if !peer.enabled || !peer.allow_chrome {
+                return false;
+            }
+            if let Some(hub_uid) = hub_name
+                && peer.hub != hub_uid
+            {
+                return false;
+            }
+            let target = if !peer.node_uid.trim().is_empty() {
+                peer.node_uid.trim()
+            } else if peer.node_id.trim() == "hub" {
+                hub_name.unwrap_or("hub")
+            } else {
+                peer.node_id.trim()
+            };
+            target == source_node || peer.node_id.trim() == source_node
         });
         if matched {
             Ok(())
@@ -683,6 +696,7 @@ mod policy_tests {
             name: format!("peer-{node_id}"),
             hub: "hub".to_string(),
             node_id: node_id.to_string(),
+            node_uid: String::new(),
             enabled: true,
             send_cookie: false,
             allow_chrome,

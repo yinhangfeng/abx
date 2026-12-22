@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 当前节点控制协议版本。
-pub const NODE_PROTOCOL_VERSION: u8 = 2;
+pub const NODE_PROTOCOL_VERSION: u8 = 3;
 
 /// Chrome 访问一次性授权 grant 的有效期（秒）。
 pub const GRANT_TTL_SECS: u64 = 30;
@@ -76,9 +76,21 @@ pub struct ChromeNodeInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeMessage {
+    /// 发现握手：`abx node hub add` 在写入配置前读取 hub 的显示名与稳定 uid。
+    HubInfo,
+    /// hub 身份信息响应。
+    HubInfoOk {
+        /// hub 当前显示名。
+        node_id: String,
+        /// hub 不可变稳定 uid。
+        node_uid: String,
+    },
     /// 新节点向 hub 申请加入（携带本地自动生成的节点密钥，无需预配置共享 token）。
     Enroll {
-        /// 节点 id。
+        /// 节点不可变稳定 uid。
+        #[serde(default)]
+        node_uid: String,
+        /// 节点当前显示名 id。
         node_id: String,
         /// 节点本地自动生成的密钥（仅节点与 hub 之间传输）。
         node_key: String,
@@ -94,10 +106,16 @@ pub enum NodeMessage {
     },
     /// hub 管理员已批准，下发网络共享 token。
     EnrollOk {
-        /// 节点 id。
+        /// 节点当前显示名 id。
         node_id: String,
         /// 下发的节点网络共享 token。
         token: String,
+        /// hub 当前显示名（供节点刷新本地快照）。
+        #[serde(default)]
+        hub_id: String,
+        /// hub 不可变稳定 uid（供节点刷新本地配置）。
+        #[serde(default)]
+        hub_uid: String,
     },
     /// 加入申请被拒绝（被吊销、id 被其他密钥占用或节点 id 非法等）。
     EnrollRejected {
@@ -108,7 +126,10 @@ pub enum NodeMessage {
     Register {
         /// 共享令牌。
         token: String,
-        /// 节点 id。
+        /// 节点不可变稳定 uid。
+        #[serde(default)]
+        node_uid: String,
+        /// 节点当前显示名 id。
         node_id: String,
         /// 按 hub 派生的节点身份密钥（hub 校验登记摘要，防止冒充目标节点控制连接）。
         #[serde(default)]
@@ -120,8 +141,14 @@ pub enum NodeMessage {
     },
     /// 注册成功。
     RegisterOk {
-        /// 节点 id。
+        /// 节点当前显示名 id。
         node_id: String,
+        /// hub 当前显示名（供节点刷新本地快照）。
+        #[serde(default)]
+        hub_id: String,
+        /// hub 不可变稳定 uid（供节点刷新本地配置）。
+        #[serde(default)]
+        hub_uid: String,
     },
     /// 查询某个节点的直连地址。
     Lookup {
@@ -132,8 +159,11 @@ pub enum NodeMessage {
     },
     /// 查询结果。
     LookupOk {
-        /// 目标节点 id。
+        /// 目标节点当前显示名。
         node_id: String,
+        /// 目标节点不可变稳定 uid。
+        #[serde(default)]
+        node_uid: String,
         /// 是否在线。
         online: bool,
         /// 可用直连地址（可能为空，届时走 hub 中继）。

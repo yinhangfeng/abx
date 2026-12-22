@@ -24,3 +24,4 @@
 | [0018](0018-unified-node-peers-and-chrome-access.md) | 统一 `[[node.peers]]` 资源授权与 Chrome 入站 allowlist | 已接受 |
 | [0019](0019-hub-as-first-class-node.md) | hub 作为一等 node（统一客户端身份与 self-uplink） | 已接受 |
 | [0020](0020-keychain-auth-pause-and-setup.md) | macOS 钥匙串未授权时暂停后台 cookie 导出并提供一次性授权 | 已接受 |
+| [0021](0021-stable-node-uid-and-display-name.md) | 节点稳定 uid 与可修改显示名分离 | 已接受 |

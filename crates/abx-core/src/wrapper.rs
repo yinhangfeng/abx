@@ -157,7 +157,7 @@ fn is_valid_hub_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && !name.starts_with('-')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 #[must_use]
@@ -258,7 +258,7 @@ pub struct WrapperArgs {
 ///
 /// 规则：
 /// - `--` 之后的所有参数原样透传；
-/// - `--no-cookie-sync`、`--strict-cookie-sync`、`--session-scope <scope>`、`--cookie-source <node-id|@local>`、
+/// - `--no-cookie-sync`、`--strict-cookie-sync`、`--session-scope <scope>`、`--cookie-source <source-uid|@local>`、
 ///   `--remote[=value]`、`--node <spec>` 被 abw 消费；
 /// - `--remote` 后紧跟的 token 只有看起来像端口（纯数字）或 `host:port` 时才作为取值，
 ///   否则视为裸 `--remote` 并把该 token 留给 agent-browser；

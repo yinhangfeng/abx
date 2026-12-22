@@ -1,5 +1,7 @@
 //! CLI 行为测试：`--help` / `--version` 契约、`abx sync` 与节点网络的端到端行为。
 
+#![allow(clippy::similar_names)]
+
 use std::fs;
 use std::io::{BufRead as _, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -292,6 +294,26 @@ impl Drop for ChildGuard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// 启动一个临时本地 hub（隔离 HOME），用于 `abx node hub add` 的发现握手与多 hub 集成测试。
+#[expect(clippy::unwrap_used, reason = "测试辅助函数：准备数据失败即 panic")]
+fn spawn_test_hub(id: &str, root_key: &str) -> (tempfile::TempDir, ChildGuard, String, String) {
+    let home = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let cfg_dir = home.path().join(".config/abx");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg = format!(
+        "[node]\nrole = \"hub\"\nid = \"{id}\"\nlisten = \"{addr}\"\nnetwork_token = \"hub-secret\"\nnode_key = \"{root_key}\"\ncookie_sync = \"off\"\n"
+    );
+    fs::write(cfg_dir.join("config.toml"), cfg).unwrap();
+    let child =
+        abx(home.path()).args(["hub"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let guard = ChildGuard(child);
+    wait_port_open(addr.parse().unwrap(), Duration::from_secs(3), "测试 hub 监听");
+    let uid = abx_core::config::node_uid_from_key(root_key);
+    (home, guard, addr, uid)
 }
 
 #[test]
@@ -1280,23 +1302,134 @@ fn abw_cookie_source_selects_non_default_source_state_and_registry() {
 }
 
 #[test]
-fn hub_add_accepts_host_without_port_and_uses_default_7940() {
+fn hub_add_discovers_identity_and_rejects_duplicate_address() {
+    let (_hub_home, _hub_guard, hub_addr, hub_uid) = spawn_test_hub("win11", &"c".repeat(64));
     let home = tempfile::tempdir().unwrap();
-    let out = abx(home.path()).args(["node", "hub", "add", "win11", "10.66.0.5"]).output().unwrap();
+    let out = abx(home.path()).args(["node", "hub", "add", &hub_addr]).output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("10.66.0.5:7940"), "{stdout}");
+    assert!(
+        stdout.contains(&hub_addr) && stdout.contains("win11") && stdout.contains(&hub_uid),
+        "{stdout}"
+    );
 
     let list = abx(home.path()).args(["node", "hub", "list", "--json"]).output().unwrap();
     assert!(list.status.success(), "stderr: {}", String::from_utf8_lossy(&list.stderr));
     let json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(json["data"]["hubs"][0]["name"], "win11");
-    assert_eq!(json["data"]["hubs"][0]["address"], "10.66.0.5:7940");
+    assert_eq!(json["data"]["hubs"][0]["uid"], hub_uid);
+    assert_eq!(json["data"]["hubs"][0]["address"], hub_addr);
 
-    let dup =
-        abx(home.path()).args(["node", "hub", "add", "wi", "10.66.0.5:7940"]).output().unwrap();
+    let dup = abx(home.path()).args(["node", "hub", "add", &hub_addr]).output().unwrap();
     assert_eq!(dup.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&dup.stderr).contains("已被 hub `win11` 使用"));
+    assert!(String::from_utf8_lossy(&dup.stderr).contains("已被 hub `win11`"));
+
+    let offline = abx(home.path()).args(["node", "hub", "add", "127.0.0.1:1"]).output().unwrap();
+    assert_eq!(offline.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("无法从"));
+}
+
+#[test]
+fn hub_add_allows_same_display_name_for_different_hubs_and_requires_uid_to_disambiguate() {
+    let (_hub_a_home, _hub_a_guard, hub_a_addr, hub_a_uid) =
+        spawn_test_hub("win11", &"c".repeat(64));
+    let (_hub_b_home, _hub_b_guard, hub_b_addr, hub_b_uid) =
+        spawn_test_hub("win11", &"d".repeat(64));
+    assert_ne!(hub_a_uid, hub_b_uid);
+    let home = tempfile::tempdir().unwrap();
+    for addr in [&hub_a_addr, &hub_b_addr] {
+        let out = abx(home.path()).args(["node", "hub", "add", addr]).output().unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let list = abx(home.path()).args(["node", "hub", "list", "--json"]).output().unwrap();
+    assert!(list.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let hubs = json["data"]["hubs"].as_array().unwrap();
+    assert_eq!(hubs.len(), 2);
+    assert_eq!(hubs[0]["name"], "win11");
+    assert_eq!(hubs[1]["name"], "win11");
+    assert_eq!(hubs[0]["uid"], hub_a_uid);
+    assert_eq!(hubs[1]["uid"], hub_b_uid);
+
+    let ambiguous = abx(home.path()).args(["node", "hub", "remove", "win11"]).output().unwrap();
+    assert_eq!(ambiguous.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("匹配到多个 hub"));
+
+    let removed = abx(home.path()).args(["node", "hub", "remove", &hub_a_uid]).output().unwrap();
+    assert!(removed.status.success(), "stderr: {}", String::from_utf8_lossy(&removed.stderr));
+    let list = abx(home.path()).args(["node", "hub", "list", "--json"]).output().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(json["data"]["hubs"].as_array().unwrap().len(), 1);
+    assert_eq!(json["data"]["hubs"][0]["uid"], hub_b_uid);
+}
+
+#[test]
+fn node_and_hub_rename_change_display_name_without_touching_uid_or_key() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join(".config/abx");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let key = "e".repeat(64);
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[node]\nrole = \"node\"\nid = \"mac-old\"\nuid = \"u-testnode1234567\"\nnode_key = \"{key}\"\nlisten = \"127.0.0.1:0\"\n"
+        ),
+    )
+    .unwrap();
+    let out = abx(home.path()).args(["node", "rename", "mac-new"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let parsed =
+        abx_core::config::Config::parse(&fs::read_to_string(cfg_dir.join("config.toml")).unwrap())
+            .unwrap();
+    assert_eq!(parsed.node.id.as_deref(), Some("mac-new"));
+    assert_eq!(parsed.node.uid.as_deref(), Some("u-testnode1234567"));
+    assert_eq!(parsed.node.node_key.as_deref(), Some(key.as_str()));
+
+    let reserved = abx(home.path()).args(["node", "rename", "hub"]).output().unwrap();
+    assert_eq!(reserved.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&reserved.stderr).contains("保留名"));
+
+    let hub_home = tempfile::tempdir().unwrap();
+    let hub_cfg_dir = hub_home.path().join(".config/abx");
+    fs::create_dir_all(&hub_cfg_dir).unwrap();
+    let hub_cfg = hub_cfg_dir.join("config.toml");
+    fs::write(
+        &hub_cfg,
+        format!(
+            "[node]\nrole = \"hub\"\nid = \"hub-old\"\nuid = \"u-testhub12345678\"\nnode_key = \"{key}\"\nnetwork_token = \"tok\"\nlisten = \"127.0.0.1:0\"\n"
+        ),
+    )
+    .unwrap();
+    let out = abx(hub_home.path()).args(["hub", "rename", "hub-new"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let parsed = abx_core::config::Config::parse(&fs::read_to_string(&hub_cfg).unwrap()).unwrap();
+    assert_eq!(parsed.node.id.as_deref(), Some("hub-new"));
+    assert_eq!(parsed.node.uid.as_deref(), Some("u-testhub12345678"));
+    assert_eq!(parsed.node.node_key.as_deref(), Some(key.as_str()));
+
+    let registry = hub_home.path().join(".local/share/abx/hub-nodes.json");
+    fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    fs::write(
+        &registry,
+        serde_json::json!({
+            "version": 1,
+            "nodes": [{
+                "node_uid": "u-member-1",
+                "node_id": "taken",
+                "key_hash": "hash",
+                "status": "approved",
+                "listen_port": 7940,
+                "last_addr": null,
+                "created_at": 1,
+                "updated_at": 1
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let collision = abx(hub_home.path()).args(["hub", "rename", "taken"]).output().unwrap();
+    assert_eq!(collision.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("成员节点占用"));
 }
 
 #[test]
@@ -1334,6 +1467,7 @@ fn init_hub_dry_run_uses_defaults_without_required_flags() {
 #[allow(clippy::too_many_lines)]
 fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     let home = tempfile::tempdir().unwrap();
+    let (hub_home, _hub_guard, hub_addr, hub_uid) = spawn_test_hub("win11", &"c".repeat(64));
     let fake_agentcookie = home.path().join("agentcookie-bin");
     fs::write(&fake_agentcookie, "#!/bin/sh\nexit 0\n").unwrap();
     let out = abx(home.path())
@@ -1357,7 +1491,7 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
 
     let add_hub = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["node", "hub", "add", "win11", "10.66.0.5:7940"])
+        .args(["node", "hub", "add", &hub_addr])
         .output()
         .unwrap();
     assert!(add_hub.status.success(), "stderr: {}", String::from_utf8_lossy(&add_hub.stderr));
@@ -1370,18 +1504,19 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     let json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(json["ok"], true);
     assert_eq!(json["data"]["hubs"][0]["name"], "win11");
-    assert_eq!(json["data"]["hubs"][0]["address"], "10.66.0.5:7940");
+    assert_eq!(json["data"]["hubs"][0]["uid"], hub_uid);
+    assert_eq!(json["data"]["hubs"][0]["address"], hub_addr);
     assert_eq!(json["data"]["hubs"][0]["hasToken"], false);
     assert!(json["data"]["hubs"][0].get("cookieSync").is_none());
 
     // 同名或同地址重复添加 hub 均拒绝。
     let dup_addr = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["node", "hub", "add", "wi", "10.66.0.5:7940"])
+        .args(["node", "hub", "add", &hub_addr])
         .output()
         .unwrap();
     assert_eq!(dup_addr.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&dup_addr.stderr).contains("已被 hub `win11` 使用"));
+    assert!(String::from_utf8_lossy(&dup_addr.stderr).contains("已被 hub `win11`"));
 
     // 入网和 cookie 出站授权是两步；默认 peer 已启用，但不发送 cookie。
     let peer_list = abx(home.path()).args(["node", "peer", "list", "--json"]).output().unwrap();
@@ -1390,7 +1525,7 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert_eq!(peer_json["ok"], true);
     assert_eq!(peer_json["data"]["chromeAccess"], "all");
     assert_eq!(peer_json["data"]["peers"][0]["name"], "win11");
-    assert_eq!(peer_json["data"]["peers"][0]["hub"], "win11");
+    assert_eq!(peer_json["data"]["peers"][0]["hub"], hub_uid);
     assert_eq!(peer_json["data"]["peers"][0]["nodeId"], "hub");
     assert_eq!(peer_json["data"]["peers"][0]["enabled"], true);
     assert_eq!(peer_json["data"]["peers"][0]["sendCookie"], false);
@@ -1412,6 +1547,33 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
         .output()
         .unwrap();
     assert!(opt_in.status.success(), "{}", String::from_utf8_lossy(&opt_in.stderr));
+
+    // 模拟 hub 已审批并已登记目标节点 n37（离线也可解析 uid）；客户端填入 hub 下发的 token。
+    let hub_registry = hub_home.path().join(".local/share/abx/hub-nodes.json");
+    fs::create_dir_all(hub_registry.parent().unwrap()).unwrap();
+    fs::write(
+        &hub_registry,
+        serde_json::json!({
+            "version": 1,
+            "nodes": [{
+                "node_uid": "u-n37-test",
+                "node_id": "n37",
+                "key_hash": "n37-key-hash",
+                "status": "approved",
+                "listen_port": 7940,
+                "last_addr": null,
+                "created_at": 1,
+                "updated_at": 1
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    abx::config::update_node_config(&home.path().join(".config/abx/config.toml"), |node| {
+        node.hubs[0].network_token = "hub-secret".into();
+        Ok(())
+    })
+    .unwrap();
 
     let add_peer = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
@@ -1526,9 +1688,10 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert_eq!(peer_json["data"]["chromeAccess"], "allowlist");
 
     // 可同时连接多个 hub：每个 hub 各自默认生成一个指向自身的 peer。
+    let (_lan_home, _lan_guard, lan_addr, lan_uid) = spawn_test_hub("lan", &"d".repeat(64));
     let add_second_hub = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["node", "hub", "add", "lan", "10.66.0.6:7940"])
+        .args(["node", "hub", "add", &lan_addr])
         .output()
         .unwrap();
     assert!(
@@ -1540,12 +1703,13 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     let hubs_value: serde_json::Value = serde_json::from_slice(&hubs_json.stdout).unwrap();
     assert_eq!(hubs_value["data"]["hubs"].as_array().unwrap().len(), 2);
     assert_eq!(hubs_value["data"]["hubs"][1]["name"], "lan");
+    assert_eq!(hubs_value["data"]["hubs"][1]["uid"], lan_uid);
     let listed_after_second_hub =
         abx(home.path()).args(["node", "peer", "list", "--json"]).output().unwrap();
     let listed_after_second_hub_json: serde_json::Value =
         serde_json::from_slice(&listed_after_second_hub.stdout).unwrap();
     assert_eq!(listed_after_second_hub_json["data"]["peers"].as_array().unwrap().len(), 2);
-    assert_eq!(listed_after_second_hub_json["data"]["peers"][1]["hub"], "lan");
+    assert_eq!(listed_after_second_hub_json["data"]["peers"][1]["hub"], lan_uid);
     assert_eq!(listed_after_second_hub_json["data"]["peers"][1]["enabled"], true);
     assert_eq!(listed_after_second_hub_json["data"]["peers"][1]["sendCookie"], false);
     assert_eq!(listed_after_second_hub_json["data"]["peers"][0]["sendCookie"], true);
@@ -2601,6 +2765,7 @@ fn start_echo_server() -> (u16, std::thread::JoinHandle<()>) {
 )]
 fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     let home = tempfile::tempdir().unwrap();
+    let hub_home = tempfile::tempdir().unwrap();
     let (echo_port, echo_thread) = start_echo_server();
     let hub_port = free_port();
     let node_port = free_port();
@@ -2615,7 +2780,17 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
         "[remote]\nport = {echo_port}\n\n[node]\nid = \"mac-1\"\nlisten = \"127.0.0.1:0\"\nnetwork_token = \"secret\"\nallowed_ports = [{echo_port}]\nnode_key = \"{root_key}\"\n\n[[node.hubs]]\nname = \"win11\"\naddress = \"{hub_addr}\"\nnetwork_token = \"secret\"\n"
     );
     fs::write(cfg_dir.join("config.toml"), &cfg).unwrap();
-    let nodes_path = home.path().join(".local/share/abx/hub-nodes.json");
+    let hub_cfg_dir = hub_home.path().join(".config/abx");
+    fs::create_dir_all(&hub_cfg_dir).unwrap();
+    fs::write(
+        hub_cfg_dir.join("config.toml"),
+        format!(
+            "[remote]\nport = {echo_port}\n\n[node]\nrole = \"hub\"\nid = \"win11\"\nlisten = \"{hub_addr}\"\nnetwork_token = \"secret\"\nnode_key = \"{}\"\ncookie_sync = \"off\"\nallowed_ports = [{echo_port}]\n",
+            "b".repeat(64)
+        ),
+    )
+    .unwrap();
+    let nodes_path = hub_home.path().join(".local/share/abx/hub-nodes.json");
     fs::create_dir_all(nodes_path.parent().unwrap()).unwrap();
     fs::write(
         &nodes_path,
@@ -2647,8 +2822,8 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     .unwrap();
 
     let hub = ChildGuard(
-        abx(home.path())
-            .args(["hub", "--id", "hub-1", "--listen", &hub_addr])
+        abx(hub_home.path())
+            .args(["hub"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -2674,7 +2849,13 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
 
     // abw nodes 查询 hub 上可连接的节点 Chrome（只用 abw 自身的 node_key 派生身份）。
     let out = abw(home.path()).args(["nodes", "--json"]).output().unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "code={:?} stdout={} stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["ok"], true, "{json}");
     assert!(json["errors"].as_array().unwrap().is_empty(), "{json}");

@@ -542,29 +542,42 @@ fn prepare_node_forward(
 ) -> Result<(), String> {
     let uplinks = abx::node_client::resolve_uplinks(&loaded.config.node)?;
     let uplink = if let Some(selector) = node.hub.as_deref() {
-        uplinks
+        let matched: Vec<_> = uplinks
             .iter()
-            .find(|uplink| uplink.name == selector || uplink.address == selector)
-            .ok_or_else(|| {
-                format!(
-                    "未找到 hub `{selector}`（可用 abx node hub list 查看；--node 写法为 <hub>/<node>）"
-                )
-            })?
+            .filter(|uplink| {
+                uplink.uid == selector || uplink.name == selector || uplink.address == selector
+            })
+            .collect();
+        match matched.as_slice() {
+            [only] => *only,
+            [] => {
+                return Err(format!(
+                    "未找到 hub `{selector}`（可用 abx node hub list 查看 uid/名称/地址；--node 写法为 <hub>/<node>）"
+                ));
+            }
+            many => {
+                let list: Vec<String> =
+                    many.iter().map(|uplink| format!("{} ({})", uplink.name, uplink.uid)).collect();
+                return Err(format!(
+                    "hub 选择器 `{selector}` 匹配到多个 hub（{}），请改用 uid 或地址",
+                    list.join(", ")
+                ));
+            }
+        }
     } else {
         match uplinks.as_slice() {
             [] => {
                 return Err(
-                    "使用 --node 需要先添加 hub（abx node hub add <name> <host:port>）".to_string()
+                    "使用 --node 需要先添加 hub（abx node hub add <host[:port]>）".to_string()
                 );
             }
             [only] => only,
             many => {
-                let names: Vec<&str> = many.iter().map(|uplink| uplink.name.as_str()).collect();
+                let names: Vec<String> =
+                    many.iter().map(|uplink| format!("{} ({})", uplink.name, uplink.uid)).collect();
                 return Err(format!(
-                    "配置了多个 hub（{}），请用 --node <hub>/{} 指定（例如 {}:{}）",
+                    "配置了多个 hub（{}），请用 --node <hub>/{} 指定（可用 uid 或地址消歧）",
                     names.join(", "),
-                    node.node_id,
-                    many[0].name,
                     node.node_id
                 ));
             }
@@ -746,7 +759,9 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
     {
         let matched: Vec<_> = uplinks
             .iter()
-            .filter(|uplink| uplink.name == selector || uplink.address == selector)
+            .filter(|uplink| {
+                uplink.uid == selector || uplink.name == selector || uplink.address == selector
+            })
             .collect();
         if matched.is_empty() {
             eprintln!("abw: 未找到 hub `{selector}`（可用 `abx node hub list` 查看已配置 hub）");
@@ -795,6 +810,7 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
                     }
                     entries.push(serde_json::json!({
                         "hub": uplink.name,
+                        "hubUid": uplink.uid,
                         "nodeId": node.node_id,
                         "online": node.online,
                         "allowed": node.allowed,

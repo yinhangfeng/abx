@@ -772,8 +772,9 @@ mod tests {
             cookie_sync: CookieSyncMode::Source,
             peers: vec![abx_core::config::NodePeer {
                 name: "win11".into(),
-                hub: "win11".into(),
+                hub: "u-win11".into(),
                 node_id: "hub".into(),
+                node_uid: "u-win11".into(),
                 enabled,
                 send_cookie,
                 allow_chrome: false,

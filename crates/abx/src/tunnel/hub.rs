@@ -1,3 +1,5 @@
+#![allow(clippy::similar_names)]
+
 //! hub：接受节点注册、维护在线表、提供 lookup 与中继兜底。
 
 use std::collections::HashMap;
@@ -62,8 +64,9 @@ const ENROLL_BLOCK: Duration = Duration::from_secs(60);
 
 struct HubState {
     hub_id: String,
+    hub_uid: String,
     token: String,
-    /// hub 自身作为客户端时的派生身份密钥摘要（校验 loopback `source_node = "hub"`）。
+    /// hub 自身作为客户端时的派生身份密钥摘要（校验 loopback `source_node = hub uid`）。
     hub_key_hash: String,
     self_direct: Option<String>,
     allowed_ports: Vec<u16>,
@@ -91,6 +94,7 @@ impl HubState {
     )]
     fn new(
         hub_id: String,
+        hub_uid: String,
         token: String,
         hub_key_hash: String,
         self_direct: Option<String>,
@@ -101,6 +105,7 @@ impl HubState {
     ) -> Self {
         Self {
             hub_id,
+            hub_uid,
             token,
             hub_key_hash,
             self_direct,
@@ -170,6 +175,7 @@ impl HubState {
 pub async fn run_hub(
     listen: SocketAddr,
     hub_id: String,
+    hub_uid: String,
     token: String,
     hub_key_hash: String,
     self_advertise: Option<String>,
@@ -198,6 +204,7 @@ pub async fn run_hub(
     serve_hub_inner(
         listener,
         hub_id,
+        hub_uid,
         token,
         hub_key_hash,
         self_advertise,
@@ -230,9 +237,11 @@ pub(super) async fn serve_hub_with_registry<F>(
 where
     F: Future<Output = ()>,
 {
+    let hub_uid = hub_id.clone();
     serve_hub_inner(
         listener,
         hub_id,
+        hub_uid,
         token,
         hub_key_hash,
         self_direct,
@@ -252,6 +261,7 @@ where
 async fn serve_hub_inner<F>(
     listener: TcpListener,
     hub_id: String,
+    hub_uid: String,
     token: String,
     hub_key_hash: String,
     self_direct: Option<String>,
@@ -274,6 +284,7 @@ where
     .policy;
     let state = Arc::new(HubState::new(
         hub_id,
+        hub_uid,
         token,
         hub_key_hash,
         self_direct,
@@ -362,18 +373,45 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
     let req_id = req_id.as_deref();
     let current_token = state.current_token();
     match first.message {
-        NodeMessage::Enroll { node_id, node_key, listen_port, advertise } => {
-            handle_enroll(&state, socket, peer, req_id, node_id, node_key, listen_port, advertise)
-                .await;
+        NodeMessage::HubInfo => {
+            let msg = NodeMessage::HubInfoOk {
+                node_id: state.hub_id.clone(),
+                node_uid: state.hub_uid.clone(),
+            };
+            let _ = write_reply(&mut socket, req_id, &msg).await;
         }
-        NodeMessage::Register { token, node_id, node_key, listen_port, advertise } => {
+        NodeMessage::Enroll { node_uid, node_id, node_key, listen_port, advertise } => {
+            let node_uid = if node_uid.trim().is_empty() { node_id.clone() } else { node_uid };
+            handle_enroll(
+                &state,
+                socket,
+                peer,
+                req_id,
+                node_uid,
+                node_id,
+                node_key,
+                listen_port,
+                advertise,
+            )
+            .await;
+        }
+        NodeMessage::Register { token, node_uid, node_id, node_key, listen_port, advertise } => {
             if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
                 .await
             {
                 return;
             }
+            let node_uid = if node_uid.trim().is_empty() { node_id.clone() } else { node_uid };
+            if let Err(err) = enroll::validate_node_uid(&node_uid) {
+                send_error(&mut socket, req_id, err.to_string()).await;
+                return;
+            }
             if let Err(err) = enroll::validate_node_id(&node_id) {
                 send_error(&mut socket, req_id, err.to_string()).await;
+                return;
+            }
+            if let Err(err) = validate_member_display_name(&state, &node_id) {
+                send_error_code(&mut socket, req_id, ErrorCode::InvalidIdentity, err).await;
                 return;
             }
             if let Err(err) = enroll::validate_node_key(&node_key) {
@@ -385,16 +423,17 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
                 send_error(&mut socket, req_id, "listen_port 无效").await;
                 return;
             }
-            match enroll::registration_allowed_with_key(&state.nodes_path, &node_id, &node_key)
-                .unwrap_or_else(|err| Err(err.to_string()))
+            if let Err(reason) =
+                enroll::register_node(&state.nodes_path, &node_uid, &node_id, &node_key)
             {
-                Ok(()) => {}
-                Err(reason) => {
-                    let _ =
-                        send_error_code(&mut socket, req_id, ErrorCode::InvalidIdentity, reason)
-                            .await;
-                    return;
-                }
+                let _ = send_error_code(
+                    &mut socket,
+                    req_id,
+                    ErrorCode::InvalidIdentity,
+                    reason.to_string(),
+                )
+                .await;
+                return;
             }
             if let Some(addr) = advertise.as_deref().filter(|s| !s.trim().is_empty())
                 && let Err(err) = validate_advertise(addr)
@@ -407,6 +446,7 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
                 socket,
                 peer,
                 req_id,
+                node_uid,
                 node_id,
                 node_key,
                 listen_port,
@@ -502,11 +542,13 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
     clippy::too_many_arguments,
     reason = "节点协议握手处理函数参数来自消息字段，拆分结构体反而增加调用噪音"
 )]
+#[allow(clippy::too_many_lines)]
 async fn handle_enroll(
     state: &HubState,
     mut socket: TcpStream,
     peer: SocketAddr,
     req_id: Option<&str>,
+    node_uid: String,
     node_id: String,
     node_key: String,
     listen_port: u16,
@@ -527,6 +569,16 @@ async fn handle_enroll(
         return;
     }
     state.enroll_request_limiter.record_request(peer_ip);
+    if let Err(err) = enroll::validate_node_uid(&node_uid) {
+        state.enroll_limiter.record_failure(peer.ip());
+        let _ = write_reply(
+            &mut socket,
+            req_id,
+            &NodeMessage::EnrollRejected { message: err.to_string() },
+        )
+        .await;
+        return;
+    }
     if let Err(err) = enroll::validate_node_id(&node_id) {
         state.enroll_limiter.record_failure(peer.ip());
         let _ = write_reply(
@@ -535,6 +587,12 @@ async fn handle_enroll(
             &NodeMessage::EnrollRejected { message: err.to_string() },
         )
         .await;
+        return;
+    }
+    if let Err(err) = validate_member_display_name(state, &node_id) {
+        state.enroll_limiter.record_failure(peer.ip());
+        let _ =
+            write_reply(&mut socket, req_id, &NodeMessage::EnrollRejected { message: err }).await;
         return;
     }
     if let Err(err) = enroll::validate_node_key(&node_key) {
@@ -573,6 +631,7 @@ async fn handle_enroll(
     // 总请求速率仍由 enroll_request_limiter 约束。
     let decision = enroll::submit_enrollment(
         path,
+        &node_uid,
         &node_id,
         &node_key,
         listen_port,
@@ -584,14 +643,17 @@ async fn handle_enroll(
             log(
                 &format!("hub {}", state.hub_id),
                 &format!(
-                    "节点 {node_id} 申请加入，等待批准（在 hub 上执行 `abx hub approve {node_id}`）"
+                    "节点 {node_id}（{node_uid}）申请加入，等待批准（在 hub 上执行 `abx hub approve {node_id}`）"
                 ),
             );
             NodeMessage::EnrollPending { node_id: node_id.clone() }
         }
-        Ok(EnrollmentDecision::Approved) => {
-            NodeMessage::EnrollOk { node_id: node_id.clone(), token: state.current_token() }
-        }
+        Ok(EnrollmentDecision::Approved) => NodeMessage::EnrollOk {
+            node_id: node_id.clone(),
+            token: state.current_token(),
+            hub_id: state.hub_id.clone(),
+            hub_uid: state.hub_uid.clone(),
+        },
         Ok(EnrollmentDecision::Rejected(message)) => {
             log(&format!("hub {}", state.hub_id), &format!("拒绝节点 {node_id} 加入: {message}"));
             NodeMessage::EnrollRejected { message }
@@ -615,6 +677,7 @@ async fn handle_register(
     socket: TcpStream,
     peer: SocketAddr,
     req_id: Option<&str>,
+    node_uid: String,
     node_id: String,
     node_key: String,
     listen_port: u16,
@@ -628,25 +691,39 @@ async fn handle_register(
     let (tx, mut rx) = mpsc::unbounded_channel();
     let conn_id = state.next_conn.fetch_add(1, Ordering::Relaxed);
     let previous = state.nodes.lock().await.insert(
-        node_id.clone(),
+        node_uid.clone(),
         NodeEntry { direct_addr: direct_addr.clone(), tx: tx.clone(), conn_id },
     );
     if previous.is_some() {
         log(
             &format!("hub {}", state.hub_id),
-            &format!("节点 {node_id} 重复注册，已由新连接顶替旧连接"),
+            &format!("节点 {node_id}（{node_uid}）重复注册，已由新连接顶替旧连接"),
         );
     }
     let (mut reader, mut writer) = socket.into_split();
-    if write_reply(&mut writer, req_id, &NodeMessage::RegisterOk { node_id: node_id.clone() })
-        .await
-        .is_err()
+    if write_reply(
+        &mut writer,
+        req_id,
+        &NodeMessage::RegisterOk {
+            node_id: node_id.clone(),
+            hub_id: state.hub_id.clone(),
+            hub_uid: state.hub_uid.clone(),
+        },
+    )
+    .await
+    .is_err()
     {
-        remove_node_if_current(&state, &node_id, conn_id).await;
+        remove_node_if_current(&state, &node_uid, conn_id).await;
         return;
     }
     let scope = format!("hub {}", state.hub_id);
-    log(&scope, &format!("节点上线 {node_id} direct={}", direct_addr.as_deref().unwrap_or("-")));
+    log(
+        &scope,
+        &format!(
+            "节点上线 {node_id}（{node_uid}） direct={}",
+            direct_addr.as_deref().unwrap_or("-")
+        ),
+    );
     let mut last_seen = Instant::now();
     let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -666,7 +743,7 @@ async fn handle_register(
                     Ok(Some(NodeMessage::RelayFailed { stream_id, grant_required, message })) => {
                         last_seen = Instant::now();
                         let mut pending = state.pending_relays.lock().await;
-                        if pending.get(&stream_id).is_some_and(|entry| entry.target_node == node_id)
+                        if pending.get(&stream_id).is_some_and(|entry| entry.target_node == node_uid)
                             && let Some(entry) = pending.remove(&stream_id) {
                                 let _ = entry.tx.send(Err(RelayFailure {
                                     message,
@@ -687,7 +764,7 @@ async fn handle_register(
                         };
                         let mut queries = state.pending_queries.lock().await;
                         if let Some(entry) = queries.get(&request_id)
-                            && entry.target_node == node_id
+                            && entry.target_node == node_uid
                             && let Some(entry) = queries.remove(&request_id)
                         {
                             let _ = entry.tx.send(Ok(msg));
@@ -711,7 +788,7 @@ async fn handle_register(
                 let _ = tx.send(NodeMessage::Ping);
             }
             _ = registry_ticker.tick() => {
-                if let Err(reason) = enroll::registration_allowed_with_key(&state.nodes_path, &node_id, &node_key)
+                if let Err(reason) = enroll::registration_allowed_with_key(&state.nodes_path, &node_uid, &node_key)
                     .unwrap_or_else(|err| Err(err.to_string()))
                 {
                     log(&scope, &format!("节点 {node_id} 审批状态失效，断开连接: {reason}"));
@@ -725,10 +802,10 @@ async fn handle_register(
             () = wait_shutdown(&mut shutdown_rx) => break,
         }
     }
-    let removed = remove_node_if_current(&state, &node_id, conn_id).await;
+    let removed = remove_node_if_current(&state, &node_uid, conn_id).await;
     if removed {
-        fail_pending_for_node(&state, &node_id, "目标节点已离线").await;
-        fail_pending_queries_for_node(&state, &node_id).await;
+        fail_pending_for_node(&state, &node_uid, "目标节点已离线").await;
+        fail_pending_queries_for_node(&state, &node_uid).await;
     }
     log(&scope, &format!("节点下线 {node_id}"));
 }
@@ -804,6 +881,47 @@ fn check_hub_source_identity(
     Ok(())
 }
 
+fn is_hub_identity(state: &HubState, selector: &str) -> bool {
+    let selector = selector.trim();
+    selector == "hub" || selector == state.hub_uid || selector == state.hub_id
+}
+
+/// 成员节点的显示名不能占用 hub 保留名或与当前 hub 显示名冲突，否则选择器会优先解析到 hub。
+fn validate_member_display_name(state: &HubState, node_id: &str) -> Result<(), String> {
+    let id = node_id.trim();
+    if id == "hub" {
+        return Err("节点名 `hub` 为 hub 保留名，请修改本节点 [node].id".to_string());
+    }
+    if !state.hub_id.trim().is_empty() && id == state.hub_id.trim() {
+        return Err(format!(
+            "节点名 `{id}` 与 hub 当前显示名冲突，请修改本节点 [node].id 或 hub 的显示名"
+        ));
+    }
+    Ok(())
+}
+
+/// 将用户/协议传入的节点选择器（uid、当前显示名或 `hub` 别名）解析为稳定 uid 与显示名。
+fn resolve_node_selector(state: &HubState, selector: &str) -> (String, String) {
+    let selector = selector.trim();
+    if is_hub_identity(state, selector) {
+        return (state.hub_uid.clone(), state.hub_id.clone());
+    }
+    if let Ok(registry) = enroll::load(&state.nodes_path)
+        && let Some(record) = registry
+            .nodes
+            .iter()
+            .find(|r| (!r.node_uid.is_empty() && r.node_uid == selector) || r.node_id == selector)
+    {
+        let uid = if record.node_uid.is_empty() {
+            record.node_id.clone()
+        } else {
+            record.node_uid.clone()
+        };
+        return (uid, record.node_id.clone());
+    }
+    (selector.to_string(), selector.to_string())
+}
+
 async fn verify_source_identity(
     state: &HubState,
     socket: &mut TcpStream,
@@ -812,10 +930,10 @@ async fn verify_source_identity(
     source_node: &str,
     node_key: &str,
 ) -> Option<VerifiedSource> {
-    if source_node == "hub" {
+    if source_node == "hub" || source_node == state.hub_uid {
         return match check_hub_source_identity(peer.ip(), node_key, &state.hub_key_hash) {
             Ok(()) => Some(VerifiedSource {
-                node_id: "hub".to_string(),
+                node_id: state.hub_uid.clone(),
                 key_hash: state.hub_key_hash.clone(),
             }),
             Err((code, message)) => {
@@ -824,7 +942,7 @@ async fn verify_source_identity(
             }
         };
     }
-    if let Err(err) = enroll::validate_node_id(source_node) {
+    if let Err(err) = enroll::validate_node_uid(source_node) {
         let _ = send_error_code(socket, req_id, ErrorCode::InvalidIdentity, err.to_string()).await;
         return None;
     }
@@ -873,7 +991,8 @@ async fn handle_authorize(
         send_error(&mut socket, req_id, "target_port 无效").await;
         return;
     }
-    let target_is_self = target_node == "hub" || target_node == state.hub_id;
+    let (target_uid, target_display) = resolve_node_selector(state, &target_node);
+    let target_is_self = target_uid == state.hub_uid;
     if target_is_self {
         let access =
             current_access_policy(state.token_path.as_deref(), &state.policy, &state.allowed_ports);
@@ -900,10 +1019,10 @@ async fn handle_authorize(
     state.prune_expired_queries().await;
     let target_tx = {
         let nodes = state.nodes.lock().await;
-        nodes.get(&target_node).map(|entry| entry.tx.clone())
+        nodes.get(&target_uid).map(|entry| entry.tx.clone())
     };
     let Some(target_tx) = target_tx else {
-        send_error(&mut socket, req_id, format!("目标节点不在线: {target_node}")).await;
+        send_error(&mut socket, req_id, format!("目标节点不在线: {target_display}")).await;
         return;
     };
     let request_id = match random_stream_id() {
@@ -917,7 +1036,7 @@ async fn handle_authorize(
     state.pending_queries.lock().await.insert(
         request_id.clone(),
         PendingQuery {
-            target_node: target_node.clone(),
+            target_node: target_uid.clone(),
             tx,
             expires_at: Instant::now() + HANDSHAKE_TIMEOUT,
         },
@@ -932,7 +1051,7 @@ async fn handle_authorize(
         .is_err()
     {
         state.pending_queries.lock().await.remove(&request_id);
-        send_error(&mut socket, req_id, format!("目标节点控制连接不可用: {target_node}")).await;
+        send_error(&mut socket, req_id, format!("目标节点控制连接不可用: {target_display}")).await;
         return;
     }
     let outcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, rx).await;
@@ -1025,7 +1144,7 @@ async fn handle_list_chrome(
     let mut nodes_out: Vec<ChromeNodeInfo> = Vec::new();
     let access =
         current_access_policy(state.token_path.as_deref(), &state.policy, &state.allowed_ports);
-    if source_node != "hub" {
+    if source_node != state.hub_uid && source_node != "hub" {
         let chrome_port = access.policy.chrome_port;
         let decision = access.policy.decide(None, source_node, chrome_port, &access.allowed_ports);
         let (allowed, chrome_listening, message) = match decision {
@@ -1047,13 +1166,19 @@ async fn handle_list_chrome(
         nodes.iter().map(|(id, entry)| (id.clone(), entry.tx.clone())).collect()
     };
     for record in registry.nodes {
+        let record_uid = if record.node_uid.is_empty() {
+            record.node_id.clone()
+        } else {
+            record.node_uid.clone()
+        };
         if record.status != enroll::EnrollmentStatus::Approved
+            || record_uid == source_node
             || record.node_id == source_node
             || record.node_id == "hub"
         {
             continue;
         }
-        let Some(tx) = online_nodes.get(&record.node_id) else {
+        let Some(tx) = online_nodes.get(&record_uid) else {
             nodes_out.push(ChromeNodeInfo {
                 node_id: record.node_id,
                 online: false,
@@ -1064,7 +1189,7 @@ async fn handle_list_chrome(
             });
             continue;
         };
-        let info = match query_node_probe(state, &record.node_id, tx, source_node).await {
+        let info = match query_node_probe(state, &record_uid, tx, source_node).await {
             Ok(NodeMessage::AccessProbeResult {
                 allowed,
                 chrome_port,
@@ -1105,20 +1230,44 @@ async fn handle_list_chrome(
 async fn handle_lookup(
     state: &HubState,
     mut socket: TcpStream,
-    node_id: &str,
+    selector: &str,
     req_id: Option<&str>,
 ) {
-    let node_id = if node_id == "hub" { state.hub_id.as_str() } else { node_id };
-    let (online, direct_addr) = if node_id == state.hub_id {
+    let selector = selector.trim();
+    let resolved = if is_hub_identity(state, selector) {
+        Some((state.hub_uid.clone(), state.hub_id.clone()))
+    } else {
+        match enroll::load(&state.nodes_path) {
+            Ok(registry) => registry
+                .nodes
+                .iter()
+                .find(|r| {
+                    (!r.node_uid.is_empty() && r.node_uid == selector) || r.node_id == selector
+                })
+                .and_then(|record| {
+                    let uid = record.node_uid.trim();
+                    if uid.is_empty() {
+                        return None;
+                    }
+                    Some((uid.to_string(), record.node_id.clone()))
+                }),
+            Err(_) => None,
+        }
+    };
+    let Some((node_uid, node_id)) = resolved else {
+        send_error(&mut socket, req_id, format!("未找到节点 `{selector}`")).await;
+        return;
+    };
+    let (online, direct_addr) = if node_uid == state.hub_uid {
         (true, state.self_direct.clone())
     } else {
         let nodes = state.nodes.lock().await;
-        match nodes.get(node_id) {
+        match nodes.get(&node_uid) {
             Some(entry) => (true, entry.direct_addr.clone()),
             None => (false, None),
         }
     };
-    let msg = NodeMessage::LookupOk { node_id: node_id.to_string(), online, direct_addr };
+    let msg = NodeMessage::LookupOk { node_id, node_uid, online, direct_addr };
     let _ = write_reply(&mut socket, req_id, &msg).await;
 }
 
@@ -1142,8 +1291,8 @@ async fn handle_relay_open(
         send_error(&mut socket, req_id, "target_port 无效").await;
         return;
     }
-    let target_node = if target_node == "hub" { state.hub_id.clone() } else { target_node };
-    if target_node == state.hub_id {
+    let (target_uid, target_display) = resolve_node_selector(&state, &target_node);
+    if target_uid == state.hub_uid {
         let access =
             current_access_policy(state.token_path.as_deref(), &state.policy, &state.allowed_ports);
         if !port_allowed(&access.allowed_ports, target_port) {
@@ -1204,10 +1353,10 @@ async fn handle_relay_open(
     }
     let target_tx = {
         let nodes = state.nodes.lock().await;
-        nodes.get(&target_node).map(|entry| entry.tx.clone())
+        nodes.get(&target_uid).map(|entry| entry.tx.clone())
     };
     let Some(target_tx) = target_tx else {
-        send_error(&mut socket, req_id, format!("目标节点不在线: {target_node}")).await;
+        send_error(&mut socket, req_id, format!("目标节点不在线: {target_display}")).await;
         return;
     };
     let stream_id = match random_stream_id() {
@@ -1221,7 +1370,7 @@ async fn handle_relay_open(
     state.pending_relays.lock().await.insert(
         stream_id.clone(),
         PendingRelay {
-            target_node: target_node.clone(),
+            target_node: target_uid.clone(),
             tx: join_tx,
             expires_at: Instant::now() + RELAY_JOIN_TIMEOUT,
         },
@@ -1237,7 +1386,7 @@ async fn handle_relay_open(
         .is_err()
     {
         state.pending_relays.lock().await.remove(&stream_id);
-        send_error(&mut socket, req_id, format!("目标节点控制连接不可用: {target_node}")).await;
+        send_error(&mut socket, req_id, format!("目标节点控制连接不可用: {target_display}")).await;
         return;
     }
     match tokio::time::timeout(RELAY_JOIN_TIMEOUT, join_rx).await {
@@ -1265,7 +1414,7 @@ async fn handle_relay_open(
         }
         Err(_) => {
             state.pending_relays.lock().await.remove(&stream_id);
-            send_error(&mut socket, req_id, format!("目标节点中继超时: {target_node}")).await;
+            send_error(&mut socket, req_id, format!("目标节点中继超时: {target_display}")).await;
         }
     }
 }
@@ -1385,6 +1534,7 @@ mod tests {
     #[tokio::test]
     async fn prune_expired_relays_removes_stale_entries() {
         let state = HubState::new(
+            "hub".to_string(),
             "hub".to_string(),
             "tok".to_string(),
             enroll::key_hash("hub-identity-key"),

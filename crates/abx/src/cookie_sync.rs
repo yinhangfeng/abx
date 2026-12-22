@@ -207,8 +207,11 @@ pub struct ExportedCookie {
 pub struct CookieEnvelope {
     /// 协议版本。
     pub version: u32,
-    /// 源节点 id（同时参与 MAC 认证）。
+    /// 源节点稳定 uid（同时参与 MAC 认证）。
     pub source_id: String,
+    /// 旧版 source 自报的显示名，用于把 sink 的默认 source 迁移到稳定 uid（可选，不参与 MAC）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_source_id: Option<String>,
     /// 16 字节随机 nonce 的 hex。
     pub nonce: String,
     /// 密文 hex。
@@ -328,6 +331,50 @@ pub fn set_default_source_if_absent(home: &Path, source_id: &str) -> Result<bool
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(err) => Err(err).with_context(|| format!("写入默认 source 失败: {}", path.display())),
     }
+}
+
+/// 当默认 source 仍指向旧显示名时，跟随已认证的新 uid 推送迁移默认指针。
+///
+/// # Errors
+///
+/// 锁、创建目录或写标记文件失败时返回错误。
+pub fn migrate_default_source(
+    home: &Path,
+    legacy_source_id: &str,
+    source_id: &str,
+) -> Result<bool> {
+    validate_source_id(legacy_source_id)?;
+    validate_source_id(source_id)?;
+    if legacy_source_id == source_id {
+        return Ok(false);
+    }
+    let dir = sources_dir(home);
+    std::fs::create_dir_all(&dir).with_context(|| format!("创建目录失败: {}", dir.display()))?;
+    restrict_dir(&dir);
+    let path = default_source_path(home);
+    let _lock = crate::lock::acquire_lock(&path, "default source")?;
+    if read_default_source(home).as_deref() != Some(legacy_source_id) {
+        return Ok(false);
+    }
+    let tmp = dir.join(format!(".default.tmp.{}", std::process::id()));
+    {
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .with_context(|| format!("写入默认 source 失败: {}", tmp.display()))?;
+        file.write_all(format!("{source_id}\n").as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path)
+        .with_context(|| format!("更新默认 source 失败: {}", path.display()))?;
+    Ok(true)
 }
 
 /// 列出 sink 已收到快照的 source（按名字排序）。
@@ -736,6 +783,20 @@ fn mac_data(source_id: &str, nonce: &[u8], ciphertext: &[u8]) -> Vec<u8> {
 ///
 /// 随机数生成失败时返回错误。
 pub fn encrypt_snapshot(token: &str, source_id: &str, plaintext: &[u8]) -> Result<CookieEnvelope> {
+    encrypt_snapshot_with_legacy(token, source_id, None, plaintext)
+}
+
+/// 同 [`encrypt_snapshot`]，并附带旧版显示名提示 sink 迁移默认 source。
+///
+/// # Errors
+///
+/// 随机数生成失败或 `source_id` 非法时返回错误。
+pub fn encrypt_snapshot_with_legacy(
+    token: &str,
+    source_id: &str,
+    legacy_source_id: Option<&str>,
+    plaintext: &[u8],
+) -> Result<CookieEnvelope> {
     validate_source_id(source_id)?;
     if token.trim().is_empty() {
         return Err(anyhow!("缺少用于加密 cookie 快照的网络 token"));
@@ -746,9 +807,14 @@ pub fn encrypt_snapshot(token: &str, source_id: &str, plaintext: &[u8]) -> Resul
     let mac_key = derive_key(token, b"mac");
     let ciphertext = xor_keystream(&enc_key, &nonce, plaintext);
     let tag = hmac_sha256(&mac_key, &mac_data(source_id, &nonce, &ciphertext));
+    let legacy_source_id = legacy_source_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != source_id && validate_source_id(id).is_ok())
+        .map(ToOwned::to_owned);
     Ok(CookieEnvelope {
         version: COOKIE_SYNC_VERSION,
         source_id: source_id.to_string(),
+        legacy_source_id,
         nonce: hex_encode(&nonce),
         ciphertext: hex_encode(&ciphertext),
         tag: hex_encode(&tag),
@@ -870,8 +936,30 @@ pub async fn push_snapshot_to(
     source_id: &str,
     cookies: &[ExportedCookie],
 ) -> Result<bool> {
+    push_snapshot_to_with_legacy(
+        hub_addr,
+        token,
+        target_node,
+        target_port,
+        source_id,
+        None,
+        cookies,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn push_snapshot_to_with_legacy(
+    hub_addr: SocketAddr,
+    token: &str,
+    target_node: &str,
+    target_port: u16,
+    source_id: &str,
+    legacy_source_id: Option<&str>,
+    cookies: &[ExportedCookie],
+) -> Result<bool> {
     let plaintext = serde_json::to_vec(cookies).context("序列化 cookie 快照失败")?;
-    let envelope = encrypt_snapshot(token, source_id, &plaintext)?;
+    let envelope = encrypt_snapshot_with_legacy(token, source_id, legacy_source_id, &plaintext)?;
     let payload = serde_json::to_vec(&envelope).context("序列化 cookie 信封失败")?;
     let mut stream = tokio::time::timeout(
         PUSH_TIMEOUT,
@@ -946,11 +1034,15 @@ async fn handle_sink_connection(
         // 因此 source_id 以自报为准（见 ADR 0017/0018 信任模型），日志保留来源标识便于审计。
         let cookies_for_write = cookies.clone();
         let source_id_for_write = source_id.clone();
+        let legacy_source_for_write = envelope.legacy_source_id.clone();
         let home_for_write = home.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let now = unix_now();
             write_source_sidecar(&home_for_write, &source_id_for_write, &cookies_for_write, now)?;
             set_default_source_if_absent(&home_for_write, &source_id_for_write)?;
+            if let Some(legacy) = legacy_source_for_write.as_deref() {
+                let _ = migrate_default_source(&home_for_write, legacy, &source_id_for_write);
+            }
             Ok::<String, anyhow::Error>(source_id_for_write)
         })
         .await
@@ -1054,6 +1146,26 @@ struct SourceCache {
     retry_export: bool,
 }
 
+async fn push_snapshot_for_worker(
+    hub_addr: SocketAddr,
+    token: &str,
+    target_node: &str,
+    source_id: &str,
+    legacy_source_id: Option<&str>,
+    cookies: &[ExportedCookie],
+) -> Result<bool> {
+    push_snapshot_to_with_legacy(
+        hub_addr,
+        token,
+        target_node,
+        COOKIE_SINK_PORT,
+        source_id,
+        legacy_source_id,
+        cookies,
+    )
+    .await
+}
+
 /// source 侧后台推送循环：轮询本机 Chrome DB 变化 → `agentcookie export` → 推送给启用的目标。
 ///
 /// 每轮重读配置，按当前 peer 出站授权与 hub 的审批状态选择目标。
@@ -1061,9 +1173,14 @@ pub async fn run_source_worker(home: PathBuf, config_path: PathBuf) {
     let mut cache = SourceCache::default();
     let mut last_error_log: Option<Instant> = None;
     loop {
-        if let Err(err) =
-            source_worker_tick(&home, &config_path, &mut cache, export_local_cookies, push_snapshot)
-                .await
+        if let Err(err) = source_worker_tick(
+            &home,
+            &config_path,
+            &mut cache,
+            export_local_cookies,
+            push_snapshot_for_worker,
+        )
+        .await
         {
             let should_log =
                 last_error_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
@@ -1091,7 +1208,14 @@ async fn source_worker_tick(
     config_path: &Path,
     cache: &mut SourceCache,
     mut export: impl AsyncFnMut(&Path) -> Result<Vec<ExportedCookie>>,
-    mut push: impl AsyncFnMut(SocketAddr, &str, &str, &str, &[ExportedCookie]) -> Result<bool>,
+    mut push: impl AsyncFnMut(
+        SocketAddr,
+        &str,
+        &str,
+        &str,
+        Option<&str>,
+        &[ExportedCookie],
+    ) -> Result<bool>,
 ) -> Result<()> {
     let text = std::fs::read_to_string(config_path)
         .with_context(|| format!("读取配置失败: {}", config_path.display()))?;
@@ -1116,16 +1240,18 @@ async fn source_worker_tick(
                 let token = uplink.token.trim();
                 return (!token.is_empty()).then_some((
                     peer,
+                    uplink.uid.clone(),
                     uplink.name.clone(),
                     uplink.address.clone(),
                     token.to_string(),
                 ));
             }
-            let hub = cfg.node.hub_by_name(&peer.hub)?;
+            let hub = cfg.node.hub_for_peer(&peer.hub)?;
             let token = hub.network_token.trim();
             (!token.is_empty()).then_some((
                 peer,
-                hub.name.clone(),
+                hub.canonical_id().to_string(),
+                hub.display_name().to_string(),
                 hub.address.clone(),
                 token.to_string(),
             ))
@@ -1140,12 +1266,9 @@ async fn source_worker_tick(
         cache;
     let source_id = cfg
         .node
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow!("[node].id 为空，无法作为 cookie source 推送"))?;
-    validate_source_id(source_id)?;
+        .resolved_uid()
+        .ok_or_else(|| anyhow!("节点缺少 uid，无法作为 cookie source 推送"))?;
+    validate_source_id(&source_id)?;
     let cache_dir = source_state_cache_dir(home);
     if read_cookie_source_state(&cache_dir)
         .is_some_and(|state| state.status == CookieSourceStateKind::NeedsAuthorization)
@@ -1190,10 +1313,10 @@ async fn source_worker_tick(
         return Ok(());
     }
     let mut seen_targets = BTreeSet::new();
-    for (target, hub_name, hub_address, token) in targets {
+    for (target, hub_uid, hub_name, hub_address, token) in targets {
         let target_key = target.name.clone();
-        let signature =
-            format!("{}|{}|{}|{}", hub_address, token, target.node_id.trim(), last_snapshot_hash);
+        let target_identity = abx_core::config::peer_target_identity(target, &hub_uid).to_string();
+        let signature = format!("{hub_address}|{token}|{target_identity}|{last_snapshot_hash}");
         seen_targets.insert(target_key.clone());
         if pushed.get(&target_key).map(String::as_str) == Some(signature.as_str()) {
             continue;
@@ -1226,7 +1349,10 @@ async fn source_worker_tick(
                 continue;
             }
         };
-        let result = push(hub_addr, &token, target.node_id.trim(), source_id, cookies).await;
+        let legacy_source_id =
+            cfg.node.id.as_deref().map(str::trim).filter(|id| !id.is_empty() && *id != source_id);
+        let result =
+            push(hub_addr, &token, &target_identity, &source_id, legacy_source_id, cookies).await;
         match result {
             Ok(is_default) => {
                 crate::tunnel::log(
@@ -1235,7 +1361,7 @@ async fn source_worker_tick(
                         "已推送 {} 条 cookie → `{}`（{}@{hub_name}）{}",
                         cookies.len(),
                         target.name,
-                        target.node_id,
+                        target_identity,
                         if is_default { "，sink 默认 source" } else { "" }
                     ),
                 );
@@ -1247,7 +1373,7 @@ async fn source_worker_tick(
                     "cookie-source",
                     &format!(
                         "推送到 `{}`（{}@{hub_name}）失败: {err:#}",
-                        target.name, target.node_id
+                        target.name, target_identity
                     ),
                 );
             }
@@ -1423,8 +1549,8 @@ mod tests {
                     exports += 1;
                     Ok(vec![sample_cookie()])
                 },
-                async |_, _, target, source, cookies| {
-                    assert_eq!((target, source), ("hub", "source"));
+                async |_, _, target, source, _legacy, cookies| {
+                    assert_eq!((target, source), ("lab", "source"));
                     assert_eq!(cookies, &[sample_cookie()]);
                     pushes += 1;
                     Ok(false)
@@ -1499,6 +1625,17 @@ mod tests {
         assert!(validate_source_id("").is_err());
     }
 
+    #[test]
+    fn legacy_display_default_source_migrates_to_uid() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(set_default_source_if_absent(home.path(), "mac-1").unwrap());
+        assert!(!migrate_default_source(home.path(), "mac-2", "u-new").unwrap());
+        assert_eq!(read_default_source(home.path()).as_deref(), Some("mac-1"));
+        assert!(migrate_default_source(home.path(), "mac-1", "u-new").unwrap());
+        assert_eq!(read_default_source(home.path()).as_deref(), Some("u-new"));
+        assert!(!migrate_default_source(home.path(), "mac-1", "u-other").unwrap());
+    }
+
     #[tokio::test]
     async fn source_tick_pauses_on_keychain_auth_error_until_setup_succeeds() {
         let home = tempfile::tempdir().unwrap();
@@ -1526,7 +1663,7 @@ mod tests {
                 exports += 1;
                 Err(anyhow!("{keychain_error}"))
             },
-            async |_, _, _, _, _| {
+            async |_, _, _, _, _, _| {
                 pushes += 1;
                 Ok(false)
             },
@@ -1550,7 +1687,7 @@ mod tests {
                     exports += 1;
                     Ok(vec![sample_cookie()])
                 },
-                async |_, _, _, _, _| {
+                async |_, _, _, _, _, _| {
                     pushes += 1;
                     Ok(false)
                 },
@@ -1574,7 +1711,7 @@ mod tests {
                 exports += 1;
                 Ok(vec![sample_cookie()])
             },
-            async |_, _, _, _, cookies| {
+            async |_, _, _, _, _, cookies| {
                 assert_eq!(cookies, &[sample_cookie()]);
                 pushes += 1;
                 Ok(false)
@@ -1693,12 +1830,13 @@ mod tests {
             &config,
             &mut cache,
             async |_| Ok(vec![sample_cookie()]),
-            async |addr, token, target, source, cookies| {
+            async |addr, token, target, source, legacy, cookies| {
                 seen = Some((
                     addr,
                     token.to_string(),
                     target.to_string(),
                     source.to_string(),
+                    legacy.map(str::to_string),
                     cookies.len(),
                 ));
                 Ok(false)
@@ -1712,7 +1850,8 @@ mod tests {
                 "127.0.0.1:7940".parse().unwrap(),
                 "hub-token".to_string(),
                 "leaf".to_string(),
-                "hub-src".to_string(),
+                abx_core::config::node_uid_from_key(&"c".repeat(64)),
+                Some("hub-src".to_string()),
                 1
             ))
         );

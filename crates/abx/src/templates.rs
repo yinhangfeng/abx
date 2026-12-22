@@ -68,8 +68,10 @@ max = 3000\n\
 [node]\n\
 # 本机角色：hub（同时是完整节点，可访问其他节点）或 node；旧配置缺省时按形态自动迁移\n\
 # role = \"node\"\n\
-# 节点 id（abx hub / abx node / abw --node 使用；可用 ABX_NODE_ID 覆盖）\n\
+# 节点显示名（可改名且网络内唯一；物理身份由 node_key 派生的不可变 uid 决定）\n\
 # id = \"mac-1\"\n\
+# uid 由 node_key 自动派生（可省略，加载/迁移时补齐）；改名不影响 uid/密钥/审批\n\
+# uid = \"u...\"\n\
 listen = \"{listen}\"\n\
 # 注册给 hub 的直连地址（留空则由 hub 使用来源 IP + listen 端口）\n\
 # advertise = \"192.168.1.10:7940\"\n\
@@ -84,9 +86,11 @@ chrome_access = \"all\"\n\
 # 除 remote.port 与 cookie sink 端口外额外允许转发的本地目标端口\n\
 # allowed_ports = [9223]\n\
 \n\
-# 通过 `abx node hub add <name> <host[:port]>` 添加 hub（端口缺省 7940）；可配置多个：\n\
+# 通过 `abx node hub add <host[:port]>` 添加 hub（端口缺省 7940，自动发现名称/uid）；可配置多个：\n\
 # [[node.hubs]]\n\
-# name = \"win11\"\n\
+# uid = \"u...\"          # hub 稳定 uid（路由/密钥绑定）\n\
+# name = \"win11\"        # hub 当前显示名快照\n\
+# key_salt = \"\"         # 旧配置迁移沿用旧盐，保证已批准密钥不变\n\
 # address = \"10.66.0.5:7940\"\n\
 # network_token = \"\"\n\
 \n\
@@ -95,8 +99,9 @@ chrome_access = \"all\"\n\
 # 新增 hub 默认不推送 cookie；如需同步，在 source 上执行 `abx node peer set <peer> --send-cookie on`。\n\
 # [[node.peers]]\n\
 # name = \"win11\"\n\
-# hub = \"win11\"\n\
-# node_id = \"hub\"\n\
+# hub = \"u...\"           # 经由哪个已配置 hub（hub uid）\n\
+# node_id = \"hub\"        # 目标当前显示名；\"hub\" 表示 hub 自身\n\
+# node_uid = \"u...\"     # 目标稳定 uid（经 hub Lookup 绑定）\n\
 # enabled = true\n\
 # send_cookie = false\n\
 # allow_chrome = false\n",
@@ -114,6 +119,9 @@ pub fn merge_node_config(existing: &str, node: &NodeConfig) -> String {
     if let Some(id) = node.id.as_deref().filter(|v| !v.trim().is_empty()) {
         let _ = writeln!(section, "id = {}", toml_string(id));
     }
+    if let Some(uid) = node.uid.as_deref().filter(|v| !v.trim().is_empty()) {
+        let _ = writeln!(section, "uid = {}", toml_string(uid));
+    }
     let _ = writeln!(section, "listen = {}", toml_string(&node.listen));
     if let Some(advertise) = node.advertise.as_deref().filter(|v| !v.trim().is_empty()) {
         let _ = writeln!(section, "advertise = {}", toml_string(advertise));
@@ -130,7 +138,13 @@ pub fn merge_node_config(existing: &str, node: &NodeConfig) -> String {
     let _ = writeln!(section, "chrome_access = {}", toml_string(node.chrome_access.as_str()));
     for hub in &node.hubs {
         let _ = writeln!(section, "\n[[node.hubs]]");
+        if !hub.uid.trim().is_empty() {
+            let _ = writeln!(section, "uid = {}", toml_string(&hub.uid));
+        }
         let _ = writeln!(section, "name = {}", toml_string(&hub.name));
+        if !hub.key_salt.trim().is_empty() {
+            let _ = writeln!(section, "key_salt = {}", toml_string(&hub.key_salt));
+        }
         let _ = writeln!(section, "address = {}", toml_string(&hub.address));
         let _ = writeln!(section, "network_token = {}", toml_string(&hub.network_token));
     }
@@ -139,6 +153,9 @@ pub fn merge_node_config(existing: &str, node: &NodeConfig) -> String {
         let _ = writeln!(section, "name = {}", toml_string(&peer.name));
         let _ = writeln!(section, "hub = {}", toml_string(&peer.hub));
         let _ = writeln!(section, "node_id = {}", toml_string(&peer.node_id));
+        if !peer.node_uid.trim().is_empty() {
+            let _ = writeln!(section, "node_uid = {}", toml_string(&peer.node_uid));
+        }
         let _ = writeln!(section, "enabled = {}", peer.enabled);
         let _ = writeln!(section, "send_cookie = {}", peer.send_cookie);
         let _ = writeln!(section, "allow_chrome = {}", peer.allow_chrome);
@@ -450,7 +467,9 @@ mod tests {
         let node = NodeConfig {
             id: Some("mac-1".into()),
             hubs: vec![abx_core::config::NodeHub {
+                uid: "u-home".into(),
                 name: "home".into(),
+                key_salt: String::new(),
                 address: "10.0.0.2:7940".into(),
                 network_token: "tok".into(),
             }],

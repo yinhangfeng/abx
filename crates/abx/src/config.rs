@@ -184,16 +184,85 @@ where
 /// # Errors
 ///
 /// 读取/解析配置、找不到 hub 或写入失败时返回错误。
-pub fn persist_hub_token(path: &Path, hub_name: &str, token: &str) -> Result<()> {
+pub fn persist_hub_token(path: &Path, hub_ref: &str, token: &str) -> Result<()> {
     update_node_config(path, |node| {
         let hub = node
             .hubs
             .iter_mut()
-            .find(|hub| hub.name == hub_name)
-            .ok_or_else(|| anyhow!("配置中不存在 hub `{hub_name}`"))?;
+            .find(|hub| hub.canonical_id() == hub_ref || hub.name == hub_ref)
+            .ok_or_else(|| anyhow!("配置中不存在 hub `{hub_ref}`"))?;
         hub.network_token = token.to_string();
         Ok(())
     })
+}
+
+/// 将从 hub 握手/注册响应获知的稳定 uid 与当前显示名写回对应 `[[node.hubs]]` 条目，
+/// 并迁移旧条目对 hub 的引用与 peer 目标 uid。返回是否实际写入了配置。
+///
+/// 旧配置首次连接到新版 hub 时，`key_salt` 会保留旧本地名，避免派生密钥变化要求重新审批。
+///
+/// # Errors
+///
+/// 读取/解析配置、未找到 hub 或写入失败时返回错误。
+pub fn persist_hub_info(path: &Path, hub_ref: &str, hub_uid: &str, hub_name: &str) -> Result<bool> {
+    use crate::system::{RealSystem, System};
+    use crate::templates::merge_node_config;
+
+    if hub_uid.trim().is_empty() || hub_name.trim().is_empty() {
+        return Ok(false);
+    }
+    let _guard = crate::lock::acquire_lock(path, "配置文件")?;
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err).with_context(|| format!("读取配置文件失败: {}", path.display()));
+        }
+    };
+    let mut config =
+        Config::parse(&existing).map_err(|e| anyhow!("{e}（文件: {}）", path.display()))?;
+    let Some(index) = config
+        .node
+        .hubs
+        .iter()
+        .position(|hub| hub.canonical_id() == hub_ref || hub.name == hub_ref)
+    else {
+        return Ok(false);
+    };
+    let old_canonical = config.node.hubs[index].canonical_id().to_string();
+    let old_name = config.node.hubs[index].name.clone();
+    let mut changed = false;
+    {
+        let hub = &mut config.node.hubs[index];
+        if hub.uid.trim() != hub_uid.trim() || hub.name.trim() != hub_name.trim() {
+            if hub.key_salt.trim().is_empty()
+                && !old_canonical.is_empty()
+                && old_canonical != hub_uid.trim()
+            {
+                hub.key_salt.clone_from(&old_canonical);
+            }
+            hub.uid = hub_uid.trim().to_string();
+            hub.name = hub_name.trim().to_string();
+            changed = true;
+        }
+    }
+    for peer in &mut config.node.peers {
+        if peer.hub == old_canonical || peer.hub == old_name {
+            peer.hub = hub_uid.trim().to_string();
+            changed = true;
+        }
+        if peer.hub == hub_uid.trim() && peer.node_id == "hub" && peer.node_uid.trim().is_empty() {
+            peer.node_uid = hub_uid.trim().to_string();
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let merged = merge_node_config(&existing, &config.node);
+    Config::parse(&merged).map_err(|e| anyhow!("{e}（文件: {}）", path.display()))?;
+    RealSystem.write_file(path, &merged, 0o600)?;
+    Ok(true)
 }
 
 /// 将 hub 角色下发的网络共享 token 写回 `[node].network_token`。
@@ -306,6 +375,13 @@ pub fn ensure_hub_startup(path: &Path) -> Result<()> {
         config.node.node_key = Some(generate_random_hex_32()?);
         changed = true;
     }
+    if needs_identity
+        && config.node.uid.as_deref().is_none_or(|uid| uid.trim().is_empty())
+        && let Some(uid) = config.node.resolved_uid()
+    {
+        config.node.uid = Some(uid);
+        changed = true;
+    }
     if !changed {
         return Ok(());
     }
@@ -346,6 +422,13 @@ pub fn ensure_hub_client_config(path: &Path) -> Result<()> {
     let needs_key = config.node.role == Some(NodeRole::Hub) && node_key_missing(&config.node);
     if needs_key {
         config.node.node_key = Some(generate_random_hex_32()?);
+        changed = true;
+    }
+    if config.node.role == Some(NodeRole::Hub)
+        && config.node.uid.as_deref().is_none_or(|uid| uid.trim().is_empty())
+        && let Some(uid) = config.node.resolved_uid()
+    {
+        config.node.uid = Some(uid);
         changed = true;
     }
     if !changed {

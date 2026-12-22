@@ -3,6 +3,8 @@
 //! 已实现全部子命令：`init`、`uninstall`、`sync`、`hub`、`node`、`connect`、`inject`、`watch`、
 //! `agentcookie`、`skill`、`doctor`、`status`。
 
+#![allow(clippy::similar_names)]
+
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
@@ -35,6 +37,11 @@ struct Cli {
 /// `abx hub` 的审批管理子命令。
 #[derive(Debug, Subcommand)]
 enum HubAction {
+    /// 修改 hub 显示名（稳定 uid、密钥、审批与已绑定连接不变）。
+    Rename {
+        /// 新的 hub 显示名（网络内唯一，不能与已登记成员节点重名）。
+        new_id: String,
+    },
     /// 列出等待本机 hub 审批的节点。
     Pending,
     /// 批准节点加入（批准后节点自动获取网络 token）。
@@ -60,9 +67,8 @@ enum NodeHubAction {
     ///
     /// 如需同步，在 source 上执行 `abx node peer set <peer> --send-cookie on`。
     Add {
-        /// 本机内唯一的 hub 名称（用于 CLI 选择、服务名与派生密钥）。
-        name: String,
         /// hub 地址（`host[:port]`；省略端口时使用默认端口 7940）。
+        /// 节点会先向 hub 握手读取其当前显示名与稳定 uid，再写入配置。
         address: String,
     },
     /// 列出已配置的 hub。
@@ -73,7 +79,7 @@ enum NodeHubAction {
     },
     /// 移除一个 hub（同时移除经由它路由的 peer 条目）。
     Remove {
-        /// hub 名称。
+        /// hub 选择器：uid、当前显示名或地址（同名多 hub 时需 uid 或地址）。
         name: String,
     },
 }
@@ -131,6 +137,11 @@ enum NodePeerAction {
 /// `abx node` 子命令。
 #[derive(Debug, Subcommand)]
 enum NodeAction {
+    /// 修改本机节点显示名（稳定 uid、密钥、审批与 peer 绑定不变）。
+    Rename {
+        /// 新的节点显示名（在 hub 网络内唯一，不能使用保留名 `hub`）。
+        new_id: String,
+    },
     /// 管理 node 连接的 hub。
     Hub {
         #[command(subcommand)]
@@ -327,6 +338,7 @@ fn main() -> ExitCode {
     match command {
         Command::Hub { action, id, listen, advertise } => cmd_hub(action, id, listen, advertise),
         Command::Node { action, id, listen, advertise } => match action {
+            Some(NodeAction::Rename { new_id }) => cmd_node_rename(&new_id),
             Some(NodeAction::Hub { action }) => cmd_node_hub(action),
             Some(NodeAction::Peer { action }) => cmd_node_peer(action),
             Some(NodeAction::ChromeAccess { mode }) => cmd_node_chrome_access(mode.as_deref()),
@@ -419,6 +431,10 @@ fn cmd_hub(
         Err(code) => return code,
     };
     let listen_text = listen.unwrap_or_else(|| loaded.config.node.listen.clone());
+    let Some(hub_uid) = loaded.config.node.resolved_uid() else {
+        eprintln!("abx hub: 无法确定本节点稳定 uid，请执行 `abx init --as hub`");
+        return ExitCode::from(2);
+    };
     let token = loaded.config.node.network_token.trim().to_string();
     if token.is_empty() {
         eprintln!("abx hub: 尚未初始化节点网络 token，请先执行 `abx init --as hub`");
@@ -453,6 +469,7 @@ fn cmd_hub(
         abx::tunnel::run_hub(
             addr,
             node_id,
+            hub_uid,
             token,
             hub_key_hash,
             advertise,
@@ -481,6 +498,7 @@ fn cmd_hub_action(loaded: &LoadedConfig, action: HubAction) -> ExitCode {
 
     let path = loaded.paths.hub_nodes_path();
     match action {
+        HubAction::Rename { new_id } => cmd_hub_rename(loaded, &new_id),
         HubAction::Pending => {
             let registry = match enroll::load(&path) {
                 Ok(registry) => registry,
@@ -594,12 +612,24 @@ fn cmd_node(id: Option<String>, listen: Option<String>, advertise: Option<String
             return ExitCode::from(2);
         }
     };
+    let Some(node_uid) = loaded.config.node.resolved_uid() else {
+        eprintln!("abx node: 无法确定本节点稳定 uid，请执行 `abx init`");
+        return ExitCode::from(2);
+    };
     let hub_specs: Vec<HubRuntimeSpec> = loaded
         .config
         .node
         .hubs
         .iter()
-        .map(|hub| (hub.name.clone(), hub.address.clone(), hub.network_token.clone()))
+        .map(|hub| {
+            (
+                hub.canonical_id().to_string(),
+                hub.display_name().to_string(),
+                hub.key_salt().to_string(),
+                hub.address.clone(),
+                hub.network_token.clone(),
+            )
+        })
         .collect();
     let runtime = match runtime_or_exit("abx node") {
         Ok(runtime) => runtime,
@@ -611,15 +641,22 @@ fn cmd_node(id: Option<String>, listen: Option<String>, advertise: Option<String
     let result = runtime.block_on(async move {
         let addr = abx::tunnel::resolve_socket_addr(&listen_hp.to_string()).await?;
         let mut runtime_hubs = Vec::with_capacity(hub_specs.len());
-        for (name, address, token) in hub_specs {
+        for (uid, name, key_salt, address, token) in hub_specs {
             let hub_addr = abx::tunnel::resolve_socket_addr(&address)
                 .await
                 .map_err(|err| anyhow::anyhow!("解析 hub `{name}` 地址 `{address}` 失败: {err}"))?;
-            runtime_hubs.push(abx::tunnel::NodeHubRuntime { name, address: hub_addr, token });
+            runtime_hubs.push(abx::tunnel::NodeHubRuntime {
+                uid,
+                name,
+                key_salt,
+                address: hub_addr,
+                token,
+            });
         }
         abx::tunnel::run_node(
             addr,
             node_id,
+            node_uid,
             node_key,
             advertise,
             runtime_hubs,
@@ -643,7 +680,7 @@ fn parse_on_off(raw: &str, what: &str) -> Result<bool, String> {
     }
 }
 
-type HubRuntimeSpec = (String, String, String);
+type HubRuntimeSpec = (String, String, String, String, String);
 
 fn unique_peer_name(node: &abx_core::config::NodeConfig, base: &str) -> String {
     if node.peer_by_name(base).is_none() {
@@ -715,39 +752,156 @@ fn ensure_source_keychain_for_send_targets(
     Ok(())
 }
 
-fn restart_node_service_after_config_change(sys: &dyn abx::system::System, home: &std::path::Path) {
+fn restart_service_after_config_change(
+    sys: &dyn abx::system::System,
+    home: &std::path::Path,
+    is_hub: bool,
+) {
     let uid = sys.uid().unwrap_or(501);
     if sys.is_macos() {
-        let plist = home.join("Library/LaunchAgents").join(abx::templates::LAUNCH_AGENT_NODE_FILE);
+        let (label, file, label_name) = if is_hub {
+            (
+                abx::templates::LAUNCH_AGENT_HUB_LABEL,
+                abx::templates::LAUNCH_AGENT_HUB_FILE,
+                "abx-hub",
+            )
+        } else {
+            (
+                abx::templates::LAUNCH_AGENT_NODE_LABEL,
+                abx::templates::LAUNCH_AGENT_NODE_FILE,
+                "abx-node",
+            )
+        };
+        let plist = home.join("Library/LaunchAgents").join(file);
         if !sys.exists(&plist) {
-            println!("提示: 尚未安装 abx-node 服务；运行 `abx node` 或先执行 `abx init`");
+            println!(
+                "提示: 尚未安装 {label_name} 服务；运行 `abx {}` 或先执行 `abx init`",
+                if is_hub { "hub" } else { "node" }
+            );
             return;
         }
-        let target = format!("gui/{uid}/{}", abx::templates::LAUNCH_AGENT_NODE_LABEL);
+        let target = format!("gui/{uid}/{label}");
         match sys.run("launchctl", &["kickstart", "-k", &target]) {
-            Ok(out) if out.success => println!("已重启 abx-node 服务以应用新配置"),
+            Ok(out) if out.success => println!("已重启 {label_name} 服务以应用新配置"),
             Ok(out) => eprintln!(
-                "警告: 重启 abx-node 失败（{}）；请手工执行: launchctl kickstart -k {target}",
+                "警告: 重启 {label_name} 失败（{}）；请手工执行: launchctl kickstart -k {target}",
                 out.stderr.trim()
             ),
             Err(err) => eprintln!("警告: 无法执行 launchctl（{err:#}）"),
         }
     } else {
-        let unit = home.join(".config/systemd/user").join(abx::templates::UNIT_ABX_NODE);
-        if !sys.exists(&unit) {
-            println!("提示: 尚未安装 abx-node.service；运行 `abx node` 或先执行 `abx init`");
+        let (unit, label_name) = if is_hub {
+            (abx::templates::UNIT_ABX_HUB, "abx-hub.service")
+        } else {
+            (abx::templates::UNIT_ABX_NODE, "abx-node.service")
+        };
+        let path = home.join(".config/systemd/user").join(unit);
+        if !sys.exists(&path) {
+            println!(
+                "提示: 尚未安装 {label_name}；运行 `abx {}` 或先执行 `abx init`",
+                if is_hub { "hub" } else { "node" }
+            );
             return;
         }
-        match sys.run("systemctl", &["--user", "restart", abx::templates::UNIT_ABX_NODE]) {
-            Ok(out) if out.success => println!("已重启 abx-node 服务以应用新配置"),
+        match sys.run("systemctl", &["--user", "restart", unit]) {
+            Ok(out) if out.success => println!("已重启 {label_name} 以应用新配置"),
             Ok(out) => eprintln!(
-                "警告: 重启 abx-node 失败（{}）；请手工执行: systemctl --user restart {}",
-                out.stderr.trim(),
-                abx::templates::UNIT_ABX_NODE
+                "警告: 重启 {label_name} 失败（{}）；请手工执行: systemctl --user restart {unit}",
+                out.stderr.trim()
             ),
             Err(err) => eprintln!("警告: 无法执行 systemctl（{err:#}）"),
         }
     }
+}
+
+fn restart_node_service_after_config_change(sys: &dyn abx::system::System, home: &std::path::Path) {
+    restart_service_after_config_change(sys, home, false);
+}
+
+fn cmd_hub_rename(loaded: &LoadedConfig, new_id: &str) -> ExitCode {
+    let new_id = new_id.trim();
+    if let Err(err) = abx::tunnel::enroll::validate_node_id(new_id) {
+        eprintln!("abx hub rename: {err}");
+        return ExitCode::from(2);
+    }
+    if let Err(err) = abx::config::ensure_hub_startup(&loaded.paths.config_path) {
+        return report_error(false, &err);
+    }
+    let path = loaded.paths.hub_nodes_path();
+    if let Ok(registry) = abx::tunnel::enroll::load(&path)
+        && let Some(member) = registry.nodes.iter().find(|r| r.node_id == new_id)
+    {
+        eprintln!(
+            "abx hub rename: 显示名 `{new_id}` 已被成员节点占用（uid {}），请换一个名称",
+            member.node_uid
+        );
+        return ExitCode::from(2);
+    }
+    if let Some(old) = loaded.config.node.id.as_deref().filter(|v| v.trim() == new_id) {
+        println!(
+            "hub 显示名已经是 `{old}`（uid {} 不变）",
+            loaded.config.node.resolved_uid().unwrap_or_default()
+        );
+        return ExitCode::SUCCESS;
+    }
+    if let Err(err) = abx::config::update_node_config(&loaded.paths.config_path, |node| {
+        node.id = Some(new_id.to_string());
+        Ok(())
+    }) {
+        return report_error(false, &err);
+    }
+    let uid = abx::config::load()
+        .ok()
+        .and_then(|cfg| cfg.config.node.resolved_uid())
+        .unwrap_or_else(|| "-".to_string());
+    println!("已将 hub 显示名改为 `{new_id}`（稳定 uid {uid} 不变；密钥、审批与连接无需重做）");
+    restart_service_after_config_change(&abx::system::RealSystem, &loaded.paths.home, true);
+    ExitCode::SUCCESS
+}
+
+fn cmd_node_rename(new_id: &str) -> ExitCode {
+    let loaded = match abx::config::load_for_node_client() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    let new_id = new_id.trim();
+    if let Err(err) = abx::tunnel::enroll::validate_node_id(new_id) {
+        eprintln!("abx node rename: {err}");
+        return ExitCode::from(2);
+    }
+    if new_id == "hub" {
+        eprintln!("abx node rename: `hub` 为 hub 保留名，请换一个节点显示名");
+        return ExitCode::from(2);
+    }
+    if let Some(old) = loaded.config.node.id.as_deref().filter(|v| v.trim() == new_id) {
+        println!(
+            "节点显示名已经是 `{old}`（uid {} 不变）",
+            loaded.config.node.resolved_uid().unwrap_or_default()
+        );
+        return ExitCode::SUCCESS;
+    }
+    if let Err(err) = abx::config::update_node_config(&loaded.paths.config_path, |node| {
+        node.id = Some(new_id.to_string());
+        Ok(())
+    }) {
+        return report_error(false, &err);
+    }
+    let uid = abx::config::load()
+        .ok()
+        .and_then(|cfg| cfg.config.node.resolved_uid())
+        .unwrap_or_else(|| "-".to_string());
+    println!(
+        "已将节点显示名改为 `{new_id}`（稳定 uid {uid} 不变；密钥、审批与已绑定 peer 无需重做）"
+    );
+    println!(
+        "hub 管理员可用 `abx hub nodes` 查看新名称；若该节点在旧注册表中尚未绑定 uid，重启节点联网时会自动迁移"
+    );
+    let sys = abx::system::RealSystem;
+    if let Err(err) = abx::init::refresh_cookie_configuration(&loaded, &sys, false) {
+        eprintln!("警告: 更新 cookie 配置失败: {err:#}");
+    }
+    restart_node_service_after_config_change(&sys, &loaded.paths.home);
+    ExitCode::SUCCESS
 }
 
 fn apply_hub_config_change(
@@ -766,36 +920,107 @@ fn apply_hub_config_change(
     Ok(())
 }
 
+fn select_hub<'a>(
+    node: &'a abx_core::config::NodeConfig,
+    selector: &str,
+    scope: &str,
+) -> Result<&'a abx_core::config::NodeHub, String> {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return Err("hub 选择器不能为空".to_string());
+    }
+    let matches: Vec<&abx_core::config::NodeHub> = node
+        .hubs
+        .iter()
+        .filter(|hub| {
+            hub.canonical_id() == selector
+                || hub.name.trim() == selector
+                || hub.address.trim() == selector
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => Err(format!(
+            "{scope}: 未找到 hub `{selector}`（运行 `abx node hub list` 查看 uid/名称/地址）"
+        )),
+        [only] => Ok(only),
+        many => {
+            let list: Vec<String> =
+                many.iter().map(|hub| format!("{} ({})", hub.name, hub.canonical_id())).collect();
+            Err(format!(
+                "{scope}: hub 选择器 `{selector}` 匹配到多个 hub：{}，请改用 uid 或地址",
+                list.join(", ")
+            ))
+        }
+    }
+}
+
+fn peer_base_from_hub_name(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
+        .collect();
+    let trimmed = cleaned.trim_matches(['-', '_']);
+    if trimmed.is_empty() { "hub".to_string() } else { trimmed.chars().take(48).collect() }
+}
+
+/// 解析 `<hub>/<node>` 或单 hub 下的 `<node>`，并绑定到 hub 稳定 uid 与目标节点稳定 uid。
 fn resolve_peer_target(
     node: &abx_core::config::NodeConfig,
     raw: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, String), String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("对端不能为空".to_string());
     }
-    if let Some((hub_selector, node_id)) = raw.split_once('/') {
+    let (hub, target) = if let Some((hub_selector, node_selector)) = raw.split_once('/') {
         let hub_selector = hub_selector.trim();
-        let node_id = node_id.trim();
-        if hub_selector.is_empty() || node_id.is_empty() {
+        let node_selector = node_selector.trim();
+        if hub_selector.is_empty() || node_selector.is_empty() {
             return Err("目标格式应为 `<hub>/<node_id>`".to_string());
         }
-        abx::tunnel::enroll::validate_node_id(node_id).map_err(|err| err.to_string())?;
-        let Some(hub) =
-            node.hubs.iter().find(|hub| hub.name == hub_selector || hub.address == hub_selector)
-        else {
-            return Err(format!(
-                "未找到 hub `{hub_selector}`（请先执行 `abx node hub add <name> <host:port>`）"
-            ));
-        };
-        return Ok((hub.name.clone(), node_id.to_string()));
+        (select_hub(node, hub_selector, "abx node peer add")?, node_selector)
+    } else {
+        match node.hubs.as_slice() {
+            [] => {
+                return Err("尚未配置 hub，请先执行 `abx node hub add <host[:port]>`".to_string());
+            }
+            [only] => (only, raw),
+            _ => {
+                return Err("配置了多个 hub，请用 `<hub>/<node_id>` 指定对端节点".to_string());
+            }
+        }
+    };
+    let hub_key = hub.canonical_id().to_string();
+    if hub_key.is_empty() {
+        return Err("hub 缺少 uid/名称配置，请重新执行 `abx node hub add`".to_string());
     }
-    abx::tunnel::enroll::validate_node_id(raw).map_err(|err| err.to_string())?;
-    match node.hubs.as_slice() {
-        [] => Err("尚未配置 hub，请先执行 `abx node hub add <name> <host:port>`".to_string()),
-        [only] => Ok((only.name.clone(), raw.to_string())),
-        _ => Err("配置了多个 hub，请用 `<hub>/<node_id>` 指定对端节点".to_string()),
+    if target == "hub" {
+        let target_uid =
+            if hub.uid.trim().is_empty() { hub_key.clone() } else { hub.uid.trim().to_string() };
+        return Ok((hub_key, "hub".to_string(), target_uid));
     }
+    abx::tunnel::enroll::validate_node_id(target).map_err(|err| err.to_string())?;
+    if hub.network_token.trim().is_empty() {
+        return Err(format!(
+            "hub `{}` 尚未获得 token，无法查询节点 `{target}` 的稳定 uid；请先完成入网审批并让节点上线后重试",
+            hub.display_name()
+        ));
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("初始化网络运行时失败: {err}"))?;
+    let address = hub.address.clone();
+    let token = hub.network_token.trim().to_string();
+    let target_selector = target.to_string();
+    let (node_uid, node_display) = runtime
+        .block_on(async move {
+            let hub_addr = abx::tunnel::resolve_socket_addr(&address).await?;
+            abx::tunnel::resolve_node_identity(hub_addr, &token, &target_selector).await
+        })
+        .map_err(|err| format!("查询节点 `{target}` 身份失败: {err:#}"))?;
+    Ok((hub_key, node_display, node_uid))
 }
 
 fn parse_peer_flag(value: Option<String>, what: &str) -> Result<Option<bool>, String> {
@@ -830,6 +1055,7 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
                         .iter()
                         .map(|uplink| {
                             serde_json::json!({
+                                "uid": uplink.uid,
                                 "name": uplink.name,
                                 "address": uplink.address,
                                 "hasToken": !uplink.token.trim().is_empty(),
@@ -844,6 +1070,7 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
                         .iter()
                         .map(|hub| {
                             serde_json::json!({
+                                "uid": hub.uid,
                                 "name": hub.name,
                                 "address": hub.address,
                                 "hasToken": !hub.network_token.trim().is_empty(),
@@ -856,31 +1083,34 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
                     "data": {
                         "role": loaded.config.node.role.map(abx_core::config::NodeRole::as_str),
                         "id": loaded.config.node.id,
+                        "uid": loaded.config.node.resolved_uid(),
                         "hubs": hubs,
                     }
                 });
                 println!("{envelope}");
             } else if let Some(uplinks) = &uplinks {
                 println!(
-                    "本机角色为 hub：客户端使用自身 self-uplink（source_node=hub，无需添加上游 hub）"
+                    "本机角色为 hub：客户端使用自身 self-uplink（source_node 为本机 uid，无需添加上游 hub）"
                 );
-                println!("NAME             ADDRESS                  TOKEN");
+                println!("NAME             UID               ADDRESS                  TOKEN");
                 for uplink in uplinks {
                     println!(
-                        "{:<16} {:<24} {}",
+                        "{:<16} {:<17} {:<24} {}",
                         uplink.name,
+                        uplink.uid,
                         uplink.address,
                         if uplink.token.trim().is_empty() { "未配置" } else { "已配置" },
                     );
                 }
             } else if loaded.config.node.hubs.is_empty() {
-                println!("尚未配置 hub。执行 `abx node hub add <name> <host:port>` 添加。");
+                println!("尚未配置 hub。执行 `abx node hub add <host[:port]>` 添加。");
             } else {
-                println!("NAME             ADDRESS                  TOKEN");
+                println!("NAME             UID               ADDRESS                  TOKEN");
                 for hub in &loaded.config.node.hubs {
                     println!(
-                        "{:<16} {:<24} {}",
-                        hub.name,
+                        "{:<16} {:<17} {:<24} {}",
+                        hub.display_name(),
+                        hub.canonical_id(),
                         hub.address,
                         if hub.network_token.trim().is_empty() { "待审批" } else { "已获取" },
                     );
@@ -888,20 +1118,11 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        NodeHubAction::Add { name, address } => {
+        NodeHubAction::Add { address } => {
             if loaded.config.node.role == Some(abx_core::config::NodeRole::Hub) {
                 eprintln!(
                     "abx node hub add: 本机角色为 hub，客户端使用自身 self-uplink，无需添加其他 hub"
                 );
-                return ExitCode::from(2);
-            }
-            let name = name.trim().to_string();
-            if let Err(err) = abx::templates::validate_hub_name(&name) {
-                eprintln!("abx node hub add: {err}");
-                return ExitCode::from(2);
-            }
-            if loaded.config.node.hubs.iter().any(|hub| hub.name == name) {
-                eprintln!("abx node hub add: 已存在同名 hub `{name}`");
                 return ExitCode::from(2);
             }
             let address = match normalize_hub_address(&address) {
@@ -911,25 +1132,71 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            if let Some(existing) =
-                loaded.config.node.hubs.iter().find(|hub| hub.address.trim() == address)
-            {
+            if let Some(existing) = loaded.config.node.hubs.iter().find(|hub| {
+                normalize_hub_address(&hub.address).ok().as_deref() == Some(address.as_str())
+                    || hub.address.trim() == address
+            }) {
                 eprintln!(
-                    "abx node hub add: 地址 `{address}` 已被 hub `{}` 使用（省略端口默认为 {}）",
-                    existing.name,
+                    "abx node hub add: 地址 `{address}` 已被 hub `{}`（{}）使用（省略端口默认为 {}）",
+                    existing.display_name(),
+                    existing.canonical_id(),
                     abx_core::config::DEFAULT_HUB_PORT
                 );
                 return ExitCode::from(2);
             }
-            let peer_name = unique_peer_name(&loaded.config.node, &name);
+            let runtime = match runtime_or_exit("abx node hub add") {
+                Ok(runtime) => runtime,
+                Err(code) => return code,
+            };
+            let addr_text = address.clone();
+            let discovered = runtime.block_on(async move {
+                let hub_addr = abx::tunnel::resolve_socket_addr(&addr_text)
+                    .await
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                abx::tunnel::discover_hub(hub_addr).await
+            });
+            let (hub_name, hub_uid) = match discovered {
+                Ok(value) => value,
+                Err(err) => {
+                    eprintln!(
+                        "abx node hub add: 无法从 `{address}` 读取 hub 身份（需要 hub 在线且两端版本匹配）: {err:#}"
+                    );
+                    return ExitCode::from(2);
+                }
+            };
+            if let Some(existing) = loaded
+                .config
+                .node
+                .hubs
+                .iter()
+                .find(|hub| hub.canonical_id() == hub_uid || hub.uid.trim() == hub_uid)
+            {
+                eprintln!(
+                    "abx node hub add: 该 hub（uid {hub_uid}）已在配置中（{} @ {}），无需重复添加",
+                    existing.display_name(),
+                    existing.address
+                );
+                return ExitCode::from(2);
+            }
+            if loaded.config.node.hubs.iter().any(|hub| hub.display_name() == hub_name) {
+                eprintln!(
+                    "提示: 已连接的其他 hub 也使用显示名 `{hub_name}`；多 hub 路由请用 `{hub_name}` 可能歧义，可用 uid `{hub_uid}` 或地址 `{address}` 指定"
+                );
+            }
+            let peer_name =
+                unique_peer_name(&loaded.config.node, &peer_base_from_hub_name(&hub_name));
             let hub = abx_core::config::NodeHub {
-                name: name.clone(),
+                uid: hub_uid.clone(),
+                name: hub_name.clone(),
+                key_salt: String::new(),
                 address: address.clone(),
                 network_token: String::new(),
             };
             let peer = abx_core::config::NodePeer {
                 name: peer_name.clone(),
-                hub: name.clone(),
+                hub: hub_uid.clone(),
+                node_id: "hub".to_string(),
+                node_uid: hub_uid.clone(),
                 ..abx_core::config::NodePeer::default()
             };
             let config_path = loaded.paths.config_path.clone();
@@ -941,9 +1208,11 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
             if let Err(err) = apply {
                 return report_error(false, &err);
             }
-            println!("已添加 hub `{name}` → {address}");
             println!(
-                "已创建指向该 hub 的 peer `{peer_name}`（send_cookie=off，allow_chrome=off）。入网不会自动推送 cookie；如需向该 hub 同步，请在 source 上执行 `abx node peer set {peer_name} --send-cookie on`。"
+                "已添加 hub `{hub_name}`（uid {hub_uid}） → {address}；已创建指向该 hub 的 peer `{peer_name}`（send_cookie=off，allow_chrome=off）"
+            );
+            println!(
+                "如需向该 hub 同步 cookie，请在 source 上执行 `abx node peer set {peer_name} --send-cookie on`"
             );
             if let Err(err) = apply_hub_config_change(&loaded, &sys) {
                 eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
@@ -961,22 +1230,39 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
                 );
                 return ExitCode::from(2);
             }
-            let name = name.trim().to_string();
-            if !loaded.config.node.hubs.iter().any(|hub| hub.name == name) {
-                eprintln!("abx node hub remove: 不存在 hub `{name}`");
-                return ExitCode::from(2);
-            }
-            let removed_peers =
-                loaded.config.node.peers.iter().filter(|peer| peer.hub == name).count();
+            let hub = match select_hub(&loaded.config.node, &name, "abx node hub remove") {
+                Ok(hub) => hub.clone(),
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let hub_key = hub.canonical_id().to_string();
+            let hub_display = hub.display_name().to_string();
+            let legacy_name =
+                if hub.uid.trim().is_empty() { hub.name.clone() } else { String::new() };
+            let removed_peers = loaded
+                .config
+                .node
+                .peers
+                .iter()
+                .filter(|peer| {
+                    peer.hub == hub_key || (!legacy_name.is_empty() && peer.hub == legacy_name)
+                })
+                .count();
             let config_path = loaded.paths.config_path.clone();
             if let Err(err) = abx::config::update_node_config(&config_path, |node| {
-                node.hubs.retain(|hub| hub.name != name);
-                node.peers.retain(|peer| peer.hub != name);
+                node.hubs.retain(|item| item.canonical_id() != hub_key);
+                node.peers.retain(|peer| {
+                    peer.hub != hub_key && (legacy_name.is_empty() || peer.hub != legacy_name)
+                });
                 Ok(())
             }) {
                 return report_error(false, &err);
             }
-            println!("已移除 hub `{name}`（同时移除 {removed_peers} 个经由它的 peer 条目）");
+            println!(
+                "已移除 hub `{hub_display}`（{hub_key}），同时移除 {removed_peers} 个经由它的 peer 条目"
+            );
             if let Err(err) = apply_hub_config_change(&loaded, &sys) {
                 eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
             }
@@ -1006,6 +1292,7 @@ fn cmd_node_peer(action: NodePeerAction) -> ExitCode {
                                 "name": peer.name,
                                 "hub": peer.hub,
                                 "nodeId": peer.node_id,
+                                "nodeUid": peer.node_uid,
                                 "enabled": peer.enabled,
                                 "sendCookie": peer.send_cookie,
                                 "allowChrome": peer.allow_chrome,
@@ -1064,17 +1351,18 @@ fn cmd_node_peer(action: NodePeerAction) -> ExitCode {
                 eprintln!("abx node peer add: 已存在同名 peer `{name}`");
                 return ExitCode::from(2);
             }
-            let (hub_name, node_id) = match resolve_peer_target(&loaded.config.node, &target) {
-                Ok(value) => value,
-                Err(err) => {
-                    eprintln!("abx node peer add: {err}");
-                    return ExitCode::from(2);
-                }
-            };
-            if let Some(existing) = loaded.config.node.peer_by_target(&hub_name, &node_id) {
+            let (hub_key, node_id, node_uid) =
+                match resolve_peer_target(&loaded.config.node, &target) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        eprintln!("abx node peer add: {err}");
+                        return ExitCode::from(2);
+                    }
+                };
+            if let Some(existing) = loaded.config.node.peer_by_target(&hub_key, &node_uid) {
                 eprintln!(
                     "abx node peer add: 已存在指向 `{}@{}` 的 peer `{}`",
-                    hub_name, node_id, existing.name
+                    hub_key, node_id, existing.name
                 );
                 return ExitCode::from(2);
             }
@@ -1094,8 +1382,9 @@ fn cmd_node_peer(action: NodePeerAction) -> ExitCode {
             };
             let peer = abx_core::config::NodePeer {
                 name: name.clone(),
-                hub: hub_name.clone(),
+                hub: hub_key.clone(),
                 node_id: node_id.clone(),
+                node_uid: node_uid.clone(),
                 enabled: true,
                 send_cookie,
                 allow_chrome,
@@ -1119,8 +1408,8 @@ fn cmd_node_peer(action: NodePeerAction) -> ExitCode {
                 return report_error(false, &err);
             }
             println!(
-                "已添加 peer `{name}` → {node_id}@{}：send_cookie={} allow_chrome={}",
-                if hub_name.is_empty() { "-" } else { &hub_name },
+                "已添加 peer `{name}` → {node_id}（uid {node_uid}）@{}：send_cookie={} allow_chrome={}",
+                if hub_key.is_empty() { "-" } else { &hub_key },
                 if send_cookie { "on" } else { "off" },
                 if allow_chrome { "on" } else { "off" },
             );
@@ -1334,33 +1623,49 @@ fn cmd_node_chrome_access(mode: Option<&str>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// 从统一客户端上传路由中选择一个：`--hub` 可传名称或地址；仅一个路由时可省略。
+/// 从统一客户端上传路由中选择一个：`--hub` 可传 uid、当前显示名或地址；仅一个路由时可省略。
 fn select_uplink<'a>(
     scope: &str,
     uplinks: &'a [abx::node_client::ClientUplink],
     selector: Option<&str>,
 ) -> Result<&'a abx::node_client::ClientUplink, ExitCode> {
     if let Some(selector) = selector.map(str::trim).filter(|v| !v.is_empty()) {
-        return uplinks
+        let matches: Vec<&abx::node_client::ClientUplink> = uplinks
             .iter()
-            .find(|uplink| uplink.name == selector || uplink.address == selector)
-            .ok_or_else(|| {
+            .filter(|uplink| {
+                uplink.uid == selector || uplink.name == selector || uplink.address == selector
+            })
+            .collect();
+        return match matches.as_slice() {
+            [] => {
                 eprintln!(
-                    "{scope}: 未找到名为或地址为 `{selector}` 的 hub（运行 abx node hub list 查看）"
+                    "{scope}: 未找到 uid、名称或地址为 `{selector}` 的 hub（运行 abx node hub list 查看）"
                 );
-                ExitCode::from(2)
-            });
+                Err(ExitCode::from(2))
+            }
+            [only] => Ok(only),
+            many => {
+                let names: Vec<String> =
+                    many.iter().map(|uplink| format!("{} ({})", uplink.name, uplink.uid)).collect();
+                eprintln!(
+                    "{scope}: hub 选择器 `{selector}` 匹配到多个 hub（{}），请改用 uid 或地址",
+                    names.join(", ")
+                );
+                Err(ExitCode::from(2))
+            }
+        };
     }
     match uplinks {
         [] => {
-            eprintln!("{scope}: 尚未配置 hub，请先执行 `abx node hub add <name> <host:port>`");
+            eprintln!("{scope}: 尚未配置 hub，请先执行 `abx node hub add <host[:port]>`");
             Err(ExitCode::from(2))
         }
         [only] => Ok(only),
         many => {
-            let names: Vec<&str> = many.iter().map(|uplink| uplink.name.as_str()).collect();
+            let names: Vec<String> =
+                many.iter().map(|uplink| format!("{} ({})", uplink.name, uplink.uid)).collect();
             eprintln!(
-                "{scope}: 配置了多个 hub（{}），请用 --hub <名称> 指定其中一个",
+                "{scope}: 配置了多个 hub（{}），请用 --hub <uid|名称|地址> 指定其中一个",
                 names.join(", ")
             );
             Err(ExitCode::from(2))
@@ -1850,4 +2155,17 @@ fn print_file_status(label: &str, status: &abx::status::FileStatus) {
     let count = status.count.map_or_else(|| "-".to_string(), |c| c.to_string());
     let mtime = status.modified_at.map_or_else(|| "-".to_string(), |t| t.to_string());
     println!("{label}: count={count} mtime={mtime}（{}）", status.path.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_hub_address_adds_default_port_7940() {
+        assert_eq!(normalize_hub_address("10.66.0.5").unwrap(), "10.66.0.5:7940");
+        assert_eq!(normalize_hub_address("10.66.0.5:7941").unwrap(), "10.66.0.5:7941");
+        assert_eq!(normalize_hub_address("[::1]").unwrap(), "[::1]:7940");
+        assert!(normalize_hub_address("10.66.0.5:0").is_err());
+    }
 }

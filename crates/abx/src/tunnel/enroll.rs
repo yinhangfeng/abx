@@ -1,3 +1,5 @@
+#![allow(clippy::similar_names)]
+
 //! hub 节点审批注册表：节点本地密钥登记、管理员 approve/revoke。
 //!
 //! 注册表保存在 `<data_dir>/hub-nodes.json`（0600）。节点密钥只保存 SHA-256 摘要，
@@ -42,7 +44,10 @@ impl EnrollmentStatus {
 /// 一条节点注册记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeRecord {
-    /// 节点 id。
+    /// 节点不可变稳定 uid（旧注册表缺省为空，首次注册时按 `key_hash` 迁移绑定）。
+    #[serde(default)]
+    pub node_uid: String,
+    /// 节点当前显示名 id（同一网络内唯一，可改名）。
     pub node_id: String,
     /// 节点密钥的 SHA-256 hex 摘要。
     pub key_hash: String,
@@ -155,6 +160,25 @@ pub fn validate_node_id(node_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// 校验节点 uid 基本格式。
+///
+/// # Errors
+///
+/// uid 为空、过长或包含非法字符时返回错误。
+pub fn validate_node_uid(node_uid: &str) -> Result<()> {
+    if node_uid.trim().is_empty() {
+        return Err(anyhow!("node_uid 不能为空（请重新运行 `abx init` 生成节点 uid）"));
+    }
+    if !abx_core::config::is_valid_node_uid(node_uid) {
+        return Err(anyhow!("node_uid 仅允许字母、数字与 `-_.`（最多 64 个字符）"));
+    }
+    Ok(())
+}
+
+fn record_matches_identity(record: &NodeRecord, identity: &str) -> bool {
+    (!record.node_uid.is_empty() && record.node_uid == identity) || record.node_id == identity
+}
+
 fn unix_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -194,21 +218,41 @@ fn mutate<T>(path: &Path, update: impl FnOnce(&mut Registry) -> Result<T>) -> Re
     Ok(out)
 }
 
+/// 旧注册表（无 uid）按 `key_hash` 找回记录；若多条测试/异常记录共享同一摘要，
+/// 优先匹配同名 `node_id`，仍无法唯一确定时视为未匹配，避免把别人的记录改绑。
+fn legacy_record_index(registry: &Registry, hash: &str, node_id: &str) -> Option<usize> {
+    let matches: Vec<usize> = registry
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.node_uid.is_empty() && r.key_hash == hash)
+        .map(|(i, _)| i)
+        .collect();
+    match matches.as_slice() {
+        [only] => Some(*only),
+        _ => matches.iter().copied().find(|i| registry.nodes[*i].node_id == node_id),
+    }
+}
+
 /// 记录一次节点加入申请并返回判定结果。
 ///
-/// 同 id 的新密钥会被拒绝；同 key 可重复申请（Pending/Approved 均幂等刷新地址）。
+/// `node_uid` 是不可变身份；`node_id` 是当前显示名。同 uid 的新密钥会被拒绝；
+/// 同 uid + 同 key 可重复申请（Pending/Approved 均幂等刷新地址与显示名）；
+/// 同一网络内显示名不能与其他节点重复。
 ///
 /// # Errors
 ///
 /// 参数非法或注册表读写失败时返回错误。
 pub fn submit_enrollment(
     path: &Path,
+    node_uid: &str,
     node_id: &str,
     node_key: &str,
     listen_port: u16,
     advertise: Option<&str>,
     peer: &str,
 ) -> Result<EnrollmentDecision> {
+    validate_node_uid(node_uid)?;
     validate_node_id(node_id)?;
     validate_node_key(node_key)?;
     if listen_port == 0 {
@@ -221,12 +265,39 @@ pub fn submit_enrollment(
         .or_else(|| Some(format!("{peer}:{listen_port}")));
     let now = unix_secs();
     mutate(path, |registry| {
-        if let Some(record) = registry.nodes.iter_mut().find(|r| r.node_id == node_id) {
-            if record.key_hash != hash {
+        // 先按 uid 查找；旧注册表没有 uid 时按 key_hash 找回原记录并补绑 uid。
+        let existing_index = registry
+            .nodes
+            .iter()
+            .position(|r| r.node_uid.is_empty() && r.node_id == node_id && r.key_hash == hash)
+            .or_else(|| registry.nodes.iter().position(|r| r.node_uid == node_uid))
+            .or_else(|| legacy_record_index(registry, &hash, node_id));
+        if let Some(index) = existing_index {
+            if registry.nodes[index].key_hash != hash {
                 return Ok(EnrollmentDecision::Rejected(format!(
-                    "节点 id `{node_id}` 已被其他节点密钥占用，请先在 hub 上执行 `abx hub revoke {node_id}` 并确认来源"
+                    "节点 uid `{node_uid}` 已被其他节点密钥占用，请重新初始化生成新密钥"
                 )));
             }
+            if registry.nodes[index].status == EnrollmentStatus::Revoked {
+                return Ok(EnrollmentDecision::Rejected(format!(
+                    "节点 `{node_id}`（{node_uid}）已被 hub 吊销，拒绝加入"
+                )));
+            }
+            if let Some(other) = registry
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(i, r)| *i != index && r.node_id == node_id)
+                .map(|(_, r)| r)
+            {
+                return Ok(EnrollmentDecision::Rejected(format!(
+                    "节点名 `{node_id}` 已被节点 {} 占用，请为当前节点换一个名称",
+                    other.node_uid
+                )));
+            }
+            let record = &mut registry.nodes[index];
+            record.node_uid = node_uid.to_string();
+            record.node_id = node_id.to_string();
             record.listen_port = listen_port;
             record.advertise = advertise.filter(|s| !s.trim().is_empty()).map(ToOwned::to_owned);
             record.last_addr = addr;
@@ -234,19 +305,23 @@ pub fn submit_enrollment(
             return Ok(match record.status {
                 EnrollmentStatus::Pending => EnrollmentDecision::Pending,
                 EnrollmentStatus::Approved => EnrollmentDecision::Approved,
-                EnrollmentStatus::Revoked => EnrollmentDecision::Rejected(format!(
-                    "节点 `{node_id}` 已被 hub 吊销，拒绝加入"
-                )),
+                EnrollmentStatus::Revoked => unreachable!("revoked 已在上面拒绝"),
             });
         }
         if let Some(existing) = registry.nodes.iter().find(|r| r.key_hash == hash) {
             return Ok(EnrollmentDecision::Rejected(match existing.status {
                 EnrollmentStatus::Revoked => "该节点密钥已被 hub 吊销，拒绝重新加入".to_string(),
                 _ => format!(
-                    "该节点密钥已绑定到节点 `{}`，请恢复原 [node].id 或重新初始化生成新密钥",
-                    existing.node_id
+                    "该节点密钥已绑定到节点 `{}`（{}），请恢复原 uid 或重新初始化生成新密钥",
+                    existing.node_id, existing.node_uid
                 ),
             }));
+        }
+        if let Some(existing) = registry.nodes.iter().find(|r| r.node_id == node_id) {
+            return Ok(EnrollmentDecision::Rejected(format!(
+                "节点名 `{node_id}` 已被节点 {} 占用，请为当前节点换一个名称",
+                existing.node_uid
+            )));
         }
         if registry.nodes.len() >= MAX_REGISTRY_NODES {
             return Ok(EnrollmentDecision::Rejected(format!(
@@ -254,6 +329,7 @@ pub fn submit_enrollment(
             )));
         }
         registry.nodes.push(NodeRecord {
+            node_uid: node_uid.to_string(),
             node_id: node_id.to_string(),
             key_hash: hash,
             status: EnrollmentStatus::Pending,
@@ -267,22 +343,84 @@ pub fn submit_enrollment(
     })
 }
 
+/// 注册时校验身份、迁移旧记录 uid，并允许节点只改显示名（名称仍须网络内唯一）。
+///
+/// # Errors
+///
+/// 未登记、未批准、密钥不匹配、名称被占用或注册表读写失败时返回错误文本。
+pub fn register_node(path: &Path, node_uid: &str, node_id: &str, node_key: &str) -> Result<()> {
+    validate_node_uid(node_uid)?;
+    validate_node_id(node_id)?;
+    validate_node_key(node_key)?;
+    let hash = key_hash(node_key);
+    let now = unix_secs();
+    mutate(path, |registry| {
+        let index = registry
+            .nodes
+            .iter()
+            .position(|r| r.node_uid.is_empty() && r.node_id == node_id && r.key_hash == hash)
+            .or_else(|| {
+                registry.nodes.iter().position(|r| !r.node_uid.is_empty() && r.node_uid == node_uid)
+            })
+            .or_else(|| legacy_record_index(registry, &hash, node_id))
+            .ok_or_else(|| {
+                anyhow!(
+                    "节点 `{node_id}`（{node_uid}）未在 hub 登记，请先发起加入申请并执行 `abx hub approve {node_id}`"
+                )
+            })?;
+        match registry.nodes[index].status {
+            EnrollmentStatus::Approved => {}
+            EnrollmentStatus::Pending => {
+                return Err(anyhow!("节点 `{node_id}` 尚未获得 hub 管理员批准"));
+            }
+            EnrollmentStatus::Revoked => {
+                return Err(anyhow!("节点 `{node_id}` 已被 hub 吊销"));
+            }
+        }
+        if registry.nodes[index].key_hash != hash {
+            return Err(anyhow!("节点 `{node_id}` 身份密钥校验失败"));
+        }
+        if let Some(other) = registry
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(i, r)| *i != index && r.node_id == node_id)
+            .map(|(_, r)| r)
+        {
+            return Err(anyhow!(
+                "节点名 `{node_id}` 已被节点 {} 占用，请修改本节点 [node].id 后重试",
+                other.node_uid
+            ));
+        }
+        let record = &mut registry.nodes[index];
+        let changed = record.node_uid != node_uid || record.node_id != node_id;
+        record.node_uid = node_uid.to_string();
+        record.node_id = node_id.to_string();
+        if changed {
+            record.updated_at = now;
+        }
+        Ok(())
+    })
+}
+
 /// 检查节点的注册权限：只有 hub 管理员已批准（approved）的节点才允许注册。
 ///
 /// # Errors
 ///
 /// 注册表读取失败时返回错误。
-pub fn registration_allowed(path: &Path, node_id: &str) -> Result<Result<(), String>> {
+pub fn registration_allowed(path: &Path, identity: &str) -> Result<Result<(), String>> {
     let registry = load(path)?;
-    let Some(record) = registry.nodes.iter().find(|r| r.node_id == node_id) else {
+    let Some(record) = registry.nodes.iter().find(|r| record_matches_identity(r, identity)) else {
         return Ok(Err(format!(
-            "节点 `{node_id}` 未在 hub 登记，请先发起加入申请并执行 `abx hub approve {node_id}`"
+            "节点 `{identity}` 未在 hub 登记，请先发起加入申请并执行 `abx hub approve {identity}`"
         )));
     };
     match record.status {
         EnrollmentStatus::Approved => Ok(Ok(())),
-        EnrollmentStatus::Pending => Ok(Err(format!("节点 `{node_id}` 尚未获得 hub 管理员批准"))),
-        EnrollmentStatus::Revoked => Ok(Err(format!("节点 `{node_id}` 已被 hub 吊销"))),
+        EnrollmentStatus::Pending => {
+            Ok(Err(format!("节点 `{}` 尚未获得 hub 管理员批准", record.node_id)))
+        }
+        EnrollmentStatus::Revoked => Ok(Err(format!("节点 `{}` 已被 hub 吊销", record.node_id))),
     }
 }
 
@@ -296,27 +434,29 @@ pub fn registration_allowed(path: &Path, node_id: &str) -> Result<Result<(), Str
 /// 注册表读取失败时返回错误；校验失败通过内层 `Err` 返回。
 pub fn registration_allowed_with_key(
     path: &Path,
-    node_id: &str,
+    identity: &str,
     node_key: &str,
 ) -> Result<Result<(), String>> {
     let registry = load(path)?;
-    let Some(record) = registry.nodes.iter().find(|r| r.node_id == node_id) else {
+    let Some(record) = registry.nodes.iter().find(|r| record_matches_identity(r, identity)) else {
         return Ok(Err(format!(
-            "节点 `{node_id}` 未在 hub 登记，请先发起加入申请并执行 `abx hub approve {node_id}`"
+            "节点 `{identity}` 未在 hub 登记，请先发起加入申请并执行 `abx hub approve {identity}`"
         )));
     };
     match record.status {
         EnrollmentStatus::Approved => {}
         EnrollmentStatus::Pending => {
-            return Ok(Err(format!("节点 `{node_id}` 尚未获得 hub 管理员批准")));
+            return Ok(Err(format!("节点 `{}` 尚未获得 hub 管理员批准", record.node_id)));
         }
-        EnrollmentStatus::Revoked => return Ok(Err(format!("节点 `{node_id}` 已被 hub 吊销"))),
+        EnrollmentStatus::Revoked => {
+            return Ok(Err(format!("节点 `{}` 已被 hub 吊销", record.node_id)));
+        }
     }
     if node_key.trim().is_empty() {
-        return Ok(Err(format!("节点 `{node_id}` 缺少身份密钥 node_key")));
+        return Ok(Err(format!("节点 `{}` 缺少身份密钥 node_key", record.node_id)));
     }
     if record.key_hash != key_hash(node_key.trim()) {
-        return Ok(Err(format!("节点 `{node_id}` 身份密钥校验失败")));
+        return Ok(Err(format!("节点 `{}` 身份密钥校验失败", record.node_id)));
     }
     Ok(Ok(()))
 }
@@ -326,28 +466,28 @@ pub fn registration_allowed_with_key(
 /// # Errors
 ///
 /// 注册表读取失败时返回错误；未登记或未批准时返回 `Ok(None)`。
-pub fn approved_key_hash(path: &Path, node_id: &str) -> Result<Option<String>> {
+pub fn approved_key_hash(path: &Path, identity: &str) -> Result<Option<String>> {
     let registry = load(path)?;
     Ok(registry
         .nodes
         .iter()
-        .find(|r| r.node_id == node_id && r.status == EnrollmentStatus::Approved)
+        .find(|r| record_matches_identity(r, identity) && r.status == EnrollmentStatus::Approved)
         .map(|r| r.key_hash.clone()))
 }
 
-/// 批准一个待审批节点（也支持重新批准已吊销节点）。
+/// 批准一个待审批节点（也支持重新批准已吊销节点）。`selector` 可为 uid 或当前显示名。
 ///
 /// # Errors
 ///
 /// 节点不存在或注册表读写失败时返回错误。
-pub fn approve_node(path: &Path, node_id: &str) -> Result<EnrollmentStatus> {
+pub fn approve_node(path: &Path, selector: &str) -> Result<EnrollmentStatus> {
     let now = unix_secs();
     mutate(path, |registry| {
         let record = registry
             .nodes
             .iter_mut()
-            .find(|r| r.node_id == node_id)
-            .ok_or_else(|| anyhow!("未找到等待审批的节点 `{node_id}`"))?;
+            .find(|r| record_matches_identity(r, selector))
+            .ok_or_else(|| anyhow!("未找到等待审批的节点 `{selector}`"))?;
         let previous = record.status;
         record.status = EnrollmentStatus::Approved;
         record.updated_at = now;
@@ -355,19 +495,19 @@ pub fn approve_node(path: &Path, node_id: &str) -> Result<EnrollmentStatus> {
     })
 }
 
-/// 吊销一个节点；吊销后该节点无法再注册或重新加入。
+/// 吊销一个节点；吊销后该节点无法再注册或重新加入。`selector` 可为 uid 或当前显示名。
 ///
 /// # Errors
 ///
 /// 节点不存在或注册表读写失败时返回错误。
-pub fn revoke_node(path: &Path, node_id: &str) -> Result<EnrollmentStatus> {
+pub fn revoke_node(path: &Path, selector: &str) -> Result<EnrollmentStatus> {
     let now = unix_secs();
     mutate(path, |registry| {
         let record = registry
             .nodes
             .iter_mut()
-            .find(|r| r.node_id == node_id)
-            .ok_or_else(|| anyhow!("未找到节点 `{node_id}`"))?;
+            .find(|r| record_matches_identity(r, selector))
+            .ok_or_else(|| anyhow!("未找到节点 `{selector}`"))?;
         let previous = record.status;
         record.status = EnrollmentStatus::Revoked;
         record.updated_at = now;
@@ -380,22 +520,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rename_by_uid_keeps_approval_and_key_but_rejects_display_name_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub-nodes.json");
+        let key = "a".repeat(64);
+        assert_eq!(
+            submit_enrollment(&path, "u-mac-1", "mac-1", &key, 7940, None, "10.0.0.5:5000")
+                .unwrap(),
+            EnrollmentDecision::Pending
+        );
+        approve_node(&path, "u-mac-1").unwrap();
+        register_node(&path, "u-mac-1", "mac-renamed", &key).unwrap();
+        let registry = load(&path).unwrap();
+        let record = registry.nodes.iter().find(|r| r.node_uid == "u-mac-1").unwrap();
+        assert_eq!(record.node_id, "mac-renamed");
+        assert_eq!(record.status, EnrollmentStatus::Approved);
+        assert_eq!(record.key_hash, key_hash(&key));
+        assert!(registration_allowed_with_key(&path, "u-mac-1", &key).unwrap().is_ok());
+
+        let other_key = "b".repeat(64);
+        submit_enrollment(&path, "u-mac-2", "mac-2", &other_key, 7940, None, "10.0.0.6:5000")
+            .unwrap();
+        let err = register_node(&path, "u-mac-1", "mac-2", &key).unwrap_err();
+        assert!(format!("{err:#}").contains("已被节点"), "{err:#}");
+    }
+
+    #[test]
     fn enrollment_requires_approval_and_preserves_key_binding() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hub-nodes.json");
         let key = "a".repeat(64);
 
-        let first = submit_enrollment(&path, "mac-1", &key, 7940, None, "10.0.0.5:5000").unwrap();
+        let first = submit_enrollment(&path, "u-mac-1", "mac-1", &key, 7940, None, "10.0.0.5:5000")
+            .unwrap();
         assert_eq!(first, EnrollmentDecision::Pending);
 
         let other_key = "b".repeat(64);
         let conflict =
-            submit_enrollment(&path, "mac-1", &other_key, 7940, None, "10.0.0.9:5000").unwrap();
+            submit_enrollment(&path, "u-mac-1", "mac-1", &other_key, 7940, None, "10.0.0.9:5000")
+                .unwrap();
         assert!(matches!(conflict, EnrollmentDecision::Rejected(_)));
 
         assert_eq!(approve_node(&path, "mac-1").unwrap(), EnrollmentStatus::Pending);
         let approved =
-            submit_enrollment(&path, "mac-1", &key, 7940, None, "10.0.0.5:5000").unwrap();
+            submit_enrollment(&path, "u-mac-1", "mac-1", &key, 7940, None, "10.0.0.5:5000")
+                .unwrap();
         assert_eq!(approved, EnrollmentDecision::Approved);
         assert!(registration_allowed(&path, "mac-1").unwrap().is_ok());
         assert!(registration_allowed_with_key(&path, "mac-1", &key).unwrap().is_ok());
@@ -404,7 +573,9 @@ mod tests {
 
         assert_eq!(revoke_node(&path, "mac-1").unwrap(), EnrollmentStatus::Approved);
         assert!(registration_allowed(&path, "mac-1").unwrap().is_err());
-        let revoked = submit_enrollment(&path, "mac-1", &key, 7940, None, "10.0.0.5:5000").unwrap();
+        let revoked =
+            submit_enrollment(&path, "u-mac-1", "mac-1", &key, 7940, None, "10.0.0.5:5000")
+                .unwrap();
         assert!(matches!(revoked, EnrollmentDecision::Rejected(_)));
 
         let registry = load(&path).unwrap();
@@ -418,6 +589,7 @@ mod tests {
         let path = dir.path().join("hub-nodes.json");
         let nodes: Vec<NodeRecord> = (0..MAX_REGISTRY_NODES)
             .map(|index| NodeRecord {
+                node_uid: format!("u-node-{index}"),
                 node_id: format!("node-{index}"),
                 key_hash: format!("hash-{index}"),
                 status: EnrollmentStatus::Pending,
@@ -431,7 +603,8 @@ mod tests {
         let registry = Registry { version: 1, nodes };
         std::fs::write(&path, serde_json::to_string(&registry).unwrap()).unwrap();
         let key = "k".repeat(64);
-        let decision = submit_enrollment(&path, "extra", &key, 7940, None, "127.0.0.1:1").unwrap();
+        let decision =
+            submit_enrollment(&path, "u-extra", "extra", &key, 7940, None, "127.0.0.1:1").unwrap();
         assert!(
             matches!(&decision, EnrollmentDecision::Rejected(message) if message.contains("上限")),
             "{decision:?}"

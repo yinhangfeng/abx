@@ -1,3 +1,5 @@
+#![allow(clippy::similar_names)]
+
 //! node：监听直连请求，并主动连接 hub 维护控制连接（注册 / 中继回连 / 心跳）。
 
 use std::future::Future;
@@ -39,7 +41,7 @@ static CONFIG_AND_COOKIE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 在阻塞线程池中持久化某个 hub 的节点 token（写回对应 `[[node.hubs]]` 条目）。
 async fn persist_hub_token_async(
     path: Option<PathBuf>,
-    hub_name: String,
+    hub_ref: String,
     token: String,
 ) -> Result<()> {
     let Some(path) = path else {
@@ -48,17 +50,41 @@ async fn persist_hub_token_async(
     tokio::task::spawn_blocking(move || {
         let _guard =
             CONFIG_AND_COOKIE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::config::persist_hub_token(&path, &hub_name, &token)
+        crate::config::persist_hub_token(&path, &hub_ref, &token)
     })
     .await
     .map_err(|err| anyhow!("保存节点 token 任务失败: {err}"))?
 }
 
+/// 将从 hub 响应得到的稳定 uid/显示名写回配置（用于 hub 改名刷新与旧配置迁移）。
+async fn persist_hub_info_async(
+    path: Option<PathBuf>,
+    hub_ref: String,
+    hub_uid: String,
+    hub_name: String,
+) -> Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    tokio::task::spawn_blocking(move || {
+        let _guard =
+            CONFIG_AND_COOKIE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = crate::config::persist_hub_info(&path, &hub_ref, &hub_uid, &hub_name)?;
+        Ok(())
+    })
+    .await
+    .map_err(|err| anyhow!("保存 hub 信息任务失败: {err}"))?
+}
+
 /// `abx node` 运行参数中的一个上游 hub。
 #[derive(Debug, Clone)]
 pub struct NodeHubRuntime {
-    /// hub 配置名（同时用于写回 token、派生 `node_key` 与日志）。
+    /// hub 稳定 uid（规范主键，用于写回 token/元数据、策略匹配与日志）。
+    pub uid: String,
+    /// hub 当前显示名快照。
     pub name: String,
+    /// 旧配置兼容的派生密钥盐值（为空时使用 `uid`）。
+    pub key_salt: String,
     /// hub 地址。
     pub address: SocketAddr,
     /// 当前已持有的网络 token（未审批时为空）。
@@ -66,6 +92,7 @@ pub struct NodeHubRuntime {
 }
 
 struct NodeTarget {
+    uid: String,
     name: String,
     address: SocketAddr,
     token: String,
@@ -75,8 +102,8 @@ struct NodeTarget {
 struct NodeState {
     /// 每个已配置 hub 一个 token 槽位；直连 Connect 接受任意一个非空 token。
     tokens: Vec<Arc<RwLock<String>>>,
-    /// 与 `tokens` 对齐的 hub 本地别名，用于把入站访问匹配到对应 peer 的 hub 字段。
-    token_hubs: Vec<String>,
+    /// 与 `tokens` 对齐的 hub 稳定 uid（可被握手响应刷新，用于匹配 peer.hub）。
+    token_hubs: Vec<Arc<RwLock<String>>>,
     allowed_ports: Vec<u16>,
     auth: AuthLimiter,
     conn_limit: Arc<Semaphore>,
@@ -109,6 +136,7 @@ async fn probe_local_port(port: u16) -> bool {
 pub async fn run_node(
     listen: SocketAddr,
     node_id: String,
+    node_uid: String,
     node_key: String,
     advertise: Option<String>,
     hubs: Vec<NodeHubRuntime>,
@@ -124,6 +152,7 @@ pub async fn run_node(
     if node_id.trim().is_empty() {
         return Err(anyhow!("node_id 不能为空（--id 或配置 [node].id）"));
     }
+    super::enroll::validate_node_uid(&node_uid)?;
     if let Some(addr) = advertise.as_deref().filter(|s| !s.trim().is_empty()) {
         validate_advertise(addr)?;
     }
@@ -136,24 +165,30 @@ pub async fn run_node(
         log(&scope, "提示：监听非回环地址；协议为明文 TCP，请仅在可信局域网 / WireGuard 使用");
     }
     if hubs.is_empty() {
-        log(
-            &scope,
-            "尚未配置 hub；可执行 `abx node hub add <name> <host:port>` 添加，服务会继续监听",
-        );
+        log(&scope, "尚未配置 hub；可执行 `abx node hub add <host[:port]>` 添加，服务会继续监听");
     }
     let targets = hubs
         .into_iter()
-        .map(|hub| NodeTarget {
-            node_key: Some(super::enroll::derive_hub_node_key(&node_key, &hub.name)),
-            name: hub.name,
-            address: hub.address,
-            token: hub.token,
+        .map(|hub| {
+            let salt = if hub.key_salt.trim().is_empty() {
+                hub.uid.as_str()
+            } else {
+                hub.key_salt.as_str()
+            };
+            NodeTarget {
+                node_key: Some(super::enroll::derive_hub_node_key(&node_key, salt)),
+                uid: hub.uid,
+                name: hub.name,
+                address: hub.address,
+                token: hub.token,
+            }
         })
         .collect();
     let shutdown = shutdown_signal();
     serve_node_multi(
         listener,
         node_id,
+        node_uid,
         advertise,
         targets,
         allowed_ports,
@@ -213,7 +248,12 @@ pub(super) async fn serve_node_with_identity<F>(
 where
     F: Future<Output = ()>,
 {
+    let node_uid = node_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(|| node_id.clone(), abx_core::config::node_uid_from_key);
     let target = NodeTarget {
+        uid: "hub".to_string(),
         name: "hub".to_string(),
         address: hub,
         token,
@@ -222,6 +262,7 @@ where
     serve_node_multi(
         listener,
         node_id,
+        node_uid,
         advertise,
         vec![target],
         allowed_ports,
@@ -239,6 +280,7 @@ where
 async fn serve_node_multi<F>(
     listener: TcpListener,
     node_id: String,
+    node_uid: String,
     advertise: Option<String>,
     targets: Vec<NodeTarget>,
     allowed_ports: Vec<u16>,
@@ -252,7 +294,8 @@ where
     let listen_port = listener.local_addr().context("获取监听地址失败")?.port();
     let token_slots: Vec<Arc<RwLock<String>>> =
         targets.iter().map(|target| Arc::new(RwLock::new(target.token.clone()))).collect();
-    let token_hubs: Vec<String> = targets.iter().map(|target| target.name.clone()).collect();
+    let token_hubs: Vec<Arc<RwLock<String>>> =
+        targets.iter().map(|target| Arc::new(RwLock::new(target.uid.clone()))).collect();
     let initial_policy = current_access_policy(
         config_path.as_deref(),
         &ChromePolicy::default_allow(),
@@ -301,20 +344,25 @@ where
     let mut hub_tasks = Vec::new();
     for (index, target) in targets.into_iter().enumerate() {
         let token_slot = Arc::clone(&token_slots[index]);
+        let hub_key_slot = Arc::clone(&token_hubs[index]);
         let advertise = advertise.clone().filter(|s| !s.trim().is_empty());
         let allowed = allowed_ports.clone();
         let relay = Arc::clone(&relay_limit);
         let config_path = config_path.clone();
         let node_id = node_id.clone();
+        let node_uid = node_uid.clone();
         let policy = initial_policy.clone();
         let grants = Arc::clone(&state);
         hub_tasks.push(tokio::spawn(async move {
             maintain_hub_connection(
+                target.uid,
                 target.name,
                 target.address,
                 node_id,
+                node_uid,
                 target.node_key,
                 token_slot,
+                hub_key_slot,
                 listen_port,
                 advertise,
                 allowed,
@@ -402,7 +450,7 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
                 .find(|(slot, _)| {
                     slot.read().is_ok_and(|value| super::token_matches(&value, &token))
                 })
-                .map(|(_, hub)| hub.clone());
+                .map(|(_, hub)| hub.read().map(|v| v.clone()).unwrap_or_default());
             let access = current_access_policy(
                 state.config_path.as_deref(),
                 &state.policy,
@@ -471,11 +519,14 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn maintain_hub_connection(
+    mut hub_uid: String,
     hub_name: String,
     hub_addr: SocketAddr,
     node_id: String,
+    node_uid: String,
     node_key: Option<String>,
     token_state: Arc<RwLock<String>>,
+    hub_key_slot: Arc<RwLock<String>>,
     listen_port: u16,
     advertise: Option<String>,
     allowed_ports: Vec<u16>,
@@ -492,6 +543,7 @@ async fn maintain_hub_connection(
         let outcome = if current.trim().is_empty() {
             match enroll_with_hub(
                 hub_addr,
+                &node_uid,
                 &node_id,
                 node_key.as_deref().unwrap_or_default(),
                 listen_port,
@@ -499,25 +551,44 @@ async fn maintain_hub_connection(
             )
             .await
             {
-                Ok(token) => {
-                    if let Err(err) = persist_hub_token_async(
-                        config_path.clone(),
-                        hub_name.clone(),
-                        token.clone(),
-                    )
-                    .await
+                Ok(welcome) => {
+                    let token = welcome.token;
+                    if !welcome.hub_uid.trim().is_empty() && welcome.hub_uid != hub_uid {
+                        hub_uid.clone_from(&welcome.hub_uid);
+                        if let Ok(mut slot) = hub_key_slot.write() {
+                            (*slot).clone_from(&hub_uid);
+                        }
+                    }
+                    if let Err(err) =
+                        persist_hub_token_async(config_path.clone(), hub_uid.clone(), token.clone())
+                            .await
                     {
                         log(&scope, &format!("保存节点 token 失败，本轮不继续上线: {err:#}"));
                         Err(err)
                     } else {
+                        if !welcome.hub_id.trim().is_empty()
+                            && !welcome.hub_uid.trim().is_empty()
+                            && let Err(err) = persist_hub_info_async(
+                                config_path.clone(),
+                                hub_uid.clone(),
+                                welcome.hub_uid.clone(),
+                                welcome.hub_id.clone(),
+                            )
+                            .await
+                        {
+                            log(&scope, &format!("刷新 hub 元数据失败: {err:#}"));
+                        }
                         if let Ok(mut guard) = token_state.write() {
                             (*guard).clone_from(&token);
                         }
                         log(&scope, "hub 已批准加入，已获取节点网络 token");
                         hub_session(
                             hub_addr,
+                            &hub_uid,
+                            Arc::clone(&hub_key_slot),
                             &hub_name,
                             &node_id,
+                            &node_uid,
                             node_key.as_deref().unwrap_or_default(),
                             &token,
                             listen_port,
@@ -536,8 +607,11 @@ async fn maintain_hub_connection(
         } else {
             hub_session(
                 hub_addr,
+                &hub_uid,
+                Arc::clone(&hub_key_slot),
                 &hub_name,
                 &node_id,
+                &node_uid,
                 node_key.as_deref().unwrap_or_default(),
                 &current,
                 listen_port,
@@ -557,12 +631,9 @@ async fn maintain_hub_connection(
                 log(&scope, &format!("hub 连接失败: {err:#}"));
                 // 网络 token 被轮换（例如 hub 吊销了其他节点）时，已批准节点用 node_key 自动重新获取。
                 if node_key.is_some() && err.downcast_ref::<TokenRejected>().is_some() {
-                    if let Err(persist_err) = persist_hub_token_async(
-                        config_path.clone(),
-                        hub_name.clone(),
-                        String::new(),
-                    )
-                    .await
+                    if let Err(persist_err) =
+                        persist_hub_token_async(config_path.clone(), hub_uid.clone(), String::new())
+                            .await
                     {
                         log(&scope, &format!("清空旧节点 token 失败: {persist_err:#}"));
                     }
@@ -590,13 +661,20 @@ async fn maintain_hub_connection(
     }
 }
 
+struct HubWelcome {
+    token: String,
+    hub_id: String,
+    hub_uid: String,
+}
+
 async fn enroll_with_hub(
     hub_addr: SocketAddr,
+    node_uid: &str,
     node_id: &str,
     node_key: &str,
     listen_port: u16,
     advertise: Option<String>,
-) -> Result<String> {
+) -> Result<HubWelcome> {
     let mut socket = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr))
         .await
         .context("连接 hub 超时")?
@@ -605,6 +683,7 @@ async fn enroll_with_hub(
     let req_id = write_request(
         &mut socket,
         &NodeMessage::Enroll {
+            node_uid: node_uid.to_string(),
             node_id: node_id.to_string(),
             node_key: node_key.to_string(),
             listen_port,
@@ -617,7 +696,9 @@ async fn enroll_with_hub(
         .context("等待 hub 审批结果超时")?
         .context("读取 hub 审批结果失败")?;
     match response {
-        Some(NodeMessage::EnrollOk { token, .. }) if !token.trim().is_empty() => Ok(token),
+        Some(NodeMessage::EnrollOk { token, hub_id, hub_uid, .. }) if !token.trim().is_empty() => {
+            Ok(HubWelcome { token, hub_id, hub_uid })
+        }
         Some(NodeMessage::EnrollPending { .. }) => Err(anyhow!(
             "节点 `{node_id}` 等待 hub 管理员批准（在 hub 机器执行 `abx hub approve {node_id}`）"
         )),
@@ -634,8 +715,11 @@ async fn enroll_with_hub(
 #[expect(clippy::too_many_lines, reason = "节点控制会话集中处理注册、心跳、授权请求与 grant 缓存")]
 async fn hub_session(
     hub_addr: SocketAddr,
-    hub_name: &str,
+    hub_uid: &str,
+    hub_key_slot: Arc<RwLock<String>>,
+    _hub_name: &str,
     node_id: &str,
+    node_uid: &str,
     node_key: &str,
     token: &str,
     listen_port: u16,
@@ -655,6 +739,7 @@ async fn hub_session(
         &mut socket,
         &NodeMessage::Register {
             token: token.to_string(),
+            node_uid: node_uid.to_string(),
             node_id: node_id.to_string(),
             node_key: node_key.to_string(),
             listen_port,
@@ -666,8 +751,25 @@ async fn hub_session(
         .await
         .context("等待 hub RegisterOk 超时")?
         .context("读取 hub RegisterOk 失败")?;
+    let mut effective_hub_uid = hub_uid.to_string();
     match response {
-        Some(NodeMessage::RegisterOk { .. }) => {}
+        Some(NodeMessage::RegisterOk { hub_id, hub_uid: reported_uid, .. }) => {
+            if !reported_uid.trim().is_empty() && reported_uid != effective_hub_uid {
+                effective_hub_uid.clone_from(&reported_uid);
+                if let Ok(mut slot) = hub_key_slot.write() {
+                    (*slot).clone_from(&effective_hub_uid);
+                }
+            }
+            if !hub_id.trim().is_empty() && !reported_uid.trim().is_empty() {
+                let _ = persist_hub_info_async(
+                    config_path.clone(),
+                    hub_uid.to_string(),
+                    reported_uid,
+                    hub_id,
+                )
+                .await;
+            }
+        }
         Some(NodeMessage::Error { code: Some(ErrorCode::InvalidToken), message, .. }) => {
             return Err(anyhow::Error::new(TokenRejected(message)));
         }
@@ -714,14 +816,14 @@ async fn hub_session(
                                 Some(value) => {
                                     match grants.grants.consume(
                                         &value,
-                                        Some(hub_name),
+                                        Some(effective_hub_uid.as_str()),
                                         target_port,
                                         &source_node,
                                         &node_key,
                                     ) {
                                         Ok(pending) => {
                                             if let Err(message) = policy.decide(
-                                                Some(hub_name),
+                                                Some(effective_hub_uid.as_str()),
                                                 &pending.source_node,
                                                 target_port,
                                                 &access.allowed_ports,
@@ -746,7 +848,7 @@ async fn hub_session(
                         } else if let Some(permit) = try_acquire_permit(&relay_limit) {
                             let tx = outbound_tx.clone();
                             let token = token.to_string();
-                            let node_id = node_id.to_string();
+                            let node_id = node_uid.to_string();
                             let allowed = access.allowed_ports.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
@@ -779,14 +881,14 @@ async fn hub_session(
                         let access =
                             current_access_policy(config_path.as_deref(), &policy, &allowed_ports);
                         let decision = access.policy.decide(
-                            Some(hub_name),
+                            Some(effective_hub_uid.as_str()),
                             &source_node,
                             target_port,
                             &access.allowed_ports,
                         );
                         let reply = match decision {
                             Ok(()) => match grants.grants.issue(
-                                Some(hub_name.to_string()),
+                                Some(effective_hub_uid.clone()),
                                 &source_node,
                                 &source_key_hash,
                                 target_port,
@@ -821,7 +923,7 @@ async fn hub_session(
                             current_access_policy(config_path.as_deref(), &policy, &allowed_ports);
                         let chrome_port = access.policy.chrome_port;
                         let decision = access.policy.decide(
-                            Some(hub_name),
+                            Some(effective_hub_uid.as_str()),
                             &source_node,
                             chrome_port,
                             &access.allowed_ports,

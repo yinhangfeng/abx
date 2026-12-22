@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// cookie sink 本地监听端口（只监听回环，由节点网络鉴权后转发访问）。
@@ -256,6 +257,8 @@ pub struct NodeConfig {
     pub role: Option<NodeRole>,
     /// 本节点 id（`abx node` / `abx hub` 未通过 CLI 指定时使用）。
     pub id: Option<String>,
+    /// 本节点不可变 uid（由密钥派生，与可修改的显示名 `id` 分离）。
+    pub uid: Option<String>,
     /// 本节点监听地址（同时用于直连与 node 控制协议）。
     pub listen: String,
     /// 注册给 hub 的直连地址（留空时 hub 使用连接来源 IP + listen 端口）。
@@ -283,6 +286,7 @@ impl Default for NodeConfig {
         Self {
             role: None,
             id: None,
+            uid: None,
             listen: DEFAULT_NODE_LISTEN.to_string(),
             advertise: None,
             network_token: String::new(),
@@ -304,16 +308,73 @@ fn default_cookie_node_id() -> String {
     "hub".to_string()
 }
 
+/// 由节点根密钥派生不可变 uid（与可修改的显示名分离）。
+///
+/// 旧配置缺少 `uid` 时也会回退到该派生值，因此无需额外迁移即可保持身份连续。
+#[must_use]
+pub fn node_uid_from_key(node_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"abx-node-uid-v1\0");
+    hasher.update(node_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(17);
+    out.push('u');
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// 校验节点 uid 格式（与 node id 使用相同字符集，但更短）。
+#[must_use]
+pub fn is_valid_node_uid(uid: &str) -> bool {
+    let trimmed = uid.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 /// 一个已配置的上游 hub（只描述连接关系；对端资源授权在 [`NodePeer`] 中独立配置）。
+///
+/// `uid` 是 hub 的稳定身份（由发现握手获取），`name` 是 hub 当前显示名的本地快照。
+/// `key_salt` 仅用于兼容旧配置：旧条目按本地名派生节点密钥，升级后保留原盐值避免重新审批。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeHub {
-    /// 本机内唯一名称（用于 CLI 选择 hub、生成服务名与独立派生密钥）。
+    /// hub 的不可变稳定 uid（新配置的规范主键）。
+    pub uid: String,
+    /// hub 当前显示名快照（可随 hub 改名更新）。
     pub name: String,
+    /// 旧配置兼容：派生 `node_key` 时使用的固定盐值（为空时使用 `uid` 或旧 `name`）。
+    pub key_salt: String,
     /// hub 地址（`host:port`）。
     pub address: String,
     /// 该 hub 审批后独立下发的网络 token。
     pub network_token: String,
+}
+
+impl NodeHub {
+    /// 规范主键：优先稳定 uid，旧配置回退到本地 name。
+    #[must_use]
+    pub fn canonical_id(&self) -> &str {
+        let uid = self.uid.trim();
+        if uid.is_empty() { self.name.trim() } else { uid }
+    }
+
+    /// 派生 `node_key` 使用的盐值（旧配置迁移时保留旧本地名）。
+    #[must_use]
+    pub fn key_salt(&self) -> &str {
+        let salt = self.key_salt.trim();
+        if salt.is_empty() { self.canonical_id() } else { salt }
+    }
+
+    /// 展示给用户的 hub 当前显示名。
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        let name = self.name.trim();
+        if name.is_empty() { self.canonical_id() } else { name }
+    }
 }
 
 /// 统一的对端配置：同一张表同时管理 cookie 出站授权与 Chrome 入站授权。
@@ -324,9 +385,12 @@ pub struct NodePeer {
     pub name: String,
     /// 经由哪个已配置 hub 路由到目标节点（也用于匹配该 hub 发来的入站请求）。
     pub hub: String,
-    /// 对端节点 id；`"hub"` 表示该 hub 自身。
+    /// 对端节点当前显示名；`"hub"` 表示该 hub 自身。
     #[serde(default = "default_cookie_node_id")]
     pub node_id: String,
+    /// 对端节点不可变稳定 uid（为空时兼容旧配置，使用 `node_id` 匹配）。
+    #[serde(default)]
+    pub node_uid: String,
     /// 是否启用该 peer 条目（同时作用于 `send_cookie` 与 `allow_chrome`）。
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -344,6 +408,7 @@ impl Default for NodePeer {
             name: String::new(),
             hub: String::new(),
             node_id: default_cookie_node_id(),
+            node_uid: String::new(),
             enabled: true,
             send_cookie: false,
             allow_chrome: false,
@@ -352,23 +417,87 @@ impl Default for NodePeer {
 }
 
 impl NodeConfig {
-    /// 按名称查找已配置 hub。
+    /// 本节点不可变 uid：优先显式配置，否则由根密钥确定性派生。
     #[must_use]
-    pub fn hub_by_name(&self, name: &str) -> Option<&NodeHub> {
-        self.hubs.iter().find(|hub| hub.name == name)
+    pub fn resolved_uid(&self) -> Option<String> {
+        if let Some(uid) = self.uid.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            return Some(uid.to_string());
+        }
+        if let Some(key) = self.node_key.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            return Some(node_uid_from_key(key));
+        }
+        self.id.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(ToOwned::to_owned)
     }
 
-    /// 按名称查找 peer。
+    /// 按 uid / 显示名 / 地址查找已配置 hub（旧配置名视为 canonical id）。
+    #[must_use]
+    pub fn hub_by_ref(&self, selector: &str) -> Option<&NodeHub> {
+        let selector = selector.trim();
+        self.hubs.iter().find(|hub| {
+            hub.canonical_id() == selector
+                || hub.name.trim() == selector
+                || hub.address.trim() == selector
+        })
+    }
+
+    /// 按 uid 或显示名查找 peer 对应的 hub 配置。
+    #[must_use]
+    pub fn hub_for_peer(&self, hub_ref: &str) -> Option<&NodeHub> {
+        let hub_ref = hub_ref.trim();
+        self.hubs.iter().find(|hub| hub.canonical_id() == hub_ref || hub.name.trim() == hub_ref)
+    }
+
+    /// 按名称（或 uid）查找 peer。
     #[must_use]
     pub fn peer_by_name(&self, name: &str) -> Option<&NodePeer> {
+        let name = name.trim();
         self.peers.iter().find(|peer| peer.name == name)
     }
 
-    /// 查找某个 hub 下的对端节点。
+    /// 查找某个 hub 下的对端节点（目标可用 uid 或旧显示名匹配）。
     #[must_use]
-    pub fn peer_by_target(&self, hub: &str, node_id: &str) -> Option<&NodePeer> {
-        self.peers.iter().find(|peer| peer.hub == hub && peer.node_id == node_id)
+    pub fn peer_by_target(&self, hub: &str, target: &str) -> Option<&NodePeer> {
+        self.peers.iter().find(|peer| {
+            peer.hub == hub
+                && (peer.node_uid == target || (peer.node_uid.is_empty() && peer.node_id == target))
+        })
     }
+
+    /// 规范化 peer 的 hub 引用：把可唯一解析的旧 hub 显示名替换成规范 uid，
+    /// 并为旧 `node_id = "hub"` 的 peer 补上 hub uid。
+    pub fn normalize_peer_links(&mut self) {
+        let hubs = &self.hubs;
+        for peer in &mut self.peers {
+            if let Some(hub) = hubs
+                .iter()
+                .find(|hub| hub.canonical_id() == peer.hub || hub.name.trim() == peer.hub)
+            {
+                let canonical = hub.canonical_id().to_string();
+                if peer.hub != canonical {
+                    peer.hub.clone_from(&canonical);
+                }
+                if peer.node_id == "hub"
+                    && peer.node_uid.trim().is_empty()
+                    && !hub.uid.trim().is_empty()
+                {
+                    peer.node_uid.clone_from(&hub.uid);
+                }
+            }
+        }
+    }
+}
+
+/// 取 peer 目标节点的稳定身份：优先 `node_uid`；`node_id = "hub"` 回退到该 hub 的 uid。
+#[must_use]
+pub fn peer_target_identity<'a>(peer: &'a NodePeer, hub_uid: &'a str) -> &'a str {
+    let uid = peer.node_uid.trim();
+    if !uid.is_empty() {
+        return uid;
+    }
+    if peer.node_id.trim() == "hub" {
+        return hub_uid;
+    }
+    peer.node_id.trim()
 }
 
 /// `[cookie]` 配置节。
@@ -394,12 +523,13 @@ impl Config {
     pub fn parse(toml_str: &str) -> Result<Self, ConfigError> {
         let mut value: toml::Value = toml::from_str(toml_str)?;
         let migrated = migrate_legacy_cookie_targets(&mut value);
-        let config: Self = if migrated {
+        let mut config: Self = if migrated {
             let text = toml::to_string(&value).map_err(|err| ConfigError::Toml(err.to_string()))?;
             toml::from_str(&text)?
         } else {
             toml::from_str(toml_str)?
         };
+        config.node.normalize_peer_links();
         let _ = config.domain_rules()?;
         Ok(config)
     }
