@@ -1353,6 +1353,26 @@ async fn native_cookie_sync_pushes_multiple_sources_through_node_network() {
 }
 
 #[tokio::test]
+async fn read_reply_diagnoses_incompatible_peers_without_accepting_their_replies() {
+    for (frame, reason) in [
+        (r#"{"type":"register_ok","node_id":"test"}"#, "缺少 req_id"),
+        (r#"{"version":1,"type":"pong","req_id":"test"}"#, "协议版本 1"),
+        (r#"{"version":99,"type":"other","node_key":"secret"}"#, "协议版本 99"),
+    ] {
+        let err = read_reply(&mut frame.as_bytes(), "test").await.unwrap_err().to_string();
+        for fragment in [reason, "升级", "重启", "hub", "node"] {
+            assert!(err.contains(fragment), "{err}");
+        }
+        assert!(!err.contains("secret"), "{err}");
+    }
+
+    let mut mismatch = br#"{"type":"pong","req_id":"wrong"}"#.as_slice();
+    assert!(read_reply(&mut mismatch, "test").await.unwrap_err().to_string().contains("不匹配"));
+    let mut matching = br#"{"type":"pong","req_id":"test"}"#.as_slice();
+    assert_eq!(read_reply(&mut matching, "test").await.unwrap(), Some(NodeMessage::Pong));
+}
+
+#[tokio::test]
 async fn hub_echoes_req_id_and_rejects_unknown_protocol_version() {
     let (addr, _hub) = start_hub("hub", "tok", vec![]).await;
     let mut stream = TcpStream::connect(addr).await.unwrap();

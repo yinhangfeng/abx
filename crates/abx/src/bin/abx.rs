@@ -54,7 +54,9 @@ enum HubAction {
 /// `abx node hub` 子命令：管理 node 连接的多个 hub（仅连接关系，资源授权在 peer 中配置）。
 #[derive(Debug, Subcommand)]
 enum NodeHubAction {
-    /// 添加一个上游 hub，并创建默认向该 hub 自身推送 cookie 的 peer 条目。
+    /// 添加一个上游 hub；默认不向该 hub 推送 cookie。
+    ///
+    /// 如需同步，在 source 上执行 `abx node peer set <peer> --send-cookie on`。
     Add {
         /// 本机内唯一的 hub 名称（用于 CLI 选择、服务名与派生密钥）。
         name: String,
@@ -796,10 +798,7 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
             let peer = abx_core::config::NodePeer {
                 name: peer_name.clone(),
                 hub: name.clone(),
-                node_id: "hub".to_string(),
-                enabled: true,
-                send_cookie: true,
-                allow_chrome: false,
+                ..abx_core::config::NodePeer::default()
             };
             let config_path = loaded.paths.config_path.clone();
             let apply = abx::config::update_node_config(&config_path, |node| {
@@ -812,7 +811,7 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
             }
             println!("已添加 hub `{name}` → {address}");
             println!(
-                "已创建默认 peer `{peer_name}`（向该 hub 自身推送 cookie: on；允许访问本机 Chrome: off）；可用 `abx node peer set {peer_name} --send-cookie on|off --allow-chrome on|off` 调整，或 `abx node peer add <name> {name}/<node_id>` 添加其他对端"
+                "已创建指向该 hub 的 peer `{peer_name}`（send_cookie=off，allow_chrome=off）。入网不会自动推送 cookie；如需向该 hub 同步，请在 source 上执行 `abx node peer set {peer_name} --send-cookie on`。"
             );
             if let Err(err) = apply_hub_config_change(&loaded, &sys) {
                 eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");

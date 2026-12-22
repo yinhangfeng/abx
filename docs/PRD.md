@@ -54,7 +54,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 ## 4. 用户与典型场景
 
-1. **单机远端开发机（如 n37）**：Mac 上 `abx init --as node` 自动成为 cookie source，再用 `abx node hub add <名称> <hub>` 连接 hub（默认同步给 hub 自身，也可用 `abx node peer add <名称> <hub>/<node-id> --send-cookie on` 同步给任意 sink 节点）；agent 在任意 worktree 里用 `abw --session <id> open <url>`，直接已登录。
+1. **单机远端开发机（如 n37）**：Mac 上 `abx init --as node` 自动成为 cookie source，再用 `abx node hub add <名称> <hub>` 连接 hub（入网不共享登录态；确认需要后用 `abx node peer set <peer> --send-cookie on` 授权向 hub 推送，也可用 `abx node peer add <名称> <hub>/<node-id> --send-cookie on` 同步给任意 sink 节点）；agent 在任意 worktree 里用 `abw --session <id> open <url>`，直接已登录。
 2. **多 worktree 并行 agent**：每个 worktree 用 `agent-browser session id --scope worktree` 得到独立 session id；互不干扰，各自有独立 Chrome。
 3. **干净环境/测试账号**：`abw --no-cookie-sync ...` 启动的 session 不带 Mac cookie，也不会被 watcher 注入。
 4. **用 Mac 上已登录的 Chrome**：Mac 作为 node 加入网络，其他节点 `abw --node mac-1 open <url>`（经节点网络转发到 9222，展开为 `--cdp <本地端口> --pin-tab`）。
@@ -164,7 +164,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 ### F7 cookie 同步经节点网络（abx 原生同步，原 `abx relay` 已移除）
 
 - hub / Linux node 默认 `cookie_sync = "sink"`：由 `abx hub` / `abx node` 自身在 `127.0.0.1:9998` 提供 sink 服务（不再由 agentcookie 监听），接收加密快照并写入 sidecar；`abx watch` 监听 sidecar 变化注入 managed session。
-- macOS node 默认 `cookie_sync = "source"`：任意两个节点之间都可以同步 cookie，同步关系统一由 **`[[node.peers]]`** 表表达（同时承载 cookie 出站与 Chrome 入站授权）：每条 peer 包含本机唯一名称、所属已配置 hub、目标 `node_id`（`hub` 表示 hub 自身）、`enabled`（默认 `true`）、`send_cookie`（本机是否向对端推送 cookie，默认 `false`）与 `allow_chrome`（是否允许对端连接本机 Chrome，默认 `false`）。`abx node hub add` 默认创建一个指向该 hub 自身、`send_cookie = true` 的 peer；`abx node peer list|add <name> <hub>/<node_id> [--send-cookie on|off] [--allow-chrome on|off]|set|on|off|remove` 管理；旧 `[[node.cookie_targets]]` 只在读取配置时自动迁移为 peers，旧 `abx node cookie` 命令已移除。
+- macOS node 默认 `cookie_sync = "source"`：任意两个节点之间都可以同步 cookie，同步关系统一由 **`[[node.peers]]`** 表表达（同时承载 cookie 出站与 Chrome 入站授权）：每条 peer 包含本机唯一名称、所属已配置 hub、目标 `node_id`（`hub` 表示 hub 自身）、`enabled`（默认 `true`）、`send_cookie`（本机是否向对端推送 cookie，默认 `false`）与 `allow_chrome`（是否允许对端连接本机 Chrome，默认 `false`）。`abx node hub add` 默认创建一个指向该 hub 自身、`send_cookie = false` 的 peer，已有 peer 的授权保持不变；`abx node peer list|add <name> <hub>/<node_id> [--send-cookie on|off] [--allow-chrome on|off]|set|on|off|remove` 管理；旧 `[[node.cookie_targets]]` 只在读取配置时自动迁移为 peers，旧 `abx node cookie` 命令已移除。
 - agentcookie 只作为 source 的本机读取器：`abx node` 内置 source worker 监听本机 Chrome Cookies DB mtime，变化时调用 `agentcookie export` 导出完整快照；对每个 `enabled && send_cookie` 的 peer，经节点网络隧道连接目标节点的 9998 端口，并以目标所属 hub 的 `network_token` 做应用层加密（SHA-256 密钥流 + HMAC-SHA256，token 派生 enc/mac 子密钥）与帧协议（4 字节长度 + JSON `CookieEnvelope`，上限 32 MiB）推送。不再生成 `source.yaml`/`sink.yaml`、不再派生/写入 `shared_secret`，也不再安装独立的 agentcookie-source/agentcookie-sink 服务。
 - sink 使用当前配置的 `node.network_token` 及各 `[[node.hubs]].network_token` 依次认证快照，因此支持同一 sink 同时连接多个不同 token 的 hub；**sink 不按来源节点做白名单**，是否推送由源节点 `send_cookie` 决定（安全边界在源节点出站），接收端对已批准节点的推送按 `source_id` 接收保存。认证通过后按 `source_id`（source 节点 `[node].id`）原子写入 `<home>/.agentcookie/sources/<source_id>/cookies-plain.db`（0600，目录 0700），完整快照替换该 source 的 sidecar（空快照可清空该 source 的 cookie）；首个成功推送的 source 原子写入 `<home>/.agentcookie/sources/default` 成为默认 source 且之后不变，其他 source 的快照也会保留。
 - 默认 source 的 sidecar/state 路径保持兼容（`~/.cache/abx/state.json`）；非默认 source 的 state 为 `~/.cache/abx/states/<source_id>.json`。`abw` / `abx sync` / `abx watch` / `abx inject` 支持指定 source：`abw --cookie-source <id>` / `ABX_COOKIE_SOURCE`，`abx sync|watch|inject --source <id>`；watcher 跳过注册表中 `cookieSource` 与当前 source 不一致的 session（reason `other-source`），非默认 source 的实时注入需单独运行 `abx watch --source <id>`。
@@ -191,7 +191,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 ### F10 诊断与状态
 
-- `abx doctor [--json]`：检查 agent-browser 解析路径与版本、agentcookie 二进制与版本（仅 `cookie_sync=source` 节点检查；sink/off 节点不产生该项告警）、sidecar 更新时间与条数、state 新鲜度、节点配置/服务、session 注册表、skill 安装状态。
+- `abx doctor [--json]`：核对 PATH 中的 `abw` 路径和版本与当前 abx 是否匹配，检查 agent-browser 解析路径与版本、agentcookie 二进制与版本（仅 `cookie_sync=source` 节点检查；sink/off 节点不产生该项告警）、sink 的 sidecar/state（区分等待首次快照和已有文件损坏；纯 source 不要求本地接收快照）、节点配置/服务、session 注册表、skill 安装状态。
 - `abx status [--json]`：人类可读的状态摘要（sidecar/state/活跃 managed session 数/最后注入时间、默认 cookie source 与全部 source 状态、node 的 id/listen/hubs/peers/hasNetworkToken/hasNodeKey/cookieSync/chromeAccess、skill）。
 
 ### F11 配置

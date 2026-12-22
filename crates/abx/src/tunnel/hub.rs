@@ -147,7 +147,7 @@ pub async fn run_hub(
         TcpListener::bind(listen).await.with_context(|| format!("监听 {listen} 失败"))?;
     let local = listener.local_addr().context("获取监听地址失败")?;
     let scope = format!("hub {hub_id}");
-    log(&scope, &format!("监听 {local}；允许转发端口 {allowed_ports:?}"));
+    super::log_listener_start(&scope, local, &allowed_ports);
     if !local.ip().is_loopback() {
         log(&scope, "提示：监听非回环地址；协议为明文 TCP，请仅在可信局域网 / WireGuard 使用");
     }

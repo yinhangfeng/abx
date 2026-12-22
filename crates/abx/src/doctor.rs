@@ -1,11 +1,17 @@
 //! `abx doctor`：逐项检查环境、文件、常驻服务与隧道状态（单项失败不 panic）。
 
+use std::ffi::OsStr;
+use std::path::Path;
+
 use abx_core::config::CookieSyncMode;
 use serde::Serialize;
 
-use crate::agent_browser::AgentBrowser;
+use crate::agent_browser::{AgentBrowser, is_executable_file};
 use crate::agentcookie::resolve_binary;
 use crate::config::LoadedConfig;
+use crate::cookie_sync::{
+    default_source_path, source_sidecar_path, sources_dir, validate_source_id,
+};
 use crate::inject::read_state_cookies;
 use crate::registry::RegistryStore;
 use crate::skill::{DEFAULT_SKILL_NAME, SKILL_MARKER, skill_file_path};
@@ -107,6 +113,43 @@ fn check_agent_browser(loaded: &LoadedConfig, report: &mut DoctorReport) {
     }
 }
 
+fn check_abw(path_env: Option<&OsStr>, sys: &dyn System, report: &mut DoctorReport) {
+    let version = env!("CARGO_PKG_VERSION");
+    let name = format!("abw{}", std::env::consts::EXE_SUFFIX);
+    let path = path_env.into_iter().flat_map(std::env::split_paths).find_map(|dir| {
+        let candidate = std::path::absolute(dir.join(&name)).ok()?;
+        is_executable_file(&candidate).then_some(candidate)
+    });
+    let Some(path) = path else {
+        report.push(
+            "abw",
+            CheckStatus::Warn,
+            format!("PATH 中未找到可执行的 abw（abx {version}）；请检查安装目录与 PATH"),
+        );
+        return;
+    };
+    let (status, message) = match path.to_str().map(|p| sys.run(p, &["--version"])) {
+        Some(Ok(out)) if out.success => match out.stdout.trim().strip_prefix("abw ") {
+            Some(v) if v == version => (CheckStatus::Ok, format!("abw {version}")),
+            Some(v)
+                if !v.is_empty()
+                    && v.len() <= 128
+                    && v.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b)) =>
+            {
+                (CheckStatus::Warn, format!("abw {v} 与 abx 版本不一致"))
+            }
+            _ => (CheckStatus::Warn, "无法识别 abw --version 输出".to_string()),
+        },
+        _ => (CheckStatus::Warn, "无法执行 abw --version".to_string()),
+    };
+    let hint = if status == CheckStatus::Warn {
+        "；请用 type -a abw 检查 PATH 顺序，优先使用与当前 abx 配套的 abw"
+    } else {
+        ""
+    };
+    report.push("abw", status, format!("{}：{message}（abx {version}）{hint}", path.display()));
+}
+
 fn check_agentcookie(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
     let get_env = |key: &str| std::env::var(key).ok();
     if let Some(binary) = resolve_binary(&loaded.paths, &get_env, sys) {
@@ -131,10 +174,8 @@ fn check_agentcookie(loaded: &LoadedConfig, sys: &dyn System, report: &mut Docto
     }
 }
 
-fn check_sidecar(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
-    let path = crate::cookie_sync::resolve_sidecar_path(loaded, None)
-        .unwrap_or_else(|_| loaded.sidecar_db().to_path_buf());
-    if !sys.exists(&path) {
+fn check_sidecar(path: &Path, sys: &dyn System, report: &mut DoctorReport) {
+    if !sys.exists(path) {
         report.push(
             "sidecar",
             CheckStatus::Warn,
@@ -142,15 +183,22 @@ fn check_sidecar(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorRep
         );
         return;
     }
-    let mtime = sys.modified(&path).map_or_else(|| "未知".to_string(), |t| t.to_string());
-    match read_sidecar(&path) {
+    let mtime = sys.modified(path).map_or_else(|| "未知".to_string(), |t| t.to_string());
+    match read_sidecar(path) {
         Ok(rows) => report.push(
             "sidecar",
             CheckStatus::Ok,
             format!("{} 行，mtime={mtime}（{}）", rows.len(), path.display()),
         ),
-        Err(err) => {
-            report.push("sidecar", CheckStatus::Warn, format!("读取失败：{err:#}（{mtime}）"));
+        Err(_) => {
+            report.push(
+                "sidecar",
+                CheckStatus::Fail,
+                format!(
+                    "无法读取 sidecar 数据库：{}（请检查 SQLite 格式、表结构与权限）",
+                    path.display()
+                ),
+            );
         }
     }
 }
@@ -172,10 +220,49 @@ fn check_state(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorRepor
             CheckStatus::Ok,
             format!("{} 条 cookie，mtime={mtime}（{}）", cookies.len(), path.display()),
         ),
-        Err(err) => {
-            report.push("state", CheckStatus::Fail, format!("解析失败：{err:#}（mtime={mtime}）"));
+        Err(_) => {
+            report.push(
+                "state",
+                CheckStatus::Fail,
+                format!("无法读取 state：{}（请检查 JSON 格式与权限）", path.display()),
+            );
         }
     }
+}
+
+fn check_sink_files(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
+    let home = &loaded.paths.home;
+    let marker = default_source_path(home);
+    match sys.read_to_string(&marker) {
+        Ok(Some(id)) if validate_source_id(id.trim()).is_ok() => {
+            check_sidecar(&source_sidecar_path(home, id.trim()), sys, report);
+        }
+        Ok(None) => {
+            let legacy = loaded.sidecar_db();
+            // 首次推送前不会有任何快照；已有 state、source 或显式 sidecar 路径时不能误报为等待。
+            let absent = |path: &Path| {
+                std::fs::symlink_metadata(path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            };
+            if absent(legacy)
+                && absent(loaded.state_path())
+                && absent(&marker)
+                && legacy == home.join(".agentcookie/cookies-plain.db")
+                && sys.list_dir(&sources_dir(home)).is_ok_and(|entries| entries.is_empty())
+            {
+                report.push("sidecar", CheckStatus::Ok, "正在等待 source 首次推送快照");
+                report.push("state", CheckStatus::Ok, "收到首次快照并同步后生成");
+                return;
+            }
+            check_sidecar(legacy, sys, report);
+        }
+        _ => report.push(
+            "sidecar",
+            CheckStatus::Fail,
+            format!("默认 source 标记无效或不可读：{}", marker.display()),
+        ),
+    }
+    check_state(loaded, sys, report);
 }
 
 fn check_registry(loaded: &LoadedConfig, report: &mut DoctorReport) {
@@ -410,12 +497,16 @@ pub fn run_doctor_with(
     let mut report = DoctorReport { checks: Vec::new() };
     check_config(loaded, load_error, sys, &mut report);
     check_agent_browser(loaded, &mut report);
-    // 仅 source 节点需要 agentcookie 读取本机 Chrome；sink/off 节点不应因缺少它产生告警。
-    if loaded.config.node.cookie_sync == CookieSyncMode::Source {
-        check_agentcookie(loaded, sys, &mut report);
+    check_abw(std::env::var_os("PATH").as_deref(), sys, &mut report);
+    match loaded.config.node.cookie_sync {
+        CookieSyncMode::Source => check_agentcookie(loaded, sys, &mut report),
+        CookieSyncMode::Sink => check_sink_files(loaded, sys, &mut report),
+        CookieSyncMode::Off => {
+            for name in ["sidecar", "state"] {
+                report.push(name, CheckStatus::Ok, "cookie 同步已关闭，不检查 sink 文件");
+            }
+        }
     }
-    check_sidecar(loaded, sys, &mut report);
-    check_state(loaded, sys, &mut report);
     check_registry(loaded, &mut report);
     if sys.is_macos() {
         check_macos_launch_agent(loaded, sys, &mut report);
@@ -487,7 +578,10 @@ mod tests {
 
     fn loaded(home: &Path) -> LoadedConfig {
         LoadedConfig {
-            config: Config::default(),
+            config: Config {
+                agent_browser_path: Some(home.join("no-browser")),
+                ..Config::default()
+            },
             paths: Paths::resolve(home, |_| None),
             rules: DomainRules::default(),
             max_cookies: 3000,
@@ -505,9 +599,17 @@ mod tests {
         };
         let report = run_doctor_with(&loaded, None, &sys);
         let names: Vec<&str> = report.checks.iter().map(|c| c.name.as_str()).collect();
-        for expected in
-            ["config", "agent-browser", "sidecar", "state", "registry", "service", "node", "skill"]
-        {
+        for expected in [
+            "config",
+            "abw",
+            "agent-browser",
+            "sidecar",
+            "state",
+            "registry",
+            "service",
+            "node",
+            "skill",
+        ] {
             assert!(names.contains(&expected), "missing {expected}: {names:?}");
         }
         // 默认 cookie_sync=off 不需要 agentcookie，不应出现该项检查。
@@ -541,6 +643,7 @@ mod tests {
         let mut source = loaded(home.path());
         source.config.node.cookie_sync = CookieSyncMode::Source;
         let report = run_doctor_with(&source, None, &sys);
+        assert!(!report.checks.iter().any(|c| matches!(c.name.as_str(), "sidecar" | "state")));
         let check = report
             .checks
             .iter()
@@ -549,6 +652,67 @@ mod tests {
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.detail.contains("source 节点"), "{}", check.detail);
         assert!(check.detail.contains("ABX_AGENTCOOKIE"), "{}", check.detail);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abw_checks_first_executable_on_path_not_sibling() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs =
+            [home.path().join("not-executable"), home.path().join("old"), home.path().join("new")];
+        let sys = crate::system::RealSystem;
+        let version = env!("CARGO_PKG_VERSION");
+        for (dir, v, mode) in
+            [(&dirs[0], "0.0.1", 0o644), (&dirs[1], "0.0.2", 0o755), (&dirs[2], version, 0o755)]
+        {
+            sys.write_file(
+                &dir.join("abw"),
+                &format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 7\necho 'abw {v}'\n"),
+                mode,
+            )
+            .unwrap();
+        }
+        let probe = |dirs: &[PathBuf]| {
+            let mut report = DoctorReport { checks: vec![] };
+            check_abw(Some(&std::env::join_paths(dirs).unwrap()), &sys, &mut report);
+            report.checks.remove(0)
+        };
+        let old = probe(&dirs);
+        assert_eq!(old.status, CheckStatus::Warn);
+        assert!(old.detail.contains(&dirs[1].join("abw").display().to_string()));
+        assert!(old.detail.contains("abw 0.0.2") && old.detail.contains(version));
+        assert_eq!(probe(&dirs[2..]).status, CheckStatus::Ok);
+        let missing = probe(&dirs[..1]);
+        assert_eq!(missing.status, CheckStatus::Warn);
+        assert!(missing.detail.contains("未找到"));
+        sys.write_file(&dirs[1].join("abw"), "#!/bin/sh\necho invalid\n", 0o755).unwrap();
+        assert_eq!(probe(&dirs).status, CheckStatus::Warn);
+    }
+
+    #[test]
+    fn sink_only_waits_before_first_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded(home.path());
+        let sys = crate::system::RealSystem;
+        let probe = || {
+            let mut report = DoctorReport { checks: vec![] };
+            check_sink_files(&loaded, &sys, &mut report);
+            report.checks
+        };
+        let waiting = probe();
+        assert_eq!(waiting.len(), 2);
+        assert!(waiting.iter().all(|c| c.status == CheckStatus::Ok && c.detail.contains("首次")));
+        let marker = default_source_path(home.path());
+        sys.write_file(&marker, "../invalid", 0o600).unwrap();
+        assert_eq!(probe()[0].status, CheckStatus::Fail);
+        sys.write_file(&marker, "source-a", 0o600).unwrap();
+        let missing = probe();
+        assert!(missing.iter().all(|c| c.status == CheckStatus::Warn));
+        let path = source_sidecar_path(home.path(), "source-a");
+        assert!(missing[0].detail.contains(&path.display().to_string()));
+        sys.write_file(&path, "not a database", 0o600).unwrap();
+        sys.write_file(loaded.state_path(), "not a state", 0o600).unwrap();
+        assert!(probe().iter().all(|c| c.status == CheckStatus::Fail));
     }
 
     #[test]

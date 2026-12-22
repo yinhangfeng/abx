@@ -35,6 +35,8 @@ pub use node::{NodeHubRuntime, run_node};
 
 /// 控制连接握手超时。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const UPGRADE_HINT: &str =
+    "请将 hub 和 node 两端的 abx 升级到同一版本，并重启两端正在运行的 hub/node 服务";
 /// 直连总超时（TCP connect + 握手读写）。
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(900);
 /// 中继等待目标节点加入的总超时。
@@ -114,20 +116,31 @@ where
             if line.trim().is_empty() {
                 return Ok(None);
             }
-            // 不回显原始行，避免把消息里可能携带的 token 写进错误信息/日志。
-            let envelope: NodeEnvelope = serde_json::from_str(&line)
-                .map_err(|err| anyhow!("解析节点协议消息失败: {err}"))?;
+            let envelope: NodeEnvelope = serde_json::from_str(&line).map_err(|err| {
+                // 未知版本的消息体可能已变更；仅检查版本用于诊断，不接受该帧。
+                #[derive(serde::Deserialize)]
+                struct Header {
+                    version: u64,
+                }
+                if let Ok(header) = serde_json::from_str::<Header>(&line)
+                    && header.version != u64::from(NODE_PROTOCOL_VERSION)
+                {
+                    return unsupported_version(header.version);
+                }
+                // serde 错误可能包含对端字段值；只报告位置，避免泄露凭据。
+                anyhow!("解析节点协议消息失败（行 {} 列 {}）", err.line(), err.column())
+            })?;
             if envelope.version != NODE_PROTOCOL_VERSION {
-                return Err(anyhow!(
-                    "不支持的节点协议版本 {}（当前支持 {}）",
-                    envelope.version,
-                    NODE_PROTOCOL_VERSION
-                ));
+                return Err(unsupported_version(u64::from(envelope.version)));
             }
             Ok(Some(envelope))
         }
         None => Ok(None),
     }
+}
+
+fn unsupported_version(version: u64) -> anyhow::Error {
+    anyhow!("不支持的节点协议版本 {version}（当前支持 {NODE_PROTOCOL_VERSION}）；{UPGRADE_HINT}")
 }
 
 async fn read_message<R>(reader: &mut R) -> Result<Option<NodeMessage>>
@@ -176,10 +189,8 @@ where
     };
     match envelope.req_id.as_deref() {
         Some(got) if got == expected_req_id => Ok(Some(envelope.message)),
-        Some(got) => {
-            Err(anyhow!("节点协议响应 req_id 不匹配：期望 `{expected_req_id}`，实际 `{got}`"))
-        }
-        None => Err(anyhow!("节点协议响应缺少 req_id（期望 `{expected_req_id}`）")),
+        Some(_) => Err(anyhow!("节点协议响应 req_id 不匹配，已拒绝该响应")),
+        None => Err(anyhow!("节点协议响应缺少 req_id，对端可能仍在运行旧版 abx；{UPGRADE_HINT}")),
     }
 }
 
@@ -455,6 +466,16 @@ impl GrantStore {
 pub(crate) fn log(scope: &str, message: &str) {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     eprintln!("[{scope} {secs}] {message}");
+}
+
+fn log_listener_start(scope: &str, local: SocketAddr, allowed_ports: &[u16]) {
+    let version = env!("CARGO_PKG_VERSION");
+    log(
+        scope,
+        &format!(
+            "abx {version}，节点协议 v{NODE_PROTOCOL_VERSION}；监听 {local}；允许转发端口 {allowed_ports:?}"
+        ),
+    );
 }
 
 fn try_acquire_permit(limit: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {

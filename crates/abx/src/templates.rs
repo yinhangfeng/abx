@@ -90,12 +90,13 @@ chrome_access = \"all\"\n\
 \n\
 # 统一的对端配置：send_cookie 控制本机是否向对端推送 cookie（出站），\n\
 # allow_chrome 控制是否允许对端连接本机 Chrome（入站，需 chrome_access = \"allowlist\"）。\n\
+# 新增 hub 默认不推送 cookie；如需同步，在 source 上执行 `abx node peer set <peer> --send-cookie on`。\n\
 # [[node.peers]]\n\
 # name = \"win11\"\n\
 # hub = \"win11\"\n\
 # node_id = \"hub\"\n\
 # enabled = true\n\
-# send_cookie = true\n\
+# send_cookie = false\n\
 # allow_chrome = false\n",
         listen = abx_core::config::DEFAULT_NODE_LISTEN,
     )

@@ -198,9 +198,9 @@ pub fn extension_section() -> &'static str {
   再单独连接一个或多个 hub：`abx node hub add <名称> <hub-host>:7940`。节点自动生成 `node_key` 并等待审批；
   在 hub 上执行 `abx hub pending` 查看申请，再执行 `abx hub approve <节点id>`，节点会自动拿到 token 上线
   （无需手工复制 token 或 shared_secret）。Linux node 默认 cookie sink（内置 9998 sink + `abx watch`），macOS node 默认 cookie source
-  （本机 `agentcookie export`，由 `abx node` 内置 worker 加密推送，不安装 agentcookie 服务）。添加 hub 时默认自动开启向该 hub 自身同步 cookie；
-  可用 `abx node cookie list|add|on|off|remove` 管理任意目标节点（`<hub>/<node_id>`），或用 `abx node hub cookie <名称> on|off`
-  开关该 hub 自身的默认同步目标。多个 source 推同一 sink 时首个成功推送者为默认，其他 source 用
+  （本机 `agentcookie export`，由 `abx node` 内置 worker 加密推送，不安装 agentcookie 服务）。添加 hub 默认仅入网，不同步登录态。
+  只有用户明确授权向指定目标共享登录态时，才在源节点用 `abx node peer list` 核对目标名称，
+  再执行 `abx node peer set <名称> --send-cookie on`。多个 source 推同一 sink 时首个成功推送者为默认，其他 source 用
   `abw --cookie-source <source-id>` / `ABX_COOKIE_SOURCE` 选择，`abx sync|watch|inject` 支持 `--source`。
 - 查看状态与排错：`abx hub nodes`、`abx status`、`abx doctor`（均支持 `--json`）。
 - 连接另一台机器的 Chrome：`abw --node <节点id[:port]> open https://example.com`，展开为本地转发 +
@@ -459,7 +459,7 @@ mod tests {
             "abx init --as hub",
             "abx init --as node",
             "abx node hub add",
-            "abx node cookie",
+            "abx node peer set <peer-name> --send-cookie on",
             "abx hub approve",
             "abw --node",
             "chrome://inspect/#remote-debugging",

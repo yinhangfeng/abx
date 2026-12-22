@@ -14,7 +14,7 @@
 ## 决策
 
 1. **统一 `[[node.peers]]`**：`NodePeer { name, hub, node_id = "hub", enabled = true, send_cookie = false, allow_chrome = false }`。
-   - `send_cookie` 是**出站** cookie 授权：`enabled && send_cookie` 的 peer 才会收到 source worker 的推送；默认 `false`，`abx node hub add` 创建的指向 hub 自身的默认 peer 为 `send_cookie = true`。
+   - `send_cookie` 是**出站** cookie 授权：`enabled && send_cookie` 的 peer 才会收到 source worker 的推送；默认 `false`，新 hub 的默认 peer 也保持 `false`。入网审批不代表同意共享登录态；仅在源节点显式授权后推送。此修订不更改已有 peer 的选择。
    - `allow_chrome` 是**入站** Chrome 授权：仅在目标节点 `chrome_access = "allowlist"` 时生效，要求 `enabled && allow_chrome` 且 `hub`/`node_id` 匹配来源。
    - 删除旧 `[[node.cookie_targets]]` 配置段与 `NodeCookieTarget` 类型；读取旧配置时在 `Config::parse` 中**内存迁移**为 `[[node.peers]]`（`send_cookie = true`）。**不保留旧 `abx node cookie` 命令**；统一使用 `abx node peer list|add|set|on|off|remove`。
 2. **Chrome 入站策略 `[node].chrome_access`**：`"all"`（默认；所有已批准节点均可访问本机允许转发端口）或 `"allowlist"`（仅命中的 peer）。cookie sink 端口 9998 不受 allowlist 限制（由源节点 `send_cookie` 控制）。`abx node chrome-access [all|allowlist]` 查看/设置，配置实时读取，修改后无需重启目标节点。

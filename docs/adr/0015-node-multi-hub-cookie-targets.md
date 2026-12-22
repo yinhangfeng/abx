@@ -1,6 +1,6 @@
 # 0015：node 本地初始化解耦、多 hub 连接与源节点主导的 cookie 目标
 
-- 状态：已接受（第 4 条中逐目标 `listen_port` 与独立 source 服务已由 [0016](0016-native-cookie-sync.md) 修订）
+- 状态：已接受；逐目标服务由 [0016](0016-native-cookie-sync.md) 替代。下文的旧 CLI 和自动发送默认值已由 [0018](0018-unified-node-peers-and-chrome-access.md) 修订：新 hub 需要显式授权才会收到 cookie。
 - 日期：2026-12-21
 - 相关：`docs/adr/0011-node-key-enrollment.md`、`docs/adr/0012-unified-node-network-cookie-remote.md`、`docs/adr/0013-derive-agentcookie-shared-secret.md`、`crates/abx-core/src/config.rs`、`crates/abx/src/init.rs`、`crates/abx/src/cookie_sync.rs`、`crates/abx/src/tunnel/node.rs`、`crates/abx/src/bin/abx.rs`
 

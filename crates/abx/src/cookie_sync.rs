@@ -813,27 +813,25 @@ fn collect_decrypt_tokens(config_path: Option<&Path>, fixed_tokens: &[String]) -
 // source 后台 worker
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct SourceCache {
+    last_export_mtime: Option<SystemTime>,
+    last_snapshot: Option<Vec<ExportedCookie>>,
+    last_snapshot_hash: String,
+    pushed: BTreeMap<String, String>,
+    retry_export: bool,
+}
+
 /// source 侧后台推送循环：轮询本机 Chrome DB 变化 → `agentcookie export` → 推送给启用的目标。
 ///
-/// 配置每次循环重新读取，因此 `abx node hub add` / `abx node cookie on|off` 或 token 审批后无需重启即可生效。
+/// 每轮重读配置，按当前 peer 出站授权与 hub 的审批状态选择目标。
 pub async fn run_source_worker(home: PathBuf, config_path: PathBuf) {
-    let mut last_export_mtime: Option<SystemTime> = None;
-    let mut last_snapshot: Option<Vec<ExportedCookie>> = None;
-    let mut last_snapshot_hash = String::new();
-    let mut pushed: BTreeMap<String, String> = BTreeMap::new();
+    let mut cache = SourceCache::default();
     let mut last_error_log: Option<Instant> = None;
-    let mut retry_export = true;
     loop {
-        if let Err(err) = source_worker_tick(
-            &home,
-            &config_path,
-            &mut last_export_mtime,
-            &mut last_snapshot,
-            &mut last_snapshot_hash,
-            &mut pushed,
-            &mut retry_export,
-        )
-        .await
+        if let Err(err) =
+            source_worker_tick(&home, &config_path, &mut cache, export_local_cookies, push_snapshot)
+                .await
         {
             let should_log =
                 last_error_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
@@ -846,23 +844,35 @@ pub async fn run_source_worker(home: PathBuf, config_path: PathBuf) {
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 async fn source_worker_tick(
     home: &Path,
     config_path: &Path,
-    last_export_mtime: &mut Option<SystemTime>,
-    last_snapshot: &mut Option<Vec<ExportedCookie>>,
-    last_snapshot_hash: &mut String,
-    pushed: &mut BTreeMap<String, String>,
-    retry_export: &mut bool,
+    cache: &mut SourceCache,
+    mut export: impl AsyncFnMut(&Path) -> Result<Vec<ExportedCookie>>,
+    mut push: impl AsyncFnMut(SocketAddr, &str, &str, &str, &[ExportedCookie]) -> Result<bool>,
 ) -> Result<()> {
     let text = std::fs::read_to_string(config_path)
         .with_context(|| format!("读取配置失败: {}", config_path.display()))?;
     let cfg = Config::parse(&text).map_err(|err| anyhow!("{err}"))?;
-    if cfg.node.cookie_sync != CookieSyncMode::Source {
-        pushed.clear();
+    let targets: Vec<_> = cfg
+        .node
+        .peers
+        .iter()
+        .filter(|peer| peer.enabled && peer.send_cookie)
+        .filter_map(|peer| {
+            let hub = cfg.node.hub_by_name(&peer.hub)?;
+            let token = hub.network_token.trim();
+            (!token.is_empty()).then_some((peer, hub, token))
+        })
+        .collect();
+    if cfg.node.cookie_sync != CookieSyncMode::Source || targets.is_empty() {
+        // 无已授权且已入网的目标时，不访问 Chrome，也不保留上次导出的快照。
+        *cache = SourceCache::default();
         return Ok(());
     }
+    let SourceCache { last_export_mtime, last_snapshot, last_snapshot_hash, pushed, retry_export } =
+        cache;
     let source_id = cfg
         .node
         .id
@@ -880,7 +890,7 @@ async fn source_worker_tick(
         if chrome_mtime.is_none() && last_snapshot.is_none() {
             return Err(anyhow!("未找到 Chrome Cookies 数据库: {}", chrome_db.display()));
         }
-        match export_local_cookies(home).await {
+        match export(home).await {
             Ok(cookies) => {
                 let json = serde_json::to_vec(&cookies).context("序列化导出 cookie 失败")?;
                 *last_snapshot_hash = hex_encode(&sha256_bytes(&[&json]));
@@ -901,14 +911,7 @@ async fn source_worker_tick(
         return Ok(());
     }
     let mut seen_targets = BTreeSet::new();
-    for target in cfg.node.peers.iter().filter(|peer| peer.enabled && peer.send_cookie) {
-        let Some(hub) = cfg.node.hub_by_name(&target.hub) else {
-            continue;
-        };
-        let token = hub.network_token.trim();
-        if token.is_empty() {
-            continue;
-        }
+    for (target, hub, token) in targets {
         let target_key = target.name.clone();
         let signature =
             format!("{}|{}|{}|{}", hub.address, token, target.node_id.trim(), last_snapshot_hash);
@@ -944,8 +947,7 @@ async fn source_worker_tick(
                 continue;
             }
         };
-        let result =
-            push_snapshot(hub_addr, token, target.node_id.trim(), source_id, cookies).await;
+        let result = push(hub_addr, token, target.node_id.trim(), source_id, cookies).await;
         match result {
             Ok(is_default) => {
                 crate::tunnel::log(
@@ -1075,6 +1077,57 @@ mod tests {
             http_only: true,
             same_site: Some("Lax".into()),
             expiration_date: Some(1_900_000_000.0),
+        }
+    }
+
+    #[tokio::test]
+    async fn source_tick_only_dispatches_to_opted_in_enabled_peers() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config.toml");
+        let db = home.path().join(DEFAULT_CHROME_DB_REL);
+        let mut cache = SourceCache::default();
+        // 前两轮没有 Chrome DB；后续仅用占位文件的 mtime，导出和网络均由 mock 替代。
+        for (enabled, send_cookie, token, expected_calls) in [
+            (true, false, "fixture", 0),
+            (true, true, "", 0),
+            (true, true, "fixture", 1),
+            (true, true, "fixture", 0), // 无变更时去重
+            (false, true, "fixture", 0),
+            (true, true, "fixture", 1), // 重新授权后即使 mtime 不变也要重新导出
+            (true, false, "fixture", 0),
+        ] {
+            let text = format!(
+                "[node]\nid = 'source'\ncookie_sync = 'source'\n\
+                 [[node.hubs]]\nname = 'lab'\naddress = '127.0.0.1:7940'\nnetwork_token = '{token}'\n\
+                 [[node.peers]]\nname = 'lab'\nhub = 'lab'\nenabled = {enabled}\nsend_cookie = {send_cookie}\n"
+            );
+            std::fs::write(&config, text).unwrap();
+            if expected_calls == 1 && !db.exists() {
+                std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+                std::fs::write(&db, []).unwrap();
+            }
+            let (mut exports, mut pushes) = (0, 0);
+            source_worker_tick(
+                home.path(),
+                &config,
+                &mut cache,
+                async |_| {
+                    exports += 1;
+                    Ok(vec![sample_cookie()])
+                },
+                async |_, _, target, source, cookies| {
+                    assert_eq!((target, source), ("hub", "source"));
+                    assert_eq!(cookies, &[sample_cookie()]);
+                    pushes += 1;
+                    Ok(false)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!((exports, pushes), (expected_calls, expected_calls));
+            if !enabled || !send_cookie || token.is_empty() {
+                assert!(cache.last_snapshot.is_none() && cache.pushed.is_empty());
+            }
         }
     }
 

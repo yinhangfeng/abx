@@ -47,12 +47,12 @@ abx init --as node
 # 可选覆盖：--id mac-1 --listen 0.0.0.0:7940 --advertise 10.66.0.1:7940
 # cookie 同步默认按平台自动选择：macOS node = source，Linux node = sink（可用 --cookie-sync source|sink|off 覆盖）
 
-# 3) 单独连接 hub（可重复执行连接多个 hub）；默认同时开启向该 hub 自身同步 cookie
+# 3) 单独连接 hub（可重复执行连接多个 hub）；只建立节点连接，不授予出站 cookie 权限
 abx node hub add win11 10.66.0.5:7940
 abx node hub list
-abx node peer list     # 查看对端授权（默认已有 win11 -> hub 自身的 peer，send_cookie=on、allow_chrome=off）
+abx node peer list     # 查看对端授权（默认已有 win11 -> hub 自身的 peer，send_cookie=off、allow_chrome=off）
 # 可选：abx node peer add n37 win11/n37 --send-cookie on   # 经 win11 向 n37 推送 cookie
-# 可选：abx node peer set win11 --send-cookie off          # 关闭向某对端推送 cookie
+# 可选：abx node peer set win11 --send-cookie off          # 停止后续推送；不撤回已发送的快照
 
 # 4) 在 hub 机器上查看并批准新节点；批准后节点自动获取网络 token 并上线
 abx hub pending
@@ -72,7 +72,7 @@ abw --node win11/mac-1 open https://example.com   # 连接多个 hub 时用 <hub
 
 - 配置在 `~/.config/abx/config.toml` 的 `[node]`：`id` / `listen` / `advertise` / `node_key` / `network_token`（hub 角色自身 token）/ `cookie_sync` / `chrome_access`（`all|allowlist`，默认 `all`）/ `allowed_ports`，多个 `[[node.hubs]]`（`name` / `address` / `network_token`）以及统一的对端表 `[[node.peers]]`（`name` / `hub` / `node_id` / `enabled` / `send_cookie` / `allow_chrome`）；旧 `[[node.cookie_targets]]` 配置在读取时自动迁移为 `[[node.peers]]`（`send_cookie = true`），旧 `abx node cookie` 命令已移除。`abx init --as hub|node` 会写入并安装常驻服务（macOS LaunchAgent，Linux systemd user unit：`abx-hub.service` / `abx-node.service`；sink 额外安装 `abx-watch.service` / `com.yinhangfeng.abx-watch`）。
 - **免 token 审批入网**：`abx init --as node` 在本地用 CSPRNG 生成 `node_key`（不打印、不回显），node 启动后自动向 hub 发送 `Enroll` 申请；hub 把申请记入 `~/.local/share/abx/hub-nodes.json`（0600，仅保存密钥 SHA-256 摘要）并保持 `pending`。在 hub 执行 `abx hub approve <节点id>` 后，节点下次重试自动拿到网络 token 并原子写回对应 `[[node.hubs]].network_token`，随后正常上线（每个 hub 使用从 `node_key` 独立派生的申请密钥与独立 token）。hub 首次初始化自动生成 32 字节随机网络 token（只保存在 0600 配置，不打印）；未登记/未批准的节点即使拿到共享 token 也不能注册。`abx hub revoke <节点id>` 会吊销节点（拒绝重新入网/注册，在线连接 5 秒内断开）并轮换共享 token，其他已批准节点会自动用 `node_key` 重新获取新 token。
-- **cookie 同步统一到节点网络（abx 原生加密传输）**：hub 与 Linux node 默认 `cookie_sync = "sink"`，由 `abx hub` / `abx node` 自身在 `127.0.0.1:9998` 提供 sink 服务并安装 `abx watch`；macOS node 默认 `cookie_sync = "source"`，`abx init` 仅确保本机 agentcookie 二进制与 `~/.config/agentcookie/blocklist.yaml`，不生成任何 agentcookie source/sink 配置或服务。同步关系统一由 `[[node.peers]]` 表达：每条 peer 有唯一名称、所属 hub、目标 `node_id`（`hub` 表示 hub 自身）、`enabled`、`send_cookie`（本机是否向该对端推送 cookie）与 `allow_chrome`（是否允许该对端连接本机 Chrome）。`abx node hub add` 同时创建一个指向 hub 自身、`send_cookie = true` 的默认 peer；用 `abx node peer list|add|set|on|off|remove` 管理。source 的 `abx node` 常驻进程会监听本机 Chrome Cookies DB mtime，变化时调用 `agentcookie export` 导出完整快照，对每个 `enabled && send_cookie` 的对端经节点网络隧道推送到目标节点 9998 端口（先按 hub 节点网络 token 做 SHA-256 密钥流加密与 HMAC-SHA256 认证；sink 依次用自身 `network_token` 和各 `[[node.hubs]].network_token` 校验，因此同一 sink 可接受来自多个不同 token hub 的 source）。**cookie sink 不按来源节点做白名单**：是否泄漏 cookie 由源节点的 `send_cookie` 决定，接收端对来自已批准节点的推送一律接收并按 source_id 保存。sink 按 source_id（source 的 `[node].id`）原子写入 `<home>/.agentcookie/sources/<source_id>/cookies-plain.db`（0600）；首个成功推送的 source 原子记录为 `<home>/.agentcookie/sources/default` 且之后不变，其他 source 的快照同样保留。sink 的 9998 端口会自动加入允许转发列表，不需要手工 `--sink-url`、relay 或开放公网端口。切换 `hub↔node`、`source↔sink` 或 `cookie_sync=off` 时会清理不再需要的 abx 托管旧服务（包括历史 agentcookie-source/agentcookie-sink/旧 watch），不动非托管文件。注意：若不同 hub 下两个 source 使用相同 `[node].id`，sink 侧会共用同一个 source 目录，建议全网节点 id 唯一。
+- **cookie 同步统一到节点网络（abx 原生加密传输）**：hub 与 Linux node 默认 `cookie_sync = "sink"`，由 `abx hub` / `abx node` 自身在 `127.0.0.1:9998` 提供 sink 服务并安装 `abx watch`；macOS node 默认 `cookie_sync = "source"`，`abx init` 仅确保本机 agentcookie 二进制与 `~/.config/agentcookie/blocklist.yaml`，不生成任何 agentcookie source/sink 配置或服务。同步关系统一由 `[[node.peers]]` 表达：每条 peer 有唯一名称、所属 hub、目标 `node_id`（`hub` 表示 hub 自身）、`enabled`、`send_cookie`（本机是否向该对端推送 cookie）与 `allow_chrome`（是否允许该对端连接本机 Chrome）。`abx node hub add` 创建指向 hub 自身的 peer，但不授权推送 cookie；已有 peer 的授权在升级时保持不变；用 `abx node peer list|add|set|on|off|remove` 管理。source 的 `abx node` 常驻进程会监听本机 Chrome Cookies DB mtime，变化时调用 `agentcookie export` 导出完整快照，对每个 `enabled && send_cookie` 的对端经节点网络隧道推送到目标节点 9998 端口（先按 hub 节点网络 token 做 SHA-256 密钥流加密与 HMAC-SHA256 认证；sink 依次用自身 `network_token` 和各 `[[node.hubs]].network_token` 校验，因此同一 sink 可接受来自多个不同 token hub 的 source）。**cookie sink 不按来源节点做白名单**：是否泄漏 cookie 由源节点的 `send_cookie` 决定，接收端对来自已批准节点的推送一律接收并按 source_id 保存。sink 按 source_id（source 的 `[node].id`）原子写入 `<home>/.agentcookie/sources/<source_id>/cookies-plain.db`（0600）；首个成功推送的 source 原子记录为 `<home>/.agentcookie/sources/default` 且之后不变，其他 source 的快照同样保留。sink 的 9998 端口会自动加入允许转发列表，不需要手工 `--sink-url`、relay 或开放公网端口。切换 `hub↔node`、`source↔sink` 或 `cookie_sync=off` 时会清理不再需要的 abx 托管旧服务（包括历史 agentcookie-source/agentcookie-sink/旧 watch），不动非托管文件。注意：若不同 hub 下两个 source 使用相同 `[node].id`，sink 侧会共用同一个 source 目录，建议全网节点 id 唯一。
 - hub、node 的常驻命令分别是 `abx hub`、`abx node`；node 可同时连接多个 hub。`--node` / `abw --node` 在只配置一个 hub 时可省略 hub，多 hub 时用 `<hub>/<node_id>`（或 `abx connect --hub <名称|地址> --node <id>`）选择经哪个已配置 hub 路由。
 - 默认值：`--id` 缺省取配置 `[node].id`，再缺省取净化后的主机名；**hub 默认监听 `0.0.0.0:7940`**，**node 默认监听 `127.0.0.1:7940`**（只回环；跨机直连需显式 `--listen 0.0.0.0:7940` 或 `[node].listen`，即使只监听回环仍可通过 hub 中继访问 node）。`--advertise` 可省略，节点注册时缺省由 hub 使用来源 IP + 监听端口推断；监听非回环地址时启动日志会给出明文协议提醒。
 - 直连：连接方先向 hub 查询目标节点公告地址，尝试直接连接目标节点的监听端口（900ms 超时），失败则改为 hub 中继；hub 自身作为目标时同样适用（cookie 目标的 `node_id = "hub"` 即指向 hub 自身）。hub 会校验节点注册时自报的 `advertise` 必须是合法 `host:port`。
@@ -155,7 +155,8 @@ abx node hub add win11 10.66.0.5:7940
 ```bash
 abx init --as node
 abx node hub add win11 10.66.0.5:7940
-# 默认 cookie_sync=source，且 hub add 默认创建一个指向 hub 自身、send_cookie=on 的 peer
+# 到此只申请入网。仅在确认要向 win11 共享本机 Chrome 登录态时才执行下一行：
+# abx node peer set win11 --send-cookie on
 # 仅安装 LaunchAgent com.yinhangfeng.abx-node：abx node 内置 source worker 在 Chrome cookie 变化时
 # 调用本机 agentcookie export，并将加密快照经节点网络推给目标节点的 9998 端口
 # 同步给其他节点：abx node peer add n37 win11/n37 --send-cookie on；关闭某个对端：abx node peer set <名称> --send-cookie off
@@ -292,13 +293,16 @@ chrome_access = "all"
 # hub = "win11"        # 经由哪个已配置 hub 路由
 # node_id = "hub"      # 目标节点 id；"hub" 表示 hub 自身
 # enabled = true       # 停用后 send_cookie 与 allow_chrome 同时失效
-# send_cookie = true   # 默认 false（hub add 创建的默认 peer 为 true）
+# send_cookie = false  # 仅向经确认的目标显式开启
 # allow_chrome = false # 默认 false
 ```
 
 常用环境变量：`ABX_CONFIG`、`ABX_STATE_PATH`、`ABX_SIDECAR_DB`、`ABX_AGENT_BROWSER`、`ABX_AGENTCOOKIE`、`ABX_AGENTCOOKIE_MIRROR`、`ABX_AGENTCOOKIE_ASSET`、`ABX_REMOTE_PORT`、`ABX_WATCH_INTERVAL_MS`、`ABX_NO_COOKIE_SYNC`、`ABX_COOKIE_SOURCE`（等价 `abw --cookie-source`）、`ABX_NODE_ID`、`ABX_NODE_LISTEN`、`ABX_NODE_ADVERTISE`、`AGENT_BROWSER_SESSION`。节点网络 token / `node_key` 不再提供手工环境变量覆盖。
 
 ## 排错
+
+- 升级后先执行 `abx doctor` 核对 PATH 实际选中的 `abw` 及版本。若命中旧副本，优先调整 PATH；不要直接覆盖来源不明的程序。
+- 节点已批准却报协议版本不兼容或响应缺少 `req_id`：比较两台机器上已安装的 CLI 版本与 hub/node **启动日志**中的版本。升级不会替换内存中的进程；确认维护窗口后重启仍运行旧版本的服务（例如 Linux hub：`systemctl --user restart abx-hub.service`），再查 `abx node hub list`，不用重复审批。
 
 - `abx doctor` 显示 `service` warn：容器/WSL 可能没有 systemd user bus，可手动执行提示里的 `systemctl --user daemon-reload` 与 `systemctl --user enable --now <unit>`；systemd 单元内 `PATH` 使用通用默认值，若 `agent-browser` 装在 nvm 等自定义目录，请修改单元里的 `Environment=PATH=...`（或设置 `ABX_AGENT_BROWSER`）。
 - `abx agentcookie` 退出 127：未找到托管二进制；source 节点运行 `abx init` 下载，或设置 `ABX_AGENTCOOKIE`（sink 节点不需要 agentcookie）。

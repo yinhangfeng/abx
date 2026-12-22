@@ -806,6 +806,10 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
         .output()
         .unwrap();
     assert!(add_hub.status.success(), "stderr: {}", String::from_utf8_lossy(&add_hub.stderr));
+    assert!(
+        String::from_utf8_lossy(&add_hub.stdout)
+            .contains("abx node peer set win11 --send-cookie on")
+    );
     let list = abx(home.path()).args(["node", "hub", "list", "--json"]).output().unwrap();
     assert!(list.status.success());
     let json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
@@ -815,7 +819,7 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert_eq!(json["data"]["hubs"][0]["hasToken"], false);
     assert!(json["data"]["hubs"][0].get("cookieSync").is_none());
 
-    // hub add 默认创建一个指向 hub 自身的 peer（send_cookie=on, allow_chrome=off）。
+    // 入网和 cookie 出站授权是两步；默认 peer 已启用，但不发送 cookie。
     let peer_list = abx(home.path()).args(["node", "peer", "list", "--json"]).output().unwrap();
     assert!(peer_list.status.success(), "{}", String::from_utf8_lossy(&peer_list.stderr));
     let peer_json: serde_json::Value = serde_json::from_slice(&peer_list.stdout).unwrap();
@@ -825,8 +829,15 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert_eq!(peer_json["data"]["peers"][0]["hub"], "win11");
     assert_eq!(peer_json["data"]["peers"][0]["nodeId"], "hub");
     assert_eq!(peer_json["data"]["peers"][0]["enabled"], true);
-    assert_eq!(peer_json["data"]["peers"][0]["sendCookie"], true);
+    assert_eq!(peer_json["data"]["peers"][0]["sendCookie"], false);
     assert_eq!(peer_json["data"]["peers"][0]["allowChrome"], false);
+
+    let opt_in = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "peer", "set", "win11", "--send-cookie", "on"])
+        .output()
+        .unwrap();
+    assert!(opt_in.status.success(), "{}", String::from_utf8_lossy(&opt_in.stderr));
 
     let add_peer = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
@@ -953,6 +964,9 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert_eq!(listed_after_second_hub_json["data"]["peers"].as_array().unwrap().len(), 2);
     assert_eq!(listed_after_second_hub_json["data"]["peers"][1]["hub"], "lan");
     assert_eq!(listed_after_second_hub_json["data"]["peers"][1]["enabled"], true);
+    assert_eq!(listed_after_second_hub_json["data"]["peers"][1]["sendCookie"], false);
+    assert_eq!(listed_after_second_hub_json["data"]["peers"][0]["sendCookie"], true);
+    assert_eq!(listed_after_second_hub_json["data"]["peers"][0]["allowChrome"], false);
 
     // 移除 hub 时级联清理经由它的 peer。
     let remove_second_hub = abx(home.path())

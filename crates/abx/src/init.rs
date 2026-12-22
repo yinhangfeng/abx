@@ -354,7 +354,7 @@ fn init_node_network(
                 .count();
             if enabled == 0 {
                 summary.action(
-                    "cookie 同步: source（尚未启用任何发送目标；执行 abx node peer add ... --send-cookie 后由 abx node 守护进程自动推送）",
+                    "cookie 同步: source（尚未启用任何发送目标；先用 abx node peer list 确认目标 hub 的 peer 名称，再执行 abx node peer set <peer 名称> --send-cookie on 显式授权；对其他节点使用 abx node peer add <名称> <hub>/<node-id> --send-cookie on）",
                 );
             } else {
                 summary.action(format!(
@@ -1181,23 +1181,49 @@ fn ensure_abw_installed(
     dry_run: bool,
     summary: &mut InitSummary,
 ) -> Result<()> {
-    let target = home.join(".local/bin/abw");
-    if sys.exists(&target) {
-        summary.action(format!("abw 已存在: {}", target.display()));
-        return Ok(());
-    }
     let exe = sys.current_exe()?;
     let sibling = exe.with_file_name(if cfg!(windows) { "abw.exe" } else { "abw" });
-    if !sys.exists(&sibling) {
+    install_abw_link(&sibling, &home.join(".local/bin/abw"), sys, dry_run, summary)
+}
+
+fn install_abw_link(
+    sibling: &Path,
+    target: &Path,
+    sys: &dyn System,
+    dry_run: bool,
+    summary: &mut InitSummary,
+) -> Result<()> {
+    let conflict_hint = || {
+        format!(
+            "保留已有的 {}（可能是旧副本或其他安装的链接），未覆盖。用 type -a abw 检查 PATH；如需使用与当前 abx 配套的 {}，请调整 PATH，或确认归属、备份并移开旧入口后按原角色重跑 abx init。",
+            target.display(),
+            sibling.display()
+        )
+    };
+    let link = sys.read_link(target)?;
+    if sibling != target
+        && link.as_deref() != Some(sibling)
+        && (link.is_some() || sys.exists(target))
+    {
+        summary.warn(conflict_hint());
+        return Ok(());
+    }
+    if !sys.exists(sibling) {
         summary.warn(format!(
-            "未在同目录找到 abw（{}），跳过安装；请通过 npm 安装 abx-cli 或手动把 abw 放到 ~/.local/bin",
+            "未在同目录找到 abw（{}），跳过安装；请从安装当前 abx 的渠道重新安装完整的 abx/abw 配套版本。",
             sibling.display()
         ));
         return Ok(());
     }
-    summary.action(format!("安装 abw: {} → {}", sibling.display(), target.display()));
-    if !dry_run {
-        sys.copy_file(&sibling, &target, 0o755)?;
+    if sibling == target {
+        summary.action(format!("abw 已位于 abx 同目录，无需安装链接: {}", target.display()));
+    } else if link.as_deref() == Some(sibling) {
+        summary.action(format!("abw 已使用当前安装目录的版本: {}", sibling.display()));
+    } else if dry_run || sys.symlink_if_absent(sibling, target)? {
+        summary.action(format!("安装 abw 链接: {} → {}", target.display(), sibling.display()));
+    } else {
+        // 预检后路径被其他安装占用：symlink 本身不会替换它。
+        summary.warn(conflict_hint());
     }
     Ok(())
 }
@@ -1420,6 +1446,7 @@ mod tests {
     #[derive(Default)]
     struct FakeSys {
         files: RefCell<BTreeMap<PathBuf, String>>,
+        links: RefCell<BTreeMap<PathBuf, PathBuf>>,
         dirs: RefCell<BTreeMap<PathBuf, Vec<String>>>,
         created_dirs: RefCell<Vec<PathBuf>>,
         commands: RefCell<Vec<String>>,
@@ -1448,6 +1475,16 @@ mod tests {
     }
 
     impl System for FakeSys {
+        fn symlink_if_absent(&self, src: &Path, dst: &Path) -> Result<bool> {
+            if self.exists(dst) || self.links.borrow().contains_key(dst) {
+                return Ok(false);
+            }
+            self.links.borrow_mut().insert(dst.to_owned(), src.to_owned());
+            Ok(true)
+        }
+        fn read_link(&self, path: &Path) -> Result<Option<PathBuf>> {
+            Ok(self.links.borrow().get(path).cloned())
+        }
         fn read_to_string(&self, path: &Path) -> Result<Option<String>> {
             Ok(self.get(path))
         }
@@ -1536,6 +1573,55 @@ mod tests {
 
     fn seed_abw(sys: &FakeSys) {
         sys.seed(Path::new("/fake/bin/abw"), "binary");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_abw_link_tracks_package_upgrades_without_reinit() {
+        let home = tempfile::tempdir().unwrap();
+        let sibling = home.path().join("packaged-abw");
+        let target = home.path().join(".local/bin/abw");
+        let sys = crate::system::RealSystem;
+        std::fs::write(&sibling, b"v1").unwrap();
+        let mut summary = InitSummary::default();
+        install_abw_link(&sibling, &target, &sys, true, &mut summary).unwrap();
+        assert!(!home.path().join(".local").exists());
+        install_abw_link(&sibling, &target, &sys, false, &mut summary).unwrap();
+        assert_eq!(std::fs::read_link(&target).unwrap(), sibling);
+        let upgrade = home.path().join("new-abw");
+        std::fs::write(&upgrade, b"v2").unwrap();
+        std::fs::rename(upgrade, &sibling).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"v2");
+        install_abw_link(&sibling, &target, &sys, false, &mut summary).unwrap();
+        assert_eq!(summary.warnings, [] as [String; 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abw_install_preserves_unknown_files_and_links_even_if_dangling() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let sibling = home.path().join("packaged-abw");
+        let user_file = home.path().join("user-abw");
+        let linked = home.path().join("linked-abw");
+        let dangling = home.path().join("dangling-abw");
+        let missing = home.path().join("missing");
+        let sys = crate::system::RealSystem;
+        std::fs::write(&sibling, b"v2").unwrap();
+        std::fs::write(&user_file, b"user copy").unwrap();
+        symlink(&user_file, &linked).unwrap();
+        symlink(&missing, &dangling).unwrap();
+        for path in [&user_file, &linked, &dangling] {
+            let mut summary = InitSummary::default();
+            install_abw_link(&sibling, path, &sys, false, &mut summary).unwrap();
+            assert!(summary.warnings.iter().any(|w| w.contains("type -a abw")));
+            // 并发占位（预检之后才出现的文件/链接）同样不可覆盖。
+            assert!(!sys.symlink_if_absent(&sibling, path).unwrap());
+        }
+        assert_eq!(std::fs::read_link(linked).unwrap(), user_file);
+        assert_eq!(std::fs::read_link(dangling).unwrap(), missing);
+        assert_eq!(std::fs::read(user_file).unwrap(), b"user copy");
+        assert!(!missing.exists());
     }
 
     fn node_opts() -> InitOptions {
