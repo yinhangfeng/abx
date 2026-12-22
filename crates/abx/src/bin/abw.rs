@@ -163,7 +163,7 @@ fn main() -> ExitCode {
             Ok(()) => {}
             Err(err) => {
                 eprintln!("abw: {err}");
-                return ExitCode::from(1);
+                return ExitCode::from(2);
             }
         }
     }
@@ -509,7 +509,7 @@ fn run_list_nodes(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
     };
     if selected.is_empty() {
         eprintln!("abw: 尚未配置 hub（先执行 `abx node hub add <name> <host:port>` 并完成审批）");
-        return ExitCode::from(1);
+        return ExitCode::from(2);
     }
     let source_node = loaded
         .config
@@ -529,7 +529,7 @@ fn run_list_nodes(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
         .map(str::to_string);
     let (Some(source_node), Some(root_key)) = (source_node, root_key) else {
         eprintln!("abw: 配置缺少 [node].id 或 [node].node_key；请先执行 `abx init`");
-        return ExitCode::from(1);
+        return ExitCode::from(2);
     };
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
@@ -587,6 +587,13 @@ fn run_list_nodes(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
             })),
         }
     }
+    entries.sort_by(|a, b| {
+        (a["hub"].as_str().unwrap_or_default(), a["nodeId"].as_str().unwrap_or_default())
+            .cmp(&(b["hub"].as_str().unwrap_or_default(), b["nodeId"].as_str().unwrap_or_default()))
+    });
+    errors.sort_by(|a, b| {
+        a["hub"].as_str().unwrap_or_default().cmp(b["hub"].as_str().unwrap_or_default())
+    });
     let ok = any_ok && errors.is_empty();
     if parsed.list_json {
         let envelope = serde_json::json!({

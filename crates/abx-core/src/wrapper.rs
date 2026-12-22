@@ -49,7 +49,7 @@ pub enum WrapperError {
     #[error("无效的 --cookie-source 取值 `{0}`（需要 source id，仅允许字母、数字、-、_、.）")]
     InvalidCookieSource(String),
     /// `--hub` 的取值非法（仅用于查询模式）。
-    #[error("无效的 --hub 取值 `{0}`（需要已配置的 hub 名称）")]
+    #[error("无效的 --hub 取值 `{0}`（需要已配置的 hub 名称或地址）")]
     InvalidHub(String),
     /// 查询选项冲突。
     #[error("--list-nodes 与 --list-cookie-sources 不能同时使用")]
@@ -83,7 +83,7 @@ impl NodeSpec {
                 if hub.is_empty()
                     || rest.is_empty()
                     || rest.contains('/')
-                    || !is_valid_hub_name(hub)
+                    || !is_valid_hub_selector(hub)
                 {
                     return Err(WrapperError::InvalidNode(raw.to_string()));
                 }
@@ -105,7 +105,7 @@ impl NodeSpec {
                     .ok_or_else(|| WrapperError::InvalidNode(raw.to_string()))?;
                 (id, Some(port))
             }
-            None => (trimmed, None),
+            None => (rest, None),
         };
         if !is_valid_node_id(id) {
             return Err(WrapperError::InvalidNode(raw.to_string()));
@@ -132,6 +132,10 @@ fn is_valid_hub_name(name: &str) -> bool {
         && name.len() <= 64
         && !name.starts_with('-')
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_valid_hub_selector(value: &str) -> bool {
+    is_valid_hub_name(value) || (value.contains(':') && HostPort::parse(value).is_ok())
 }
 
 /// `--remote` 的取值。
@@ -303,7 +307,7 @@ fn consume_query_flag(
         let Some(next) = argv.get(*index + 1) else {
             return Err(WrapperError::InvalidHub(String::new()));
         };
-        if !is_valid_hub_name(next) {
+        if !is_valid_hub_selector(next) {
             return Err(WrapperError::InvalidHub(next.clone()));
         }
         parsed.list_hub = Some(next.clone());
@@ -311,7 +315,7 @@ fn consume_query_flag(
         return Ok(true);
     }
     if let Some(value) = arg.strip_prefix("--hub=") {
-        if !is_valid_hub_name(value) {
+        if !is_valid_hub_selector(value) {
             return Err(WrapperError::InvalidHub(value.to_string()));
         }
         parsed.list_hub = Some(value.to_string());
@@ -879,7 +883,7 @@ mod tests {
         assert!(NodeSpec::parse("bad hub/mac-1").is_err());
         assert!(NodeSpec::parse("win11/").is_err());
         // 畸形取值：非数字端口、多冒号、尾随冒号、选项样式 id/等号写法
-        for bad in ["mac-1:abc", "mac-1:9333:9334", "mac-1:", "a b", "-h", "node/x", "节点"] {
+        for bad in ["mac-1:abc", "mac-1:9333:9334", "mac-1:", "a b", "-h", "node/x/y", "节点"] {
             assert!(NodeSpec::parse(bad).is_err(), "应拒绝 `{bad}`");
         }
         assert!(parse_args(&args(&["--node=-h", "open"])).is_err());
@@ -934,6 +938,20 @@ mod tests {
         assert!(parse_args(&args(&["--list-nodes", "--list-cookie-sources"])).is_err());
         assert!(parse_args(&args(&["--list-nodes", "--hub", "bad hub"])).is_err());
         assert!(parse_args(&args(&["--list-nodes", "--hub"])).is_err());
+        let parsed =
+            parse_args(&args(&["--json", "--hub=10.66.0.5:7940", "--list-nodes"])).unwrap();
+        assert_eq!(parsed.list_hub.as_deref(), Some("10.66.0.5:7940"));
+        assert!(parsed.list_json);
+        let parsed = parse_args(&args(&["--node", "10.66.0.5:7940/n37:9222", "open"])).unwrap();
+        let node = parsed.node.unwrap();
+        assert_eq!(node.hub.as_deref(), Some("10.66.0.5:7940"));
+        assert_eq!(node.node_id, "n37");
+        assert_eq!(node.port, Some(9222));
+        let parsed = parse_args(&args(&["--node", "win11/leaf", "open"])).unwrap();
+        let node = parsed.node.unwrap();
+        assert_eq!(node.hub.as_deref(), Some("win11"));
+        assert_eq!(node.node_id, "leaf");
+        assert_eq!(node.port, None);
         // 普通透传模式不消费 --json / --all / --hub
         let parsed = parse_args(&args(&["--json", "open"])).unwrap();
         assert!(!parsed.list_json);

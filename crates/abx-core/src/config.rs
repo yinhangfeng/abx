@@ -2,11 +2,9 @@
 
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
-/// 本地 cookie 转发入口（macOS source 推送到该地址，由 abx node 经节点网络转发到 sink）。
-pub const COOKIE_FORWARD_LISTEN: &str = "127.0.0.1:9999";
 /// cookie sink 本地监听端口（只监听回环，由节点网络鉴权后转发访问）。
 pub const COOKIE_SINK_PORT: u16 = 9998;
 /// 默认的 watch 轮询间隔（毫秒）。
@@ -144,8 +142,7 @@ impl CookieSyncMode {
 }
 
 /// 目标节点对 Chrome / 远程端口访问的策略。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChromeAccessMode {
     /// 允许所有已批准节点访问（默认，保持旧行为）。
     #[default]
@@ -175,6 +172,25 @@ impl ChromeAccessMode {
             Self::All => "all",
             Self::Allowlist => "allowlist",
         }
+    }
+}
+
+impl Serialize for ChromeAccessMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ChromeAccessMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -424,13 +440,20 @@ fn migrate_legacy_cookie_targets(value: &mut toml::Value) -> bool {
     let Some(peers) = peers_value.as_array_mut() else {
         return false;
     };
-    let mut names: Vec<String> = peers
-        .iter()
-        .filter_map(|item| {
-            item.as_table().and_then(|t| t.get("name")).and_then(toml::Value::as_str)
-        })
-        .map(ToOwned::to_owned)
-        .collect();
+    let mut names: Vec<String> = Vec::new();
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for item in peers.iter() {
+        let Some(table) = item.as_table() else {
+            continue;
+        };
+        if let Some(name) = table.get("name").and_then(toml::Value::as_str) {
+            names.push(name.to_string());
+        }
+        targets.push((
+            table.get("hub").and_then(toml::Value::as_str).unwrap_or_default().to_string(),
+            table.get("node_id").and_then(toml::Value::as_str).unwrap_or("hub").to_string(),
+        ));
+    }
     for item in legacy_items {
         let Some(table) = item.as_table() else {
             continue;
@@ -438,29 +461,26 @@ fn migrate_legacy_cookie_targets(value: &mut toml::Value) -> bool {
         let Some(name) = table.get("name").and_then(toml::Value::as_str) else {
             continue;
         };
-        if names.iter().any(|existing| existing == name) {
+        let hub = table.get("hub").and_then(toml::Value::as_str).unwrap_or_default().to_string();
+        let node_id =
+            table.get("node_id").and_then(toml::Value::as_str).unwrap_or("hub").to_string();
+        if names.iter().any(|existing| existing == name)
+            || targets.iter().any(|(h, n)| h == &hub && n == &node_id)
+        {
             continue;
         }
         let mut peer = toml::map::Map::new();
         peer.insert("name".to_string(), toml::Value::String(name.to_string()));
-        peer.insert(
-            "hub".to_string(),
-            toml::Value::String(
-                table.get("hub").and_then(toml::Value::as_str).unwrap_or_default().to_string(),
-            ),
-        );
-        peer.insert(
-            "node_id".to_string(),
-            toml::Value::String(
-                table.get("node_id").and_then(toml::Value::as_str).unwrap_or("hub").to_string(),
-            ),
-        );
-        let enabled = table.get("enabled").and_then(toml::Value::as_bool).unwrap_or(true);
+        peer.insert("hub".to_string(), toml::Value::String(hub.clone()));
+        peer.insert("node_id".to_string(), toml::Value::String(node_id.clone()));
+        // 旧条目 `enabled` 类型异常时按关闭处理，避免意外开启 cookie 推送。
+        let enabled = table.get("enabled").is_none_or(|v| v.as_bool().unwrap_or(false));
         peer.insert("enabled".to_string(), toml::Value::Boolean(enabled));
         peer.insert("send_cookie".to_string(), toml::Value::Boolean(true));
         peer.insert("allow_chrome".to_string(), toml::Value::Boolean(false));
         peers.push(toml::Value::Table(peer));
         names.push(name.to_string());
+        targets.push((hub, node_id));
     }
     true
 }
@@ -690,6 +710,47 @@ enabled = false
         assert!(!cfg.node.peers[1].enabled);
         assert!(cfg.node.peers[1].send_cookie);
         assert!(!cfg.node.peers[1].allow_chrome);
+    }
+
+    #[test]
+    fn migrates_legacy_cookie_targets_dedupes_targets_and_fails_closed_on_bad_enabled() {
+        let toml = r#"
+[node]
+[[node.peers]]
+name = "existing"
+hub = "lan"
+node_id = "mac-2"
+send_cookie = false
+
+[[node.cookie_targets]]
+name = "legacy-alias"
+hub = "lan"
+node_id = "mac-2"
+
+[[node.cookie_targets]]
+name = "bad-enabled"
+hub = "lab"
+node_id = "mac-3"
+enabled = "yes"
+
+[[node.cookie_targets]]
+hub = "nameless"
+"#;
+        let cfg = Config::parse(toml).unwrap();
+        assert_eq!(cfg.node.peers.len(), 2, "{:?}", cfg.node.peers);
+        assert_eq!(cfg.node.peers[0].name, "existing");
+        assert!(!cfg.node.peers[0].send_cookie);
+        assert_eq!(cfg.node.peers[1].name, "bad-enabled");
+        assert!(!cfg.node.peers[1].enabled, "非布尔 enabled 应按关闭处理");
+        assert!(cfg.node.peers[1].send_cookie);
+    }
+
+    #[test]
+    fn chrome_access_parses_trimmed_case_insensitive_values() {
+        let cfg = Config::parse("[node]\nchrome_access = \"  AllowList \"\n").unwrap();
+        assert_eq!(cfg.node.chrome_access, ChromeAccessMode::Allowlist);
+        assert_eq!(serde_json::to_string(&cfg.node.chrome_access).unwrap(), "\"allowlist\"");
+        assert!(Config::parse("[node]\nchrome_access = \"bogus\"\n").is_err());
     }
 
     #[test]

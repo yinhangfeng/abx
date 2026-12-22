@@ -800,6 +800,15 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert!(config_text.contains("# managed by abx"));
     assert!(!config_text.contains("[[node.hubs]]"), "{config_text}");
 
+    // 未配置 hub 时不允许添加无归属 peer。
+    let orphan = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "peer", "add", "orphan", "n1"])
+        .output()
+        .unwrap();
+    assert_eq!(orphan.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&orphan.stderr).contains("尚未配置 hub"));
+
     let add_hub = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
         .args(["node", "hub", "add", "win11", "10.66.0.5:7940"])
@@ -818,6 +827,15 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert_eq!(json["data"]["hubs"][0]["address"], "10.66.0.5:7940");
     assert_eq!(json["data"]["hubs"][0]["hasToken"], false);
     assert!(json["data"]["hubs"][0].get("cookieSync").is_none());
+
+    // 同名或同地址重复添加 hub 均拒绝。
+    let dup_addr = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "hub", "add", "wi", "10.66.0.5:7940"])
+        .output()
+        .unwrap();
+    assert_eq!(dup_addr.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dup_addr.stderr).contains("已被 hub `win11` 使用"));
 
     // 入网和 cookie 出站授权是两步；默认 peer 已启用，但不发送 cookie。
     let peer_list = abx(home.path()).args(["node", "peer", "list", "--json"]).output().unwrap();
@@ -863,6 +881,15 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert_eq!(peer_json["data"]["peers"][1]["nodeId"], "n37");
     assert_eq!(peer_json["data"]["peers"][1]["sendCookie"], true);
     assert_eq!(peer_json["data"]["peers"][1]["allowChrome"], true);
+
+    // 指向同一 (hub, node_id) 的 peer 不允许重复添加。
+    let dup_peer = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "peer", "add", "dup", "win11/n37", "--allow-chrome", "on"])
+        .output()
+        .unwrap();
+    assert_eq!(dup_peer.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dup_peer.stderr).contains("已存在指向"));
 
     // 旧 `abx node cookie` 命令族已移除。
     let old = abx(home.path()).args(["node", "cookie", "list"]).output().unwrap();
@@ -1310,7 +1337,7 @@ fn abw_help_and_node_requires_hub_config() {
 
     let home = tempfile::tempdir().unwrap();
     let out = abw(home.path()).args(["--node", "mac-1", "open", "https://x"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("abx node hub add"), "{stderr}");
 }
@@ -1576,6 +1603,35 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     drop(node);
     drop(hub);
     drop(echo_thread);
+}
+
+#[test]
+fn abw_query_and_node_require_config_with_exit_code_two() {
+    let home = tempfile::tempdir().unwrap();
+    let no_hub = abw(home.path()).args(["--list-nodes", "--json"]).output().unwrap();
+    assert_eq!(no_hub.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&no_hub.stdout)
+            .unwrap_or(serde_json::Value::Null),
+        serde_json::Value::Null,
+        "配置缺失应直接报错而不是输出空结果 envelope"
+    );
+    let cfg_dir = home.path().join(".config/abx");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.toml"),
+        "[remote]\nport = 9222\n\n[node]\nid = \"mac-1\"\n\n[[node.hubs]]\nname = \"win11\"\naddress = \"127.0.0.1:7940\"\nnetwork_token = \"secret\"\n",
+    )
+    .unwrap();
+    let missing_key = abw(home.path()).args(["--list-nodes", "--json"]).output().unwrap();
+    assert_eq!(missing_key.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing_key.stderr).contains("node_key"));
+    let node_missing_key = abw(home.path())
+        .args(["--node", "win11/leaf", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(node_missing_key.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&node_missing_key.stderr).contains("node_key"));
 }
 
 #[test]

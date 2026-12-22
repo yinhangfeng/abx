@@ -18,7 +18,7 @@ use super::node::{serve_node, serve_node_with_identity};
 use super::*;
 
 static REGISTRY_COUNTER: AtomicUsize = AtomicUsize::new(0);
-const TEST_NODE_KEY: &str = "test-node-key";
+const TEST_NODE_KEY: &str = "test-node-key-0123456789abcdef0123456789";
 
 fn approved_registry(ids: &[&str], path: Option<PathBuf>) -> PathBuf {
     let path = path.unwrap_or_else(|| {
@@ -1294,10 +1294,11 @@ async fn spawn_allowlist_leaf(
     allowed_ports: Vec<u16>,
 ) -> (SocketAddr, JoinHandle<()>) {
     let config_path = dir.join(format!("{id}.toml"));
+    let remote_port = allowed_ports.first().copied().unwrap_or(9222);
     std::fs::write(
         &config_path,
         format!(
-            "[node]\nid = \"{id}\"\nchrome_access = \"allowlist\"\n\n[[node.peers]]\nname = \"source\"\nhub = \"hub\"\nnode_id = \"source\"\nenabled = true\nsend_cookie = false\nallow_chrome = true\n"
+            "[remote]\nport = {remote_port}\n\n[node]\nid = \"{id}\"\nchrome_access = \"allowlist\"\n\n[[node.peers]]\nname = \"source\"\nhub = \"hub\"\nnode_id = \"source\"\nenabled = true\nsend_cookie = false\nallow_chrome = true\n"
         ),
     )
     .unwrap();
@@ -1454,6 +1455,149 @@ async fn chrome_allowlist_refreshes_grant_after_direct_consume_loss() {
     leaf_task.abort();
     hub_task.abort();
     echo_task.abort();
+}
+
+#[tokio::test]
+async fn register_rejects_malformed_node_key_before_registry_lookup() {
+    let (hub_addr, hub_task) = start_hub("hub", "secret", Vec::new()).await;
+    let resp = raw_exchange(
+        hub_addr,
+        &NodeMessage::Register {
+            token: "secret".to_string(),
+            node_id: "source".to_string(),
+            node_key: "short".to_string(),
+            listen_port: 7940,
+            advertise: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(&resp, NodeMessage::Error { code: Some(ErrorCode::InvalidIdentity), message, .. } if message.contains("过短")),
+        "Register 应先校验 node_key 格式，得到 {resp:?}"
+    );
+    hub_task.abort();
+}
+
+#[tokio::test]
+async fn enroll_requests_are_rate_limited_per_ip() {
+    let (hub_addr, hub_task) = start_hub("hub", "secret", Vec::new()).await;
+    for index in 0..30 {
+        let resp = raw_exchange(
+            hub_addr,
+            &NodeMessage::Enroll {
+                node_id: format!("rate-{index}"),
+                node_key: format!("{index:0>40}"),
+                listen_port: 7940,
+                advertise: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(resp, NodeMessage::EnrollPending { .. }),
+            "第 {index} 次 Enroll 应进入 pending，得到 {resp:?}"
+        );
+    }
+    let blocked = raw_exchange(
+        hub_addr,
+        &NodeMessage::Enroll {
+            node_id: "rate-overflow".to_string(),
+            node_key: "x".repeat(40),
+            listen_port: 7940,
+            advertise: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(&blocked, NodeMessage::EnrollRejected { message } if message.contains("频繁")),
+        "超限 Enroll 应被限速拒绝，得到 {blocked:?}"
+    );
+    hub_task.abort();
+}
+
+#[tokio::test]
+async fn node_reloads_allowed_ports_and_fails_closed_on_invalid_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let (echo_addr, echo_task) = echo_server().await;
+    let (extra_addr, extra_task) = echo_server().await;
+    let (hub_addr, hub_task) =
+        start_hub("hub", "secret", vec![echo_addr.port(), extra_addr.port()]).await;
+    let config_path = dir.path().join("node.toml");
+    let write_config = |ports: &[u16]| {
+        let list = ports.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[remote]\nport = {}\n\n[node]\nid = \"leaf\"\nchrome_access = \"all\"\nallowed_ports = [{}]\n",
+                echo_addr.port(),
+                list
+            ),
+        )
+        .unwrap();
+    };
+    write_config(&[]);
+    let leaf_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let leaf_addr = leaf_listener.local_addr().unwrap();
+    let node_config = config_path.clone();
+    let leaf_task = tokio::spawn(async move {
+        let _ = serve_node_with_identity(
+            leaf_listener,
+            "leaf".to_string(),
+            "secret".to_string(),
+            Some(TEST_NODE_KEY.to_string()),
+            Some(leaf_addr.to_string()),
+            hub_addr,
+            vec![echo_addr.port()],
+            Some(node_config),
+            None,
+            std::future::pending::<()>(),
+        )
+        .await;
+    });
+    wait_online(hub_addr, "secret", "leaf").await;
+
+    let connect = |port: u16| async move {
+        raw_exchange(
+            leaf_addr,
+            &NodeMessage::Connect {
+                token: "secret".to_string(),
+                source_node: "source".to_string(),
+                node_key: TEST_NODE_KEY.to_string(),
+                target_port: port,
+                grant: None,
+            },
+        )
+        .await
+    };
+    let denied = connect(extra_addr.port()).await;
+    assert!(
+        matches!(&denied, NodeMessage::Error { message, .. } if message.contains("不在允许转发列表")),
+        "初始未允许端口应被拒绝，得到 {denied:?}"
+    );
+
+    // 运行期修改 [node].allowed_ports 后无需重启即生效。
+    write_config(&[extra_addr.port()]);
+    let allowed = connect(extra_addr.port()).await;
+    assert!(matches!(allowed, NodeMessage::ConnectOk), "热更新后应放行，得到 {allowed:?}");
+
+    write_config(&[]);
+    let revoked = connect(extra_addr.port()).await;
+    assert!(
+        matches!(&revoked, NodeMessage::Error { message, .. } if message.contains("不在允许转发列表")),
+        "再次移除端口后应拒绝，得到 {revoked:?}"
+    );
+
+    // 配置损坏时 fail-closed：即便启动时为 all 且端口原本可用，也拒绝新连接。
+    std::fs::write(&config_path, "this is not valid toml = [").unwrap();
+    let broken = connect(echo_addr.port()).await;
+    assert!(
+        matches!(&broken, NodeMessage::Error { .. }),
+        "配置损坏应按 fail-closed 拒绝连接，得到 {broken:?}"
+    );
+
+    leaf_task.abort();
+    hub_task.abort();
+    echo_task.abort();
+    extra_task.abort();
 }
 
 #[tokio::test]

@@ -335,6 +335,10 @@ impl ChromePolicy {
         Self { access: ChromeAccessMode::All, peers: Vec::new(), chrome_port: 9222 }
     }
 
+    pub(crate) fn deny_all(chrome_port: u16) -> Self {
+        Self { access: ChromeAccessMode::Allowlist, peers: Vec::new(), chrome_port }
+    }
+
     /// 判定 `source_node` 是否可以访问目标端口。
     ///
     /// `hub_name` 是本地配置中的 hub 别名（同一 hub 下的入站访问）；hub 自身作为目标时传 `None`。
@@ -371,25 +375,48 @@ impl ChromePolicy {
     }
 }
 
-/// 实时读取配置文件里的 Chrome 策略；读取/解析失败时回退到启动时策略。
-pub(crate) fn current_chrome_policy(
+/// 实时读取配置得到的 Chrome 策略与端口白名单。
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeAccessPolicy {
+    pub policy: ChromePolicy,
+    pub allowed_ports: Vec<u16>,
+}
+
+/// 实时读取配置文件中的 Chrome 策略与允许转发端口。
+///
+/// 读取/解析失败时 fail-closed：策略切为不允许任何 peer 的 allowlist，端口白名单清空，
+/// 避免启动时为宽松策略的进程在配置损坏后继续放行。
+pub(crate) fn current_access_policy(
     config_path: Option<&Path>,
-    fallback: &ChromePolicy,
-) -> ChromePolicy {
+    fallback_policy: &ChromePolicy,
+    fallback_ports: &[u16],
+) -> RuntimeAccessPolicy {
     let Some(path) = config_path else {
-        return fallback.clone();
+        return RuntimeAccessPolicy {
+            policy: fallback_policy.clone(),
+            allowed_ports: fallback_ports.to_vec(),
+        };
     };
     match std::fs::read_to_string(path) {
         Ok(text) => match Config::parse(&text) {
-            Ok(config) => ChromePolicy::from_config(&config),
+            Ok(config) => RuntimeAccessPolicy {
+                policy: ChromePolicy::from_config(&config),
+                allowed_ports: config.allowed_target_ports(),
+            },
             Err(err) => {
-                log("policy", &format!("解析配置中的 chrome 策略失败，沿用启动时策略: {err}"));
-                fallback.clone()
+                log("policy", &format!("解析配置失败，按 fail-closed 拒绝新的访问: {err}"));
+                RuntimeAccessPolicy {
+                    policy: ChromePolicy::deny_all(fallback_policy.chrome_port),
+                    allowed_ports: Vec::new(),
+                }
             }
         },
         Err(err) => {
-            log("policy", &format!("读取配置中的 chrome 策略失败，沿用启动时策略: {err}"));
-            fallback.clone()
+            log("policy", &format!("读取配置失败，按 fail-closed 拒绝新的访问: {err}"));
+            RuntimeAccessPolicy {
+                policy: ChromePolicy::deny_all(fallback_policy.chrome_port),
+                allowed_ports: Vec::new(),
+            }
         }
     }
 }
@@ -429,8 +456,12 @@ impl GrantStore {
         let now = Instant::now();
         let mut map = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::prune_locked(&mut map, now);
-        if map.len() >= MAX_PENDING_GRANTS {
-            return Err("挂起的 Chrome 授权过多，请稍后重试".to_string());
+        if map.len() >= MAX_PENDING_GRANTS
+            && let Some(oldest) =
+                map.iter().min_by_key(|(_, entry)| entry.expires_at).map(|(key, _)| key.clone())
+        {
+            // 固定 TTL 下最早过期即最早签发；满额时淘汰最旧条目，避免被占满阻塞新授权。
+            map.remove(&oldest);
         }
         let grant = random_stream_id().map_err(|err| format!("生成 grant 失败: {err:#}"))?;
         map.insert(
@@ -519,12 +550,11 @@ struct AuthLimiter {
 
 impl AuthLimiter {
     fn new() -> Self {
-        Self {
-            entries: std::sync::Mutex::new(HashMap::new()),
-            max_failures: AUTH_MAX_FAILURES,
-            window: AUTH_WINDOW,
-            block: AUTH_BLOCK,
-        }
+        Self::with_limits(AUTH_MAX_FAILURES, AUTH_WINDOW, AUTH_BLOCK)
+    }
+
+    fn with_limits(max_failures: u32, window: Duration, block: Duration) -> Self {
+        Self { entries: std::sync::Mutex::new(HashMap::new()), max_failures, window, block }
     }
 
     fn is_blocked(&self, ip: IpAddr) -> bool {
@@ -711,6 +741,9 @@ mod policy_tests {
         for index in 0..MAX_PENDING_GRANTS {
             store.issue(None, &format!("source-{index}"), "", 9222).unwrap();
         }
-        assert!(store.issue(None, "overflow", "", 9222).is_err());
+        let overflow_hash = enroll::key_hash("overflow-key");
+        let (newest, _) = store.issue(None, "overflow", &overflow_hash, 9222).unwrap();
+        assert!(store.inner.lock().unwrap().len() <= MAX_PENDING_GRANTS);
+        assert!(store.consume(&newest, None, 9222, "overflow", "overflow-key").is_ok());
     }
 }

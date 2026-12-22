@@ -718,7 +718,7 @@ fn resolve_peer_target(
     }
     abx::tunnel::enroll::validate_node_id(raw).map_err(|err| err.to_string())?;
     match node.hubs.as_slice() {
-        [] => Ok((String::new(), raw.to_string())),
+        [] => Err("尚未配置 hub，请先执行 `abx node hub add <name> <host:port>`".to_string()),
         [only] => Ok((only.name.clone(), raw.to_string())),
         _ => Err("配置了多个 hub，请用 `<hub>/<node_id>` 指定对端节点".to_string()),
     }
@@ -775,6 +775,12 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
             }
             if loaded.config.node.hubs.iter().any(|hub| hub.name == name) {
                 eprintln!("abx node hub add: 已存在同名 hub `{name}`");
+                return ExitCode::from(2);
+            }
+            if let Some(existing) =
+                loaded.config.node.hubs.iter().find(|hub| hub.address.trim() == address.trim())
+            {
+                eprintln!("abx node hub add: 地址 `{address}` 已被 hub `{}` 使用", existing.name);
                 return ExitCode::from(2);
             }
             let address = address.trim().to_string();
@@ -933,6 +939,13 @@ fn cmd_node_peer(action: NodePeerAction) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            if let Some(existing) = loaded.config.node.peer_by_target(&hub_name, &node_id) {
+                eprintln!(
+                    "abx node peer add: 已存在指向 `{}@{}` 的 peer `{}`",
+                    hub_name, node_id, existing.name
+                );
+                return ExitCode::from(2);
+            }
             let send_cookie = match parse_peer_flag(send_cookie, "send-cookie") {
                 Ok(value) => value.unwrap_or(false),
                 Err(err) => {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use abx_core::config::{COOKIE_SINK_PORT, ChromeAccessMode, Config};
+use abx_core::config::{COOKIE_SINK_PORT, ChromeAccessMode};
 use abx_core::{ErrorCode, NodeMessage};
 use anyhow::{Context, Result, anyhow};
 use tokio::net::{TcpListener, TcpStream};
@@ -15,7 +15,7 @@ use tokio::sync::{Semaphore, mpsc};
 use super::{
     AuthLimiter, ChromePolicy, GrantStore, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL,
     HEARTBEAT_TIMEOUT, MAX_CONNECTIONS, RECONNECT_MAX, RECONNECT_MIN, TCP_CONNECT_TIMEOUT,
-    authenticate_any, bridge_or_log, configure_tcp_keepalive, connect_local, current_chrome_policy,
+    authenticate_any, bridge_or_log, configure_tcp_keepalive, connect_local, current_access_policy,
     log, port_allowed, read_envelope, read_message, read_reply, send_error, send_error_code,
     shutdown_signal, try_acquire_permit, validate_advertise, write_message, write_reply,
     write_request,
@@ -182,7 +182,7 @@ where
         listener,
         node_id,
         token,
-        Some("test-node-key".to_string()),
+        Some("test-node-key-0123456789abcdef0123456789".to_string()),
         advertise,
         hub,
         allowed_ports,
@@ -253,11 +253,12 @@ where
     let token_slots: Vec<Arc<RwLock<String>>> =
         targets.iter().map(|target| Arc::new(RwLock::new(target.token.clone()))).collect();
     let token_hubs: Vec<String> = targets.iter().map(|target| target.name.clone()).collect();
-    let initial_policy = config_path
-        .as_deref()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| Config::parse(&text).ok())
-        .map_or_else(ChromePolicy::default_allow, |config| ChromePolicy::from_config(&config));
+    let initial_policy = current_access_policy(
+        config_path.as_deref(),
+        &ChromePolicy::default_allow(),
+        &allowed_ports,
+    )
+    .policy;
     let state = Arc::new(NodeState {
         tokens: token_slots.clone(),
         token_hubs: token_hubs.clone(),
@@ -361,6 +362,7 @@ async fn serve_node_listener(listener: TcpListener, state: Arc<NodeState>) {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "直连握手集中处理 token、身份、grant 与策略校验")]
 async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: Arc<NodeState>) {
     let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_envelope(&mut socket)).await {
         Ok(Ok(Some(envelope))) => envelope,
@@ -401,7 +403,13 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
                     slot.read().is_ok_and(|value| super::token_matches(&value, &token))
                 })
                 .map(|(_, hub)| hub.clone());
-            let policy = current_chrome_policy(state.config_path.as_deref(), &state.policy);
+            let access = current_access_policy(
+                state.config_path.as_deref(),
+                &state.policy,
+                &state.allowed_ports,
+            );
+            let policy = &access.policy;
+            let allowed_ports = &access.allowed_ports;
             if policy.access == ChromeAccessMode::Allowlist && target_port != COOKIE_SINK_PORT {
                 let Some(grant) = grant.as_deref().filter(|g| !g.trim().is_empty()) else {
                     send_error_code(
@@ -428,13 +436,13 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
                     }
                 };
                 if let Err(message) =
-                    policy.decide(hub_name, &pending.source_node, target_port, &state.allowed_ports)
+                    policy.decide(hub_name, &pending.source_node, target_port, allowed_ports)
                 {
                     send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
                     return;
                 }
             }
-            if let Err(message) = policy.decide(None, "", target_port, &state.allowed_ports) {
+            if let Err(message) = policy.decide(None, "", target_port, allowed_ports) {
                 if policy.access == ChromeAccessMode::Allowlist && target_port != COOKIE_SINK_PORT {
                     // 上面已经做过带来源的精确判定。
                 } else {
@@ -685,7 +693,9 @@ async fn hub_session(
                         target_port,
                         grant,
                     }) => {
-                        let policy = current_chrome_policy(config_path.as_deref(), &policy);
+                        let access =
+                            current_access_policy(config_path.as_deref(), &policy, &allowed_ports);
+                        let policy = &access.policy;
                         let mut denied = None;
                         if target_port == 0 {
                             denied = Some("target_port 无效".to_string());
@@ -706,7 +716,7 @@ async fn hub_session(
                                                 Some(hub_name),
                                                 &pending.source_node,
                                                 target_port,
-                                                &allowed_ports,
+                                                &access.allowed_ports,
                                             ) {
                                                 denied = Some(message);
                                             }
@@ -725,7 +735,7 @@ async fn hub_session(
                             let tx = outbound_tx.clone();
                             let token = token.to_string();
                             let node_id = node_id.to_string();
-                            let allowed = allowed_ports.clone();
+                            let allowed = access.allowed_ports.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 handle_relay_request(
@@ -753,8 +763,14 @@ async fn hub_session(
                         source_key_hash,
                         target_port,
                     }) => {
-                        let current = current_chrome_policy(config_path.as_deref(), &policy);
-                        let decision = current.decide(Some(hub_name), &source_node, target_port, &allowed_ports);
+                        let access =
+                            current_access_policy(config_path.as_deref(), &policy, &allowed_ports);
+                        let decision = access.policy.decide(
+                            Some(hub_name),
+                            &source_node,
+                            target_port,
+                            &access.allowed_ports,
+                        );
                         let reply = match decision {
                             Ok(()) => match grants.grants.issue(
                                 Some(hub_name.to_string()),
@@ -788,13 +804,14 @@ async fn hub_session(
                         let _ = outbound_tx.send(reply);
                     }
                     Some(NodeMessage::AccessProbe { request_id, source_node }) => {
-                        let current = current_chrome_policy(config_path.as_deref(), &policy);
-                        let chrome_port = current.chrome_port;
-                        let decision = current.decide(
+                        let access =
+                            current_access_policy(config_path.as_deref(), &policy, &allowed_ports);
+                        let chrome_port = access.policy.chrome_port;
+                        let decision = access.policy.decide(
                             Some(hub_name),
                             &source_node,
                             chrome_port,
-                            &allowed_ports,
+                            &access.allowed_ports,
                         );
                         let (allowed, chrome_listening, message) = match decision {
                             Ok(()) => {

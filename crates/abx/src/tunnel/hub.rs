@@ -19,7 +19,7 @@ use super::enroll::{self, EnrollmentDecision};
 use super::{
     AuthLimiter, ChromePolicy, GrantStore, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL,
     HEARTBEAT_TIMEOUT, MAX_CONNECTIONS, RELAY_JOIN_TIMEOUT, authenticate, bridge_or_log,
-    configure_tcp_keepalive, connect_local, current_chrome_policy, log, port_allowed,
+    configure_tcp_keepalive, connect_local, current_access_policy, log, port_allowed,
     random_stream_id, read_envelope, read_message, send_error, send_error_code, shutdown_signal,
     try_acquire_permit, validate_advertise, write_message, write_reply,
 };
@@ -42,6 +42,11 @@ struct PendingQuery {
     expires_at: Instant,
 }
 
+/// 未鉴权 `Enroll` 请求限速：每 IP 60 秒窗口最多 30 次，超限封禁 60 秒。
+const ENROLL_MAX_REQUESTS: u32 = 30;
+const ENROLL_WINDOW: Duration = Duration::from_secs(60);
+const ENROLL_BLOCK: Duration = Duration::from_secs(60);
+
 struct HubState {
     hub_id: String,
     token: String,
@@ -51,6 +56,7 @@ struct HubState {
     pending_relays: Mutex<HashMap<String, PendingRelay>>,
     pending_queries: Mutex<HashMap<String, PendingQuery>>,
     auth: AuthLimiter,
+    enroll_limiter: AuthLimiter,
     conn_limit: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
     next_conn: AtomicU64,
@@ -79,6 +85,11 @@ impl HubState {
             pending_relays: Mutex::new(HashMap::new()),
             pending_queries: Mutex::new(HashMap::new()),
             auth: AuthLimiter::new(),
+            enroll_limiter: AuthLimiter::with_limits(
+                ENROLL_MAX_REQUESTS,
+                ENROLL_WINDOW,
+                ENROLL_BLOCK,
+            ),
             conn_limit: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             shutdown_tx: watch::channel(false).0,
             next_conn: AtomicU64::new(1),
@@ -218,8 +229,12 @@ where
 {
     let sink_config_path = token_path.clone();
     let sink_enabled = allowed_ports.contains(&COOKIE_SINK_PORT);
-    let initial_policy =
-        current_chrome_policy(token_path.as_deref(), &ChromePolicy::default_allow());
+    let initial_policy = current_access_policy(
+        token_path.as_deref(),
+        &ChromePolicy::default_allow(),
+        &allowed_ports,
+    )
+    .policy;
     let state = Arc::new(HubState::new(
         hub_id,
         token,
@@ -310,6 +325,11 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
             }
             if let Err(err) = enroll::validate_node_id(&node_id) {
                 send_error(&mut socket, req_id, err.to_string()).await;
+                return;
+            }
+            if let Err(err) = enroll::validate_node_key(&node_key) {
+                send_error_code(&mut socket, req_id, ErrorCode::InvalidIdentity, err.to_string())
+                    .await;
                 return;
             }
             if listen_port == 0 {
@@ -444,6 +464,18 @@ async fn handle_enroll(
     advertise: Option<String>,
 ) {
     let path = state.nodes_path.as_path();
+    if state.enroll_limiter.is_blocked(peer.ip()) {
+        let _ = write_reply(
+            &mut socket,
+            req_id,
+            &NodeMessage::EnrollRejected {
+                message: "加入申请过于频繁，请稍后重试".to_string()
+            },
+        )
+        .await;
+        return;
+    }
+    state.enroll_limiter.record_failure(peer.ip());
     if let Err(err) = enroll::validate_node_id(&node_id) {
         let _ = write_reply(
             &mut socket,
@@ -761,8 +793,9 @@ async fn handle_authorize(
     }
     let target_is_self = target_node == "hub" || target_node == state.hub_id;
     if target_is_self {
-        let policy = current_chrome_policy(state.token_path.as_deref(), &state.policy);
-        match policy.decide(None, &source_node, target_port, &state.allowed_ports) {
+        let access =
+            current_access_policy(state.token_path.as_deref(), &state.policy, &state.allowed_ports);
+        match access.policy.decide(None, &source_node, target_port, &access.allowed_ports) {
             Ok(()) => match state.grants.issue(None, &source_node, &source_key_hash, target_port) {
                 Ok((grant, expires_in_secs)) => {
                     let _ = write_reply(
@@ -908,10 +941,11 @@ async fn handle_list_chrome(
 ) {
     state.prune_expired_queries().await;
     let mut nodes_out: Vec<ChromeNodeInfo> = Vec::new();
-    let policy = current_chrome_policy(state.token_path.as_deref(), &state.policy);
+    let access =
+        current_access_policy(state.token_path.as_deref(), &state.policy, &state.allowed_ports);
     if source_node != "hub" {
-        let chrome_port = policy.chrome_port;
-        let decision = policy.decide(None, source_node, chrome_port, &state.allowed_ports);
+        let chrome_port = access.policy.chrome_port;
+        let decision = access.policy.decide(None, source_node, chrome_port, &access.allowed_ports);
         let (allowed, chrome_listening, message) = match decision {
             Ok(()) => (true, probe_local_port(chrome_port).await, None),
             Err(message) => (false, false, Some(message)),
@@ -1028,7 +1062,9 @@ async fn handle_relay_open(
     }
     let target_node = if target_node == "hub" { state.hub_id.clone() } else { target_node };
     if target_node == state.hub_id {
-        if !port_allowed(&state.allowed_ports, target_port) {
+        let access =
+            current_access_policy(state.token_path.as_deref(), &state.policy, &state.allowed_ports);
+        if !port_allowed(&access.allowed_ports, target_port) {
             send_error(
                 &mut socket,
                 req_id,
@@ -1037,7 +1073,7 @@ async fn handle_relay_open(
             .await;
             return;
         }
-        let policy = current_chrome_policy(state.token_path.as_deref(), &state.policy);
+        let policy = &access.policy;
         if policy.access == ChromeAccessMode::Allowlist && target_port != COOKIE_SINK_PORT {
             let Some(grant) = grant.as_deref().filter(|g| !g.trim().is_empty()) else {
                 send_error_code(
@@ -1058,7 +1094,7 @@ async fn handle_relay_open(
                     }
                 };
             if let Err(message) =
-                policy.decide(None, &pending.source_node, target_port, &state.allowed_ports)
+                policy.decide(None, &pending.source_node, target_port, &access.allowed_ports)
             {
                 send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
                 return;
@@ -1206,7 +1242,9 @@ async fn handle_connect(
         send_error(&mut socket, req_id, "target_port 无效").await;
         return;
     }
-    if !port_allowed(&state.allowed_ports, target_port) {
+    let access =
+        current_access_policy(state.token_path.as_deref(), &state.policy, &state.allowed_ports);
+    if !port_allowed(&access.allowed_ports, target_port) {
         send_error(
             &mut socket,
             req_id,
@@ -1215,7 +1253,7 @@ async fn handle_connect(
         .await;
         return;
     }
-    let policy = current_chrome_policy(state.token_path.as_deref(), &state.policy);
+    let policy = &access.policy;
     if policy.access == ChromeAccessMode::Allowlist && target_port != COOKIE_SINK_PORT {
         let Some(grant) = grant.as_deref().filter(|g| !g.trim().is_empty()) else {
             send_error_code(
@@ -1236,7 +1274,7 @@ async fn handle_connect(
             }
         };
         if let Err(message) =
-            policy.decide(None, &pending.source_node, target_port, &state.allowed_ports)
+            policy.decide(None, &pending.source_node, target_port, &access.allowed_ports)
         {
             send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
             return;

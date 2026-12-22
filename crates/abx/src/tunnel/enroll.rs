@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 
 use crate::system::{RealSystem, System};
 
+/// hub 注册表允许登记的最大节点数（含 pending / approved / revoked）。
+pub const MAX_REGISTRY_NODES: usize = 4096;
+
 /// 单条节点记录的状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -245,6 +248,11 @@ pub fn submit_enrollment(
                 ),
             }));
         }
+        if registry.nodes.len() >= MAX_REGISTRY_NODES {
+            return Ok(EnrollmentDecision::Rejected(format!(
+                "hub 节点登记数量已达上限（{MAX_REGISTRY_NODES}），请联系 hub 管理员清理或吊销旧节点"
+            )));
+        }
         registry.nodes.push(NodeRecord {
             node_id: node_id.to_string(),
             key_hash: hash,
@@ -402,6 +410,32 @@ mod tests {
         let registry = load(&path).unwrap();
         assert_eq!(registry.nodes.len(), 1);
         assert_ne!(registry.nodes[0].key_hash, key, "注册表不应保存明文密钥");
+    }
+
+    #[test]
+    fn enrollment_rejects_when_registry_reaches_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub-nodes.json");
+        let nodes: Vec<NodeRecord> = (0..MAX_REGISTRY_NODES)
+            .map(|index| NodeRecord {
+                node_id: format!("node-{index}"),
+                key_hash: format!("hash-{index}"),
+                status: EnrollmentStatus::Pending,
+                listen_port: 7940,
+                advertise: None,
+                last_addr: None,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .collect();
+        let registry = Registry { version: 1, nodes };
+        std::fs::write(&path, serde_json::to_string(&registry).unwrap()).unwrap();
+        let key = "k".repeat(64);
+        let decision = submit_enrollment(&path, "extra", &key, 7940, None, "127.0.0.1:1").unwrap();
+        assert!(
+            matches!(&decision, EnrollmentDecision::Rejected(message) if message.contains("上限")),
+            "{decision:?}"
+        );
     }
 
     #[test]
