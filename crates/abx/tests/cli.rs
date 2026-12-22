@@ -1280,6 +1280,26 @@ fn abw_cookie_source_selects_non_default_source_state_and_registry() {
 }
 
 #[test]
+fn hub_add_accepts_host_without_port_and_uses_default_7940() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).args(["node", "hub", "add", "win11", "10.66.0.5"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("10.66.0.5:7940"), "{stdout}");
+
+    let list = abx(home.path()).args(["node", "hub", "list", "--json"]).output().unwrap();
+    assert!(list.status.success(), "stderr: {}", String::from_utf8_lossy(&list.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(json["data"]["hubs"][0]["name"], "win11");
+    assert_eq!(json["data"]["hubs"][0]["address"], "10.66.0.5:7940");
+
+    let dup =
+        abx(home.path()).args(["node", "hub", "add", "wi", "10.66.0.5:7940"]).output().unwrap();
+    assert_eq!(dup.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dup.stderr).contains("已被 hub `win11` 使用"));
+}
+
+#[test]
 fn init_dry_run_plans_without_writing_files() {
     let home = tempfile::tempdir().unwrap();
     let out = abx(home.path()).args(["init", "--as", "node", "--dry-run"]).output().unwrap();
@@ -1375,6 +1395,16 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert_eq!(peer_json["data"]["peers"][0]["enabled"], true);
     assert_eq!(peer_json["data"]["peers"][0]["sendCookie"], false);
     assert_eq!(peer_json["data"]["peers"][0]["allowChrome"], false);
+
+    // 模拟该机器此前已经完成过钥匙串授权（macOS 上 node 默认为 cookie source；
+    // 首次 `--send-cookie on` 会在交互终端自动触发授权，非交互测试需先标记为 ok）。
+    let source_state_dir = home.path().join(".cache/abx");
+    fs::create_dir_all(&source_state_dir).unwrap();
+    fs::write(
+        source_state_dir.join("cookie-source-state.json"),
+        "{\"status\":\"ok\",\"updatedAt\":1}\n",
+    )
+    .unwrap();
 
     let opt_in = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)

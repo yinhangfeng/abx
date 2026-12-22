@@ -3,6 +3,7 @@
 //! 已实现全部子命令：`init`、`uninstall`、`sync`、`hub`、`node`、`connect`、`inject`、`watch`、
 //! `agentcookie`、`skill`、`doctor`、`status`。
 
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use abx::agent_browser::AgentBrowser;
@@ -12,6 +13,7 @@ use abx::inject::{
     InjectReport, inject_all_managed, inject_cdp_endpoint, inject_session,
     load_state_cookies_for_source,
 };
+use abx_core::net::AddrError;
 use abx_core::parse_host_port;
 use anyhow::Error;
 use clap::{CommandFactory, Parser, Subcommand};
@@ -60,7 +62,7 @@ enum NodeHubAction {
     Add {
         /// 本机内唯一的 hub 名称（用于 CLI 选择、服务名与派生密钥）。
         name: String,
-        /// hub 地址（`host:port`）。
+        /// hub 地址（`host[:port]`；省略端口时使用默认端口 7940）。
         address: String,
     },
     /// 列出已配置的 hub。
@@ -657,6 +659,62 @@ fn unique_peer_name(node: &abx_core::config::NodeConfig, base: &str) -> String {
     }
 }
 
+/// 规范化 `abx node hub add` 的地址：省略端口时补默认 hub 端口 7940。
+fn normalize_hub_address(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AddrError::Empty.to_string());
+    }
+    let parsed = match parse_host_port(trimmed) {
+        Ok(hp) => hp,
+        Err(AddrError::MissingPort(_))
+            if !trimmed.contains(':') || (trimmed.starts_with('[') && trimmed.ends_with(']')) =>
+        {
+            let with_port = format!("{trimmed}:{}", abx_core::config::DEFAULT_HUB_PORT);
+            parse_host_port(&with_port).map_err(|err| err.to_string())?
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    if parsed.port == 0 {
+        return Err("端口不能为 0".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+/// 首次启用 cookie 出站目标前，在 macOS 交互终端自动触发一次钥匙串授权。
+///
+/// 非交互终端不尝试弹密码提示，也不修改配置；已有 `ok`/普通导出错误状态时保持原有行为。
+fn ensure_source_keychain_for_send_targets(
+    loaded: &LoadedConfig,
+    sys: &dyn abx::system::System,
+    node_after: &abx_core::config::NodeConfig,
+    action: &str,
+) -> Result<(), ExitCode> {
+    if !sys.is_macos() {
+        return Ok(());
+    }
+    let state = abx::cookie_sync::read_cookie_source_state(&loaded.paths.cache_dir);
+    if !abx::agentcookie::cookie_source_needs_setup(node_after, state.as_ref()) {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        eprintln!(
+            "{action}: 首次开启 Cookie 推送需要在 macOS 交互终端完成一次钥匙串授权；当前不是交互终端，未修改 peer 配置。\n请先在 Mac 终端运行 `abx agentcookie setup`，完成后重新执行本命令。"
+        );
+        return Err(ExitCode::from(2));
+    }
+    println!(
+        "{action}: 首次开启 Cookie 推送，需要先完成一次 macOS 钥匙串授权（登录密码仅用于本次授权，不会保存）。"
+    );
+    let get_env = |key: &str| std::env::var(key).ok();
+    let code = abx::agentcookie::setup_keychain_exit_code(&loaded.paths, &get_env);
+    if code != 0 {
+        eprintln!("{action}: 钥匙串授权未完成，未修改 peer 配置。");
+        return Err(ExitCode::from(code));
+    }
+    Ok(())
+}
+
 fn restart_node_service_after_config_change(sys: &dyn abx::system::System, home: &std::path::Path) {
     let uid = sys.uid().unwrap_or(501);
     if sys.is_macos() {
@@ -846,23 +904,22 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
                 eprintln!("abx node hub add: 已存在同名 hub `{name}`");
                 return ExitCode::from(2);
             }
-            if let Some(existing) =
-                loaded.config.node.hubs.iter().find(|hub| hub.address.trim() == address.trim())
-            {
-                eprintln!("abx node hub add: 地址 `{address}` 已被 hub `{}` 使用", existing.name);
-                return ExitCode::from(2);
-            }
-            let address = address.trim().to_string();
-            match parse_host_port(&address) {
-                Ok(hp) if hp.port != 0 => {}
-                Ok(_) => {
-                    eprintln!("abx node hub add: 无效的 hub 地址 `{address}`：端口不能为 0");
-                    return ExitCode::from(2);
-                }
+            let address = match normalize_hub_address(&address) {
+                Ok(address) => address,
                 Err(err) => {
-                    eprintln!("abx node hub add: 无效的 hub 地址 `{address}`：{err}");
+                    eprintln!("abx node hub add: 无效的 hub 地址 `{}`：{err}", address.trim());
                     return ExitCode::from(2);
                 }
+            };
+            if let Some(existing) =
+                loaded.config.node.hubs.iter().find(|hub| hub.address.trim() == address)
+            {
+                eprintln!(
+                    "abx node hub add: 地址 `{address}` 已被 hub `{}` 使用（省略端口默认为 {}）",
+                    existing.name,
+                    abx_core::config::DEFAULT_HUB_PORT
+                );
+                return ExitCode::from(2);
             }
             let peer_name = unique_peer_name(&loaded.config.node, &name);
             let hub = abx_core::config::NodeHub {
@@ -1043,6 +1100,16 @@ fn cmd_node_peer(action: NodePeerAction) -> ExitCode {
                 send_cookie,
                 allow_chrome,
             };
+            let mut node_after = loaded.config.node.clone();
+            node_after.peers.push(peer.clone());
+            if let Err(code) = ensure_source_keychain_for_send_targets(
+                &loaded,
+                &sys,
+                &node_after,
+                "abx node peer add",
+            ) {
+                return code;
+            }
             let config_path = loaded.paths.config_path.clone();
             let peer_for_update = peer.clone();
             if let Err(err) = abx::config::update_node_config(&config_path, |node| {
@@ -1124,6 +1191,23 @@ fn cmd_node_peer(action: NodePeerAction) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let mut node_after = loaded.config.node.clone();
+            if let Some(peer) = node_after.peers.iter_mut().find(|peer| peer.name == name) {
+                if let Some(value) = send_cookie {
+                    peer.send_cookie = value;
+                }
+                if let Some(value) = allow_chrome {
+                    peer.allow_chrome = value;
+                }
+            }
+            if let Err(code) = ensure_source_keychain_for_send_targets(
+                &loaded,
+                &sys,
+                &node_after,
+                "abx node peer set",
+            ) {
+                return code;
+            }
             let config_path = loaded.paths.config_path.clone();
             let peer_name = name.clone();
             if let Err(err) = abx::config::update_node_config(&config_path, |node| {
@@ -1170,6 +1254,17 @@ fn set_peer_enabled(name: &str, enabled: bool) -> ExitCode {
     if loaded.config.node.peer_by_name(&name).is_none() {
         eprintln!("abx node peer: 不存在 peer `{name}`");
         return ExitCode::from(2);
+    }
+    if enabled {
+        let mut node_after = loaded.config.node.clone();
+        if let Some(peer) = node_after.peers.iter_mut().find(|peer| peer.name == name) {
+            peer.enabled = true;
+        }
+        if let Err(code) =
+            ensure_source_keychain_for_send_targets(&loaded, &sys, &node_after, "abx node peer on")
+        {
+            return code;
+        }
     }
     let config_path = loaded.paths.config_path.clone();
     let peer_name = name.clone();

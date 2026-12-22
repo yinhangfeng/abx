@@ -17,6 +17,8 @@ pub const DEFAULT_COOKIE_MAX: usize = 3000;
 pub const DEFAULT_NODE_LISTEN: &str = "127.0.0.1:7940";
 /// 默认的 hub 监听地址（所有网卡；其他节点需要能连到 hub）。
 pub const DEFAULT_HUB_LISTEN: &str = "0.0.0.0:7940";
+/// 默认的 hub 控制端口（`abx node hub add` 省略端口时使用）。
+pub const DEFAULT_HUB_PORT: u16 = 7940;
 
 /// 配置相关错误。
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

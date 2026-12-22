@@ -6,8 +6,10 @@ use std::process::Command;
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 
+use abx_core::config::{CookieSyncMode, NodeConfig};
 use abx_core::paths::Paths;
 
+use crate::cookie_sync::{CookieSourceState, CookieSourceStateKind};
 use crate::system::System;
 
 /// 固定托管的 agentcookie 版本（可用环境变量 `ABX_AGENTCOOKIE` 直接指向已有二进制）。
@@ -396,6 +398,24 @@ fn exit_code_of(status: std::process::ExitStatus) -> u8 {
     1
 }
 
+/// 是否需要在首次启用 cookie 出站目标前自动触发一次 macOS 钥匙串授权。
+///
+/// 仅 source 节点且修改后确实存在 `enabled && send_cookie` 目标时触发；已有成功记录或
+/// 普通导出错误不重复弹授权。状态文件缺失或上次为 `needs_authorization` 时返回 true。
+#[must_use]
+pub fn cookie_source_needs_setup(node: &NodeConfig, state: Option<&CookieSourceState>) -> bool {
+    if node.cookie_sync != CookieSyncMode::Source {
+        return false;
+    }
+    if !node.peers.iter().any(|peer| peer.enabled && peer.send_cookie) {
+        return false;
+    }
+    matches!(
+        state.map(|state| state.status),
+        None | Some(CookieSourceStateKind::NeedsAuthorization)
+    )
+}
+
 /// 一次性完成 macOS 钥匙串授权并验证导出，成功后写回 `ok` 状态解除后台暂停。
 ///
 /// 必须在交互终端执行（或由调用方通过环境变量提供密码），以便 agentcookie 的
@@ -745,5 +765,57 @@ mod tests {
         std::fs::write(&managed, "#!/bin/sh\nexit 5\n").unwrap();
         std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(proxy_args_exit_code(&paths, &[], &|_| None), 5);
+    }
+
+    fn source_node_with_peer(enabled: bool, send_cookie: bool) -> NodeConfig {
+        NodeConfig {
+            cookie_sync: CookieSyncMode::Source,
+            peers: vec![abx_core::config::NodePeer {
+                name: "win11".into(),
+                hub: "win11".into(),
+                node_id: "hub".into(),
+                enabled,
+                send_cookie,
+                allow_chrome: false,
+            }],
+            ..NodeConfig::default()
+        }
+    }
+
+    fn source_state(status: CookieSourceStateKind) -> CookieSourceState {
+        CookieSourceState {
+            status,
+            updated_at: 1,
+            last_success_at: None,
+            last_error: None,
+            hint: None,
+        }
+    }
+
+    #[test]
+    fn cookie_source_setup_needed_only_for_first_enabled_send_target() {
+        let enabled = source_node_with_peer(true, true);
+        assert!(cookie_source_needs_setup(&enabled, None));
+        assert!(cookie_source_needs_setup(
+            &enabled,
+            Some(&source_state(CookieSourceStateKind::NeedsAuthorization))
+        ));
+        assert!(!cookie_source_needs_setup(
+            &enabled,
+            Some(&source_state(CookieSourceStateKind::Ok))
+        ));
+        assert!(!cookie_source_needs_setup(
+            &enabled,
+            Some(&source_state(CookieSourceStateKind::Error))
+        ));
+
+        let send_off = source_node_with_peer(true, false);
+        assert!(!cookie_source_needs_setup(&send_off, None));
+        let disabled = source_node_with_peer(false, true);
+        assert!(!cookie_source_needs_setup(&disabled, None));
+
+        let sink =
+            NodeConfig { cookie_sync: CookieSyncMode::Sink, ..source_node_with_peer(true, true) };
+        assert!(!cookie_source_needs_setup(&sink, None));
     }
 }

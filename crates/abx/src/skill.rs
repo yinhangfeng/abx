@@ -200,12 +200,12 @@ pub fn extension_section() -> &'static str {
 - 固定地址机器（通常 Linux 服务器）初始化 hub：`abx init --as hub`。默认监听 `0.0.0.0:7940`，并默认启用
   cookie sink（由 `abx hub` 自身监听 `127.0.0.1:9998` 并安装 `abx watch`）；跨机访问需放行 TCP 7940（协议为明文，仅用于可信局域网 / WireGuard）。
 - 其他机器先在本地初始化为 node（默认角色，无需 `--hub`）：`abx init --as node`；
-  再单独连接一个或多个 hub：`abx node hub add <名称> <hub-host>:7940`。节点自动生成 `node_key` 并等待审批；
+  再单独连接一个或多个 hub：`abx node hub add <名称> <hub-host>[:<port>]`（省略端口默认 7940）。节点自动生成 `node_key` 并等待审批；
   在 hub 上执行 `abx hub pending` 查看申请，再执行 `abx hub approve <节点id>`，节点会自动拿到 token 上线
   （无需手工复制 token 或 shared_secret）。Linux node 默认 cookie sink（内置 9998 sink + `abx watch`），macOS node 默认 cookie source
   （本机 `agentcookie export`，由 `abx node` 内置 worker 加密推送，不安装 agentcookie 服务）。添加 hub 默认仅入网，不同步登录态。
   只有用户明确授权向指定目标共享登录态时，才在源节点用 `abx node peer list` 核对目标名称，
-  再执行 `abx node peer set <名称> --send-cookie on`；也可用 `abx node peer add <目标名> <hub>/<节点id>` 添加其他节点，
+  再执行 `abx node peer set <名称> --send-cookie on`（macOS source 首次开启时会在交互终端自动触发一次钥匙串授权，等价于 `abx agentcookie setup`）；也可用 `abx node peer add <目标名> <hub>/<节点id>` 添加其他节点，
   用 `abx node peer set <目标名> --send-cookie on|off --allow-chrome on|off` 调整出站 cookie / 入站 Chrome 权限，
   `abx node peer on|off|remove <目标名>` 启停或删除。本机 Chrome 入站策略用 `abx node chrome-access [all|allowlist]` 查看/设置（默认 `all`）；
   `allowlist` 时仅放行已启用 `--allow-chrome on` 的来源节点。多个 source 推同一 sink 时首个成功推送者为默认，其他 source 用

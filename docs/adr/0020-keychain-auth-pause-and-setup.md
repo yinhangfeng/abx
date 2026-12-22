@@ -17,6 +17,7 @@
 3. **后台暂停与自动恢复**：source worker 在每轮导出前读取状态；状态为 `needs_authorization` 时直接跳过，不调用 `agentcookie export`，避免每 3 秒重试触发系统弹窗。状态恢复为 `ok` 后，下一轮按既有 `retry_export`/Chrome DB mtime 逻辑自动重新导出并推送，无需重启服务或重新授权。
 4. **一次性交互授权命令**：新增 `abx agentcookie setup`（同时拦截等价旧形式 `abx agentcookie wizard set-keychain-access`）。它在当前交互终端调用托管 agentcookie 的 `--config-dir <home>/.config/agentcookie wizard set-keychain-access`（继承 stdio，由用户输入一次登录密码；不传 `--any-app`），随后调用 `export_local_cookies_blocking` 验证能成功读取；验证成功后写回 `ok` 并打印成功，失败保留原暂停状态并返回非零退出码。其它 `abx agentcookie <args...>` 仍原样透传。
 5. **可观测性**：`abx status [--json]` 增加 `cookieSourceState`（不存在状态文件时为 `null`），人类输出显示 `status`/`updatedAt`/`lastSuccessAt`/`lastError`/`hint`；`abx doctor` 对 source 节点增加 `cookie-source` 检查项，对 `needs_authorization`/`error` 报 warn 并提示运行 `abx agentcookie setup`。
+6. **首次开启时前台自动触发**：macOS source 上执行 `abx node peer set/add ... --send-cookie on` 或 `abx node peer on <启用且已设置 send_cookie=true 的 peer>`，若修改后存在 `enabled && send_cookie` 目标且状态缺失/为 `needs_authorization`，CLI 在写配置前于当前交互终端自动执行第 4 条授权流程；成功后才写入/启用，失败或用户取消则保持原配置不变。非交互终端（stdin 非 TTY）不运行向导、不修改配置，返回非零并提示先手工运行 `abx agentcookie setup`。已有 `ok` 或普通 `error` 状态不重复触发。这样用户无需预先记住单独运行 setup 命令，同时后台守护进程仍不弹窗、不等待密码。
 
 ## 备选方案与放弃原因
 

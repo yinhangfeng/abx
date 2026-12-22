@@ -84,7 +84,7 @@ chrome_access = \"all\"\n\
 # 除 remote.port 与 cookie sink 端口外额外允许转发的本地目标端口\n\
 # allowed_ports = [9223]\n\
 \n\
-# 通过 `abx node hub add <name> <host:port>` 添加 hub；可配置多个：\n\
+# 通过 `abx node hub add <name> <host[:port]>` 添加 hub（端口缺省 7940）；可配置多个：\n\
 # [[node.hubs]]\n\
 # name = \"win11\"\n\
 # address = \"10.66.0.5:7940\"\n\
