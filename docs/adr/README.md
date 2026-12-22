@@ -25,3 +25,4 @@
 | [0019](0019-hub-as-first-class-node.md) | hub 作为一等 node（统一客户端身份与 self-uplink） | 已接受 |
 | [0020](0020-keychain-auth-pause-and-setup.md) | macOS 钥匙串未授权时暂停后台 cookie 导出并提供一次性授权 | 已接受 |
 | [0021](0021-stable-node-uid-and-display-name.md) | 节点稳定 uid 与可修改显示名分离 | 已接受 |
+| [0022](0022-chrome-devtools-active-port.md) | 适配 Chrome 144+ 的 DevToolsActivePort 远程调试端点 | 已接受 |

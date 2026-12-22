@@ -204,10 +204,12 @@ abx inject --all-managed --source mac-2 --dry-run  # 只列出将注入的 manag
 ```bash
 abw nodes                                        # 查看可连接的节点 Chrome（--all 含离线/被拒绝，--json 输出详情）
 abw nodes --hub win11 --json
-abw --node mac-1 open https://example.com        # 经节点网络转发到 mac-1:9222，展开为 --cdp <本地端口> --pin-tab
+abw --node mac-1 open https://example.com        # 经节点网络转发；Chrome 144+ 自动使用 DevToolsActivePort 的 ws 端点
 abw --node mac-1:9333 --session s1 open https://example.com
 abw --remote open https://example.com            # 只连本机 9222（缺省 [remote].port）
 ```
+
+Chrome 144+ 的新版调试开关不再暴露 `/json/version`，只在 Chrome 用户数据目录写入 `DevToolsActivePort`（端口 + `/devtools/browser/<uuid>`）。`abw --remote` 和 `abw --node` 会自动读取该文件（`--node` 由目标节点本机读取并经 `ListChrome` 返回路径），把 `--cdp` 自动切换为 `ws://127.0.0.1:<端口>/devtools/browser/<uuid>`，旧版 Chrome 仍走原端口发现；自定义 Chrome 用户数据目录可用 `ABX_CHROME_USER_DATA_DIR` 指定。连接时目标 Chrome 可能弹出远程调试授权确认框，需要在目标机器上点击「允许」（每个新的调试连接由 Chrome 自行确认，abx 不会绕过）。
 
 连接方身份校验使用本机稳定 `uid`（`source_node`）与从 `[node].node_key` 按 hub 稳定 uid 派生的密钥（旧配置沿用原本地名盐，已批准密钥不变）；hub 本机作为连接方时以 `source_node = <hub uid>` + self-uplink 派生密钥访问（服务端校验来源确实为本 hub uid 且来自 hub 回环地址，仍校验非空派生密钥摘要）。若目标节点启用了 `chrome_access = "allowlist"`，还需在目标节点上把该来源加入 `[[node.peers]]` 并设置 `allow_chrome = true`（普通 node 示例：`abx node peer add mac-1 win11/mac-1 --allow-chrome on --send-cookie off`，`peer add` 会把 `mac-1` 解析为稳定 uid 绑定；允许 hub 本机访问示例：使用自动创建的 hub 自身 peer `node_id = "hub"`、`node_uid = <hub uid>` 且 `allow_chrome = true`，`hub` 字段为 hub uid，可用 `abx node peer set <peer> --allow-chrome on`，再执行 `abx node chrome-access allowlist`）。目标节点按 hub uid + 目标稳定 `node_uid` 匹配来源（旧 `node_id` 兼容）；hub 自身以 hub uid 出现在线协议中。
 
@@ -317,7 +319,7 @@ chrome_access = "all"
 # allow_chrome = false # 默认 false
 ```
 
-常用环境变量：`ABX_CONFIG`、`ABX_STATE_PATH`、`ABX_SIDECAR_DB`、`ABX_AGENT_BROWSER`、`ABX_AGENTCOOKIE`、`ABX_AGENTCOOKIE_MIRROR`、`ABX_AGENTCOOKIE_ASSET`、`ABX_REMOTE_PORT`、`ABX_WATCH_INTERVAL_MS`、`ABX_NO_COOKIE_SYNC`、`ABX_COOKIE_SOURCE`（等价 `abw --cookie-source`，接受 `<source-uid>` 或 `@local` / 本机 `[node].id`）、`ABX_SESSION_SCOPE`、`ABX_NODE_ID`、`ABX_NODE_LISTEN`、`ABX_NODE_ADVERTISE`、`AGENT_BROWSER_SESSION`、`AGENT_BROWSER_STATE`；优先级 CLI > 环境变量 > 配置/角色 > 默认值。节点网络 token / `node_key` 不再提供手工环境变量覆盖。
+常用环境变量：`ABX_CONFIG`、`ABX_STATE_PATH`、`ABX_SIDECAR_DB`、`ABX_AGENT_BROWSER`、`ABX_AGENTCOOKIE`、`ABX_AGENTCOOKIE_MIRROR`、`ABX_AGENTCOOKIE_ASSET`、`ABX_REMOTE_PORT`、`ABX_CHROME_USER_DATA_DIR`（自定义 Chrome 用户数据目录，用于读取 `DevToolsActivePort`）、`ABX_WATCH_INTERVAL_MS`、`ABX_NO_COOKIE_SYNC`、`ABX_COOKIE_SOURCE`（等价 `abw --cookie-source`，接受 `<source-uid>` 或 `@local` / 本机 `[node].id`）、`ABX_SESSION_SCOPE`、`ABX_NODE_ID`、`ABX_NODE_LISTEN`、`ABX_NODE_ADVERTISE`、`AGENT_BROWSER_SESSION`、`AGENT_BROWSER_STATE`；优先级 CLI > 环境变量 > 配置/角色 > 默认值。节点网络 token / `node_key` 不再提供手工环境变量覆盖。
 
 ## 排错
 
@@ -334,7 +336,7 @@ chrome_access = "all"
 - 跳过注入的 session：`abx inject --all-managed --dry-run` / `abx watch --dry-run` 的 `skipped` 会显示 `disabled`（`--no-cookie-sync`）、`external`（`--cdp` / `--remote` / `--node`）、`unregistered`、`other-source`（session 注册的 `cookieSource` 与当前 watcher 的 `--source` 不一致）。
 - 本机 Chrome 登录态没进新浏览器：确认在 source 上使用普通 `abw --session <name> open <url>`（或在 sink 上显式 `--cookie-source @local`），检查 `abw: 导出本机 Chrome Cookie 失败` 告警/`ABX_AGENTCOOKIE`；source 默认已安装 agentcookie，sink 需自行安装。`--remote` 不是新起浏览器，它连接已有 Chrome，不会注入 Cookie。
 - 旧 hub 升级后提示 hub 身份校验失败/缺少 node_key：新版 hub 与发起端 CLI 需同时升级并重启一次 `abx hub`（启动时自动生成 `node_key` 并写 `role = "hub"`，保留 token、peers 与现有节点审批，无需重新审批）；hub 配置自身 `[node].listen` 为具体非回环 IP 时会报错，请改为 `0.0.0.0`、`::` 或回环地址，不要放宽 hub 自身来源的 loopback/uid 校验限制。可用 `abx status --json` 的 `node.role` 与 `abx doctor` 确认迁移状态。
-- `abw --node` 连不上：先用 `abw nodes --all` 查看节点在线/允许/Chrome 监听/原因，确认节点是否还在等待审批（hub 上 `abx hub pending`，批准 `abx hub approve <id>`；节点日志应提示等待批准）、`abx status` 看对应 hub 的 token 是否已配置、目标节点已运行 `abx node` 且与本机网络可达；临时用 `abx connect --node <id> --hub <hub> --once` 验证隧道，再检查目标 Chrome 是否打开 `chrome://inspect/#remote-debugging` 并开启「Allow remote debugging」。若配置了多个 hub，确认 `--node <hub>/<id>` 或 `abx connect --hub` 选对路由。若报「目标端口不在允许转发列表」，在目标节点 `[node].allowed_ports` 中加入该端口；若目标 `chrome_access = "allowlist"`，确认目标 peer 中该来源 `enabled && allow_chrome` 且 `hub`/`node_uid` 匹配（`abx node peer list`，hub 自身为 `node_id = "hub"`）；若提示身份校验失败，确认双方已审批且本机 `[node].id`/`node_key` 完整；若日志提示心跳超时/节点离线，检查 hub 与节点间的网络与 `abx-hub` / `abx-node` 服务状态。
+- `abw --node` 连不上：先用 `abw nodes --all` 查看节点在线/允许/Chrome 监听/原因，确认节点是否还在等待审批（hub 上 `abx hub pending`，批准 `abx hub approve <id>`；节点日志应提示等待批准）、`abx status` 看对应 hub 的 token 是否已配置、目标节点已运行 `abx node` 且与本机网络可达；临时用 `abx connect --node <id> --hub <hub> --once` 验证隧道，再检查目标 Chrome 是否打开 `chrome://inspect/#remote-debugging` 并开启「Allow remote debugging」。Chrome 144+ 下若目标 Chrome 弹出远程调试授权框需点击「允许」；`abw nodes --json` 的 `chromeWsPath` 可确认是否已识别 `DevToolsActivePort`（缺失时检查目标 Chrome 的端口是否等于配置的 `remote.port`，自定义用户数据目录设置 `ABX_CHROME_USER_DATA_DIR`）。若配置了多个 hub，确认 `--node <hub>/<id>` 或 `abx connect --hub` 选对路由。若报「目标端口不在允许转发列表」，在目标节点 `[node].allowed_ports` 中加入该端口；若目标 `chrome_access = "allowlist"`，确认目标 peer 中该来源 `enabled && allow_chrome` 且 `hub`/`node_uid` 匹配（`abx node peer list`，hub 自身为 `node_id = "hub"`）；若提示身份校验失败，确认双方已审批且本机 `[node].id`/`node_key` 完整；若日志提示心跳超时/节点离线，检查 hub 与节点间的网络与 `abx-hub` / `abx-node` 服务状态。
 
 ## 本地开发
 

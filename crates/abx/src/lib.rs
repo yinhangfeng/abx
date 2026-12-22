@@ -6,6 +6,7 @@
 pub mod agent_browser;
 pub mod agentcookie;
 pub mod cdp;
+pub mod chrome_debug;
 pub mod config;
 pub mod cookie_sync;
 pub mod doctor;

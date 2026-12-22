@@ -43,10 +43,13 @@ Cookie 来源:
                             本次不注入旧 state）
 
 外部 Chrome 目标（连接原浏览器，不导出/不注入 Cookie，也不新起浏览器）:
-  --remote [PORT|HOST:PORT] 连接本机正在运行的 Chrome：展开为 --cdp <PORT> --pin-tab
+  --remote [PORT|HOST:PORT] 连接本机正在运行的 Chrome：默认展开为 --cdp <PORT> --pin-tab；
+                            若本机 Chrome 写出 DevToolsActivePort（Chrome 144+ 远程调试开关），
+                            自动改用其中的 WebSocket 端点
                             （默认端口取配置 remote.port / ABX_REMOTE_PORT / 9222）
   --node [<HUB>/]<ID[:PORT]> 经 abx 节点网络连接远端节点 Chrome：先建立本地转发，
-                            再展开为 --cdp <本地端口> --pin-tab
+                            若目标节点返回 DevToolsActivePort 中的 WebSocket 路径则自动改用；
+                            否则展开为 --cdp <本地端口> --pin-tab
   --cdp / --auto-connect    透传给 agent-browser 连接已有 Chrome（同样属于外部目标）
   以上外部目标只能选一种，且不能与任何 Cookie 参数或显式 --state 同时使用。
 
@@ -263,6 +266,8 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    } else if parsed.remote.is_some() && !info_only {
+        adapt_local_remote(&loaded, &mut parsed);
     }
     let browser = match AgentBrowser::resolve(&loaded) {
         Ok(browser) => browser,
@@ -534,6 +539,76 @@ fn load_node_client_config_lenient() -> LoadedConfig {
     }
 }
 
+/// 通过现有 `ListChrome` 探测拿到目标节点 `DevToolsActivePort` 中的浏览器级 WebSocket 路径。
+///
+/// 查询失败、旧节点未返回路径、节点不允许访问或端口不匹配时返回 `None`，调用方回退旧版
+/// 端口转发（agent-browser 通过 `/json/version` 或端口连接）。
+fn probe_node_chrome_ws_path(
+    uplink: &abx::node_client::ClientUplink,
+    node_selector: &str,
+    target_port: u16,
+) -> Option<String> {
+    if uplink.token.trim().is_empty() || uplink.node_key.trim().is_empty() {
+        return None;
+    }
+    let socket = resolve_hub_socket(&uplink.name, &uplink.address).ok()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    let nodes = runtime.block_on(async {
+        let query = abx::tunnel::list_chrome_nodes(
+            socket,
+            &uplink.token,
+            &uplink.source_node,
+            &uplink.node_key,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), query).await.ok()?.ok()
+    })?;
+    nodes
+        .into_iter()
+        .find(|node| {
+            node.online
+                && node.allowed
+                && node.chrome_listening
+                && node.chrome_port == target_port
+                && (node.node_id == node_selector || node.node_uid == node_selector)
+        })
+        .and_then(|node| node.chrome_ws_path)
+}
+
+/// 本机 `--remote` 的端口与是否走 loopback；来自 `DevToolsActivePort` 的端点只适用于本机。
+fn local_remote_target(spec: &RemoteSpec, default_port: u16) -> Option<(u16, bool)> {
+    match spec {
+        RemoteSpec::Default => Some((default_port, true)),
+        RemoteSpec::Port(port) => Some((*port, true)),
+        RemoteSpec::HostPort(hp) => {
+            let loopback = matches!(hp.host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
+            Some((hp.port, loopback))
+        }
+        RemoteSpec::ChromeWs { .. } => None,
+    }
+}
+
+/// 若本机 Chrome 开启了新版远程调试开关并写出 `DevToolsActivePort`，把 `--remote` 升级为
+/// 浏览器级 WebSocket 端点（兼容旧版 `http://.../json/version` 端点）。
+fn adapt_local_remote(loaded: &LoadedConfig, parsed: &mut WrapperArgs) {
+    let Some((port, loopback)) = parsed
+        .remote
+        .as_ref()
+        .and_then(|spec| local_remote_target(spec, loaded.config.remote.port))
+    else {
+        return;
+    };
+    if !loopback {
+        return;
+    }
+    let Some(path) = abx::chrome_debug::devtools_ws_path(port) else {
+        return;
+    };
+    parsed.remote = Some(RemoteSpec::ChromeWs { port, path });
+    eprintln!(
+        "abw: 使用本机 Chrome DevTools WebSocket 端点（如 Chrome 弹出远程调试授权框请点击“允许”）"
+    );
+}
+
 /// 为 `--node` 建立到远端 node 的本地 TCP 转发，并把参数改写成指向本地端口的 `--remote`。
 fn prepare_node_forward(
     loaded: &LoadedConfig,
@@ -602,7 +677,15 @@ fn prepare_node_forward(
         target_port,
     )
     .map_err(|err| format!("启动节点转发失败: {err}"))?;
-    parsed.remote = Some(RemoteSpec::Port(local_port));
+    if let Some(path) = probe_node_chrome_ws_path(uplink, &node.node_id, target_port) {
+        parsed.remote = Some(RemoteSpec::ChromeWs { port: local_port, path });
+        eprintln!(
+            "abw: 通过节点 `{}` 的 Chrome DevTools WebSocket 端点连接（如目标 Chrome 弹出远程调试授权框请点击“允许”）",
+            node.node_id
+        );
+    } else {
+        parsed.remote = Some(RemoteSpec::Port(local_port));
+    }
     parsed.node = None;
     Ok(())
 }
@@ -812,10 +895,12 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
                         "hub": uplink.name,
                         "hubUid": uplink.uid,
                         "nodeId": node.node_id,
+                        "nodeUid": node.node_uid,
                         "online": node.online,
                         "allowed": node.allowed,
                         "chromePort": node.chrome_port,
                         "chromeListening": node.chrome_listening,
+                        "chromeWsPath": node.chrome_ws_path,
                         "message": node.message,
                     }));
                 }

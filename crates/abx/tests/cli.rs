@@ -1108,6 +1108,25 @@ fn abw_remote_and_cdp_are_external_without_state() {
     assert!(out.status.success());
     assert_eq!(read_argv(home.path())[0..3], ["--cdp", "9333", "--pin-tab"]);
 
+    // Chrome 144+ DevToolsActivePort：本机 --remote 自动改用 ws 端点。
+    let chrome_data = home.path().join("chrome-data");
+    fs::create_dir_all(&chrome_data).unwrap();
+    fs::write(chrome_data.join("DevToolsActivePort"), "9333\n/devtools/browser/local-uuid\n")
+        .unwrap();
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_REMOTE_PORT", "9333")
+        .env("ABX_CHROME_USER_DATA_DIR", &chrome_data)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--remote", "--session", "s5b", "open"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        read_argv(home.path())[0..3],
+        ["--cdp", "ws://127.0.0.1:9333/devtools/browser/local-uuid", "--pin-tab"]
+    );
+
     // 显式 --cdp：原样透传、external
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake)
@@ -2821,9 +2840,17 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     )
     .unwrap();
 
+    let hub_chrome_data = hub_home.path().join("chrome-data");
+    fs::create_dir_all(&hub_chrome_data).unwrap();
+    fs::write(
+        hub_chrome_data.join("DevToolsActivePort"),
+        format!("{echo_port}\n/devtools/browser/test-uuid\n"),
+    )
+    .unwrap();
     let hub = ChildGuard(
         abx(hub_home.path())
             .args(["hub"])
+            .env("ABX_CHROME_USER_DATA_DIR", &hub_chrome_data)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -2871,6 +2898,7 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     assert_eq!(hub_node["allowed"], true, "{hub_node}");
     assert_eq!(hub_node["chromePort"], echo_port);
     assert_eq!(hub_node["chromeListening"], true, "{hub_node}");
+    assert_eq!(hub_node["chromeWsPath"], "/devtools/browser/test-uuid", "{hub_node}");
     // 默认隐藏离线节点；--all 时显示离线节点及原因。
     assert!(nodes.iter().all(|node| node["nodeId"] != "mac-2"), "默认应隐藏离线节点: {json}");
     let out = abw(home.path()).args(["nodes", "--all", "--json"]).output().unwrap();
@@ -2928,6 +2956,38 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     stream.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"hello-abw-node");
 
+    // Chrome 144+ 模式：目标节点有 DevToolsActivePort 时，abw --node 展开为 ws:// 端点。
+    let argv_ws_file = home.path().join("argv-ws.txt");
+    let abw_ws_child = Command::new(env!("CARGO_BIN_EXE_abw"))
+        .args(["--node", "hub", "open", "https://example.com"])
+        .env("HOME", home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", &argv_ws_file)
+        .env("FAKE_SLEEP", "5")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let abw_ws_guard = ChildGuard(abw_ws_child);
+    wait_for(|| argv_ws_file.exists(), Duration::from_secs(5), "fake browser 写出 ws argv");
+    let argv_ws_text = fs::read_to_string(&argv_ws_file).unwrap();
+    let argv_ws: Vec<String> = argv_ws_text.lines().map(ToString::to_string).collect();
+    let cdp_idx = argv_ws.iter().position(|a| a == "--cdp").expect("应展开 --cdp");
+    let cdp_value = &argv_ws[cdp_idx + 1];
+    let rest = cdp_value
+        .strip_prefix("ws://127.0.0.1:")
+        .unwrap_or_else(|| panic!("应展开 ws 端点: {argv_ws:?}"));
+    let (port_text, ws_path) = rest.split_once('/').expect("ws URL 应包含路径");
+    assert_eq!(format!("/{ws_path}"), "/devtools/browser/test-uuid", "{argv_ws:?}");
+    let ws_local_port: u16 = port_text.parse().unwrap();
+    assert_ne!(ws_local_port, echo_port, "应仍使用本地临时端口");
+    let mut stream = TcpStream::connect(("127.0.0.1", ws_local_port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream.write_all(b"hello-ws-node").unwrap();
+    let mut buf = [0_u8; 13];
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hello-ws-node");
+
     // 多 hub 部分失败：JSON ok=false 与退出码 1 口径一致，成功 hub 的数据仍返回。
     let partial_cfg = format!(
         "{cfg}\n[[node.hubs]]\nname = \"missing\"\naddress = \"127.0.0.1:1\"\nnetwork_token = \"\"\n"
@@ -2946,6 +3006,7 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     assert!(!partial_json["data"]["nodes"].as_array().unwrap().is_empty(), "{partial_json}");
 
     drop(abw_guard);
+    drop(abw_ws_guard);
     drop(node);
     drop(hub);
     drop(echo_thread);

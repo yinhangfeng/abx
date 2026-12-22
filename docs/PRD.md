@@ -57,7 +57,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 1. **单机远端开发机（如 n37）**：Mac 上 `abx init --as node` 自动成为 cookie source，再用 `abx node hub add <host[:port]>` 连接 hub（自动发现显示名/uid，无需本地别名）（入网不共享登录态；确认需要后用 `abx node peer set <peer> --send-cookie on` 授权向 hub 推送，也可用 `abx node peer add <名称> <hub>/<node-id> --send-cookie on` 同步给任意 sink 节点）；agent 在任意 worktree 里用 `abw --session-scope worktree open <url>`，直接已登录且自动使用该 worktree 的独立 session。
 2. **多 worktree 并行 agent**：`abw --session-scope worktree ...` 自动按 worktree 生成独立 session（底层 `agent-browser session id --scope <scope> --prefix abw-<scope>`）；互不干扰，各自有独立 Chrome。
 3. **干净环境/测试账号**：`abw --no-cookie-sync ...` 启动的 session 不带 Mac cookie，也不会被 watcher 注入。
-4. **用 Mac 上已登录的 Chrome**：Mac 作为 node 加入网络，其他节点 `abw --node mac-1 open <url>`（经节点网络转发到 9222，展开为 `--cdp <本地端口> --pin-tab`）。
+4. **用 Mac 上已登录的 Chrome**：Mac 作为 node 加入网络，其他节点 `abw --node mac-1 open <url>`（经节点网络转发；Chrome 144+ 通过 `DevToolsActivePort` 自动展开为 `--cdp ws://127.0.0.1:<本地端口>/devtools/browser/<id> --pin-tab`，旧版 Chrome 回退 `--cdp <本地端口> --pin-tab`）。
 5. **其他工具/自定义脚本**：`abx sync` 生成 `state.json` 供任意支持 Playwright storageState 的工具使用；`abx inject --cdp <url>` 给任意 CDP 端点注入。
 
 ## 5. 术语
@@ -112,8 +112,8 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 | `--session-scope <worktree|cwd|git-root|off>` / `ABX_SESSION_SCOPE=<scope>` | 未显式传 `--session` / `AGENT_BROWSER_SESSION` 且不存在 `--session`/`--session=` 标志（含悬空形式）时，调用 `agent-browser session id --scope <scope> --prefix abw-<scope>` 生成 session id 并注入 `--session <id>`（显式 `--session` / 环境变量优先）；`off` 关闭；CLI 优先于环境变量，CLI 非法/缺值或非信息命令的环境变量非法退出码 2；信息命令不触发推导且不解析 `ABX_SESSION_SCOPE`；`--no-cookie-sync` / 显式 `--state` / 外部 Chrome 目标下仍生成并注入 session（分别注册为 disabled / external，不做 Cookie 注入）；推导失败或返回空/非法 id 时告警并回退默认 session（未隔离），注册表顶层记录 `sessionScopeFallback`（含 `scope` 与 `updatedAt`）；合法 id 允许 ASCII 字母数字与 `-_.`、长度 1–128、不能以 `-`/`.` 开头；推导子进程 10s 超时 |
 | 用户已显式传 `--state` 或设置 `AGENT_BROWSER_STATE` | 不覆盖、不刷新、记为 disabled；与 CLI Cookie 参数互斥（退出码 2） |
 | `--cdp <v>` / `--auto-connect` | 外部 Chrome 目标：不导出/不注入/不刷新，记录为 external |
-| `--remote [port]` | 连接本机正在运行的 Chrome：展开为 `--cdp <port> --pin-tab`（默认端口 9222 或 `ABX_REMOTE_PORT`）；不导出/不注入 Cookie，也不新起浏览器；记录为 external |
-| `--node <ID[:PORT]>` | 经 abx 节点网络连接远端节点 Chrome：本地起临时转发器，再展开为 `--cdp <本地端口> --pin-tab`（不导出/不注入；外部目标语义） |
+| `--remote [port]` | 连接本机正在运行的 Chrome：若本机匹配端口的 `DevToolsActivePort` 存在（Chrome 144+ 远程调试开关）则展开为 `--cdp ws://127.0.0.1:<port>/devtools/browser/<id> --pin-tab`，否则展开为 `--cdp <port> --pin-tab`（默认端口 9222 或 `ABX_REMOTE_PORT`，自定义用户数据目录用 `ABX_CHROME_USER_DATA_DIR`）；不导出/不注入 Cookie，也不新起浏览器；记录为 external |
+| `--node <ID[:PORT]>` | 经 abx 节点网络连接远端节点 Chrome：本地起临时转发器；目标节点经 `ListChrome` 返回 `DevToolsActivePort` 的 WebSocket 路径时展开为 `--cdp ws://127.0.0.1:<本地端口>/devtools/browser/<id> --pin-tab`，否则回退 `--cdp <本地端口> --pin-tab`（不导出/不注入；外部目标语义） |
 | 外部目标互斥 | `--remote` / `--node` / `--cdp` / `--auto-connect` 最多选一种（`--node` 另不能与 `--pin-tab`），且不能与 `--cookie-source` / `--no-cookie-sync` / `--strict-cookie-sync` 或显式 `--state` 同时使用；CLI 冲突退出码 2 |
 | `--` | 强制后续参数透传给 agent-browser |
 
@@ -180,7 +180,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 - 任意节点运行 `abx connect --node <id> [--remote <port>] [--local <host:port>] [--once]` 或 `abw --node <id[:port]>`，经节点网络（优先直连，失败回退 hub 中继）访问目标节点 `127.0.0.1:<port>`；运行 `abx hub` 的机器同样适用：客户端路由由统一 `NodeClient` 提供，普通 node 取 `[[node.hubs]]`，hub 使用一条 self-uplink（名称为 `[node].id`，地址由 `[node].listen` 映射为回环地址：`0.0.0.0`→`127.0.0.1`、`::`→`::1`；监听具体非回环 IP 时明确报错），线协议 `source_node` 为 hub 稳定 uid（`"hub"` 仍保留为管理/peer 目标别名），token 用 `[node].network_token`，`node_key` 按 uid/兼容盐从 `[node].node_key` 计算。
 - `abw nodes [--hub <HUB>] [--all] [--json]` 查询当前可连接节点 Chrome（默认仅 `online && allowed`，`--all` 含离线/被拒绝及原因）；`abw cookie-sources [--json]` 查询可用 cookie source 与默认 source。
-- 目标机器 Chrome 需打开 `chrome://inspect/#remote-debugging` 并开启「Allow remote debugging」；`abw --node` 展开为 `--cdp <本地端口> --pin-tab`，记录为 external（不注入 state）。连接方须具备 `[node].id` 与 `[node].node_key`（hub 也有 `node_key` 并与普通 node 共享派生规则；分别用于向 hub/目标证明来源身份）。
+- 目标机器 Chrome 需打开 `chrome://inspect/#remote-debugging` 并开启「Allow remote debugging」；`abw --node` 优先读取目标节点 `DevToolsActivePort` 中的浏览器级 WebSocket 路径并展开为 `--cdp ws://127.0.0.1:<本地端口><path> --pin-tab`，无该文件（旧版 Chrome）时回退 `--cdp <本地端口> --pin-tab`，记录为 external（不注入 state）。连接方须具备 `[node].id` 与 `[node].node_key`（hub 也有 `node_key` 并与普通 node 共享派生规则；分别用于向 hub/目标证明来源身份）。Chrome 144+ 的新版调试开关不提供 `/json/version`，只在用户数据目录写入 `DevToolsActivePort`（两行：端口、`/devtools/browser/<uuid>`）；目标节点在 `AccessProbeResult` / `ChromeNodeInfo` 中可选返回 `chrome_ws_path`（`abw nodes --json` 显示为 `chromeWsPath`），字段缺省兼容旧节点。自定义 Chrome 用户数据目录可通过 `ABX_CHROME_USER_DATA_DIR` 指定。Chrome 每次新的远程调试连接仍需在目标机器弹窗中点击「允许」，abx 不绕过该确认。
 - Chrome 入站控制：`[node].chrome_access = "all" | "allowlist"`（默认 `all`）；`allowlist` 时仅 `[[node.peers]]` 中 `enabled && allow_chrome` 且 `hub`（hub uid）/`node_uid`（兼容旧 `node_id`）匹配的来源可访问本机 Chrome（cookie sink 9998 不受限，由 `send_cookie` 控制）；目标节点已有 peer 不变，hub 自身来源为 `node_id = "hub"` 与 hub uid。连接方通过 hub `Authorize` 获取目标节点签发的一次性 grant（30s TTL，绑定 hub/来源/来源密钥摘要/端口），直连与中继都必须携带并消费一次；目标节点每次实时读取配置复核。所有来源（含 hub）的 grant 都绑定并校验非空来源密钥摘要，校验失败不烧毁 grant。
 - 不提供 `abx remote up/status/down/setup/uninstall`。
 

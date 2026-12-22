@@ -174,6 +174,14 @@ pub enum RemoteSpec {
     Port(u16),
     /// `host:port`：`--remote 127.0.0.1:9222`。
     HostPort(HostPort),
+    /// Chrome 144+ 的浏览器级 WebSocket 端点：`ws://127.0.0.1:<本地转发端口><path>`。
+    /// 由 `abw` 在读取目标节点/本机 `DevToolsActivePort` 后内部构造，不来自命令行解析。
+    ChromeWs {
+        /// 本地端口（直连时是 Chrome 端口，`--node` 时是本地转发端口）。
+        port: u16,
+        /// `/devtools/browser/<uuid>` 路径。
+        path: String,
+    },
 }
 
 impl RemoteSpec {
@@ -186,6 +194,7 @@ impl RemoteSpec {
             Self::Default => default_port.to_string(),
             Self::Port(port) => port.to_string(),
             Self::HostPort(hp) => format!("http://{hp}"),
+            Self::ChromeWs { port, path } => format!("ws://127.0.0.1:{port}{path}"),
         };
         vec![FLAG_CDP.to_string(), cdp, "--pin-tab".to_string()]
     }
@@ -975,6 +984,21 @@ mod tests {
         );
         let plan = build_plan(&input(&parsed, "/s.json"));
         assert_eq!(plan.argv, args(&["--cdp", "http://127.0.0.1:9555", "--pin-tab", "open"]));
+
+        let ws_parsed = WrapperArgs {
+            remote: Some(RemoteSpec::ChromeWs {
+                port: 9666,
+                path: "/devtools/browser/test-uuid".to_string(),
+            }),
+            pass: args(&["open"]),
+            ..WrapperArgs::default()
+        };
+        let plan = build_plan(&input(&ws_parsed, "/s.json"));
+        assert_eq!(
+            plan.argv,
+            args(&["--cdp", "ws://127.0.0.1:9666/devtools/browser/test-uuid", "--pin-tab", "open"])
+        );
+        assert_eq!(plan.mode, LaunchMode::External);
     }
 
     #[test]

@@ -59,6 +59,9 @@ pub enum ErrorCode {
 pub struct ChromeNodeInfo {
     /// 目标节点 id（`hub` 表示 hub 自身）。
     pub node_id: String,
+    /// 目标节点不可变稳定 uid（旧 hub 缺省为空字符串）。
+    #[serde(default)]
+    pub node_uid: String,
     /// 节点当前是否在线。
     pub online: bool,
     /// 当前发起节点是否被允许访问其 Chrome。
@@ -67,6 +70,9 @@ pub struct ChromeNodeInfo {
     pub chrome_port: u16,
     /// 目标节点本机 Chrome 调试端口是否正在监听（未允许/离线时为 false）。
     pub chrome_listening: bool,
+    /// Chrome 144+ 的浏览器级 WebSocket 路径（来自 `DevToolsActivePort`）；旧版 Chrome 或旧节点缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chrome_ws_path: Option<String>,
     /// 拒绝或离线原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -331,6 +337,9 @@ pub enum NodeMessage {
         chrome_port: u16,
         /// 本机 Chrome 端口是否正在监听。
         chrome_listening: bool,
+        /// Chrome 144+ 的浏览器级 WebSocket 路径（来自 `DevToolsActivePort`）；旧版 Chrome/旧节点缺省。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chrome_ws_path: Option<String>,
         /// 拒绝原因。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
@@ -419,6 +428,38 @@ mod tests {
             assert!(json.contains(&format!("\"type\":\"{tag}\"")), "{json}");
             assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), msg);
         }
+    }
+
+    #[test]
+    fn chrome_node_info_tolerates_old_peers_without_new_fields() {
+        let info: ChromeNodeInfo = serde_json::from_str(
+            r#"{
+                "nodeId": "mac-1",
+                "online": true,
+                "allowed": true,
+                "chromePort": 9222,
+                "chromeListening": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(info.node_id, "mac-1");
+        assert_eq!(info.node_uid, "");
+        assert!(info.chrome_ws_path.is_none());
+
+        let probe: NodeMessage = serde_json::from_str(
+            r#"{
+                "type": "access_probe_result",
+                "request_id": "r1",
+                "allowed": true,
+                "chrome_port": 9222,
+                "chrome_listening": true
+            }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            probe,
+            NodeMessage::AccessProbeResult { allowed: true, chrome_ws_path: None, .. }
+        ));
     }
 
     #[test]

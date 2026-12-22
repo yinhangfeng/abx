@@ -1147,16 +1147,26 @@ async fn handle_list_chrome(
     if source_node != state.hub_uid && source_node != "hub" {
         let chrome_port = access.policy.chrome_port;
         let decision = access.policy.decide(None, source_node, chrome_port, &access.allowed_ports);
-        let (allowed, chrome_listening, message) = match decision {
-            Ok(()) => (true, probe_local_port(chrome_port).await, None),
-            Err(message) => (false, false, Some(message)),
+        let (allowed, chrome_listening, chrome_ws_path, message) = match decision {
+            Ok(()) => {
+                let listening = probe_local_port(chrome_port).await;
+                let ws_path = if listening {
+                    crate::chrome_debug::devtools_ws_path(chrome_port)
+                } else {
+                    None
+                };
+                (true, listening, ws_path, None)
+            }
+            Err(message) => (false, false, None, Some(message)),
         };
         nodes_out.push(ChromeNodeInfo {
             node_id: "hub".to_string(),
+            node_uid: state.hub_uid.clone(),
             online: true,
             allowed,
             chrome_port,
             chrome_listening,
+            chrome_ws_path,
             message,
         });
     }
@@ -1178,53 +1188,72 @@ async fn handle_list_chrome(
         {
             continue;
         }
-        let Some(tx) = online_nodes.get(&record_uid) else {
-            nodes_out.push(ChromeNodeInfo {
-                node_id: record.node_id,
-                online: false,
-                allowed: false,
-                chrome_port: 0,
-                chrome_listening: false,
-                message: Some("节点离线".to_string()),
-            });
-            continue;
-        };
-        let info = match query_node_probe(state, &record_uid, tx, source_node).await {
-            Ok(NodeMessage::AccessProbeResult {
-                allowed,
-                chrome_port,
-                chrome_listening,
-                message,
-                ..
-            }) => ChromeNodeInfo {
-                node_id: record.node_id,
-                online: true,
-                allowed,
-                chrome_port,
-                chrome_listening,
-                message,
-            },
-            Ok(other) => ChromeNodeInfo {
-                node_id: record.node_id,
-                online: true,
-                allowed: false,
-                chrome_port: 0,
-                chrome_listening: false,
-                message: Some(format!("探测返回意外消息: {other:?}")),
-            },
-            Err(message) => ChromeNodeInfo {
-                node_id: record.node_id,
-                online: true,
-                allowed: false,
-                chrome_port: 0,
-                chrome_listening: false,
-                message: Some(message),
-            },
-        };
-        nodes_out.push(info);
+        let tx = online_nodes.get(&record_uid);
+        nodes_out
+            .push(chrome_probe_entry(state, record.node_id, record_uid, tx, source_node).await);
     }
     nodes_out.sort_by(|a, b| a.node_id.cmp(&b.node_id));
     let _ = write_reply(&mut socket, req_id, &NodeMessage::ListChromeOk { nodes: nodes_out }).await;
+}
+
+async fn chrome_probe_entry(
+    state: &HubState,
+    node_id: String,
+    node_uid: String,
+    tx: Option<&mpsc::UnboundedSender<NodeMessage>>,
+    source_node: &str,
+) -> ChromeNodeInfo {
+    let Some(tx) = tx else {
+        return ChromeNodeInfo {
+            node_id,
+            node_uid,
+            online: false,
+            allowed: false,
+            chrome_port: 0,
+            chrome_listening: false,
+            chrome_ws_path: None,
+            message: Some("节点离线".to_string()),
+        };
+    };
+    match query_node_probe(state, &node_uid, tx, source_node).await {
+        Ok(NodeMessage::AccessProbeResult {
+            allowed,
+            chrome_port,
+            chrome_listening,
+            chrome_ws_path,
+            message,
+            ..
+        }) => ChromeNodeInfo {
+            node_id,
+            node_uid,
+            online: true,
+            allowed,
+            chrome_port,
+            chrome_listening,
+            chrome_ws_path,
+            message,
+        },
+        Ok(other) => ChromeNodeInfo {
+            node_id,
+            node_uid,
+            online: true,
+            allowed: false,
+            chrome_port: 0,
+            chrome_listening: false,
+            chrome_ws_path: None,
+            message: Some(format!("探测返回意外消息: {other:?}")),
+        },
+        Err(message) => ChromeNodeInfo {
+            node_id,
+            node_uid,
+            online: true,
+            allowed: false,
+            chrome_port: 0,
+            chrome_listening: false,
+            chrome_ws_path: None,
+            message: Some(message),
+        },
+    }
 }
 
 async fn handle_lookup(

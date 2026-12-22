@@ -75,7 +75,21 @@ pub async fn resolve_ws_url(endpoint: &str) -> Result<String> {
     let host_port =
         HostPort::parse(rest).with_context(|| format!("解析 CDP 端点失败: {endpoint}"))?;
     let addr = host_port.to_string();
-    let body = http_get(&addr, "/json/version").await?;
+    let body_result = http_get(&addr, "/json/version").await;
+    if let Ok(body) = &body_result
+        && let Ok(value) = serde_json::from_str::<Value>(body.trim())
+        && let Some(url) = value.get("webSocketDebuggerUrl").and_then(Value::as_str)
+    {
+        return Ok(url.to_string());
+    }
+    // Chrome 144+ 的 chrome://inspect 远程调试开关不再暴露 /json/version，只写
+    // DevToolsActivePort；针对 loopback 端点用其中的浏览器级 WebSocket 路径兜底。
+    if is_loopback_host(&host_port.host)
+        && let Some(path) = crate::chrome_debug::devtools_ws_path(host_port.port)
+    {
+        return Ok(format!("ws://127.0.0.1:{}{path}", host_port.port));
+    }
+    let body = body_result?;
     let value: Value = serde_json::from_str(body.trim())
         .with_context(|| format!("/json/version 返回的不是 JSON: {}", truncate(&body, 200)))?;
     value
@@ -83,6 +97,14 @@ pub async fn resolve_ws_url(endpoint: &str) -> Result<String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| anyhow!("/json/version 响应缺少 webSocketDebuggerUrl"))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// 向浏览器级 CDP WebSocket 注入 cookie（每 500 条分块，单块超时 15s）。

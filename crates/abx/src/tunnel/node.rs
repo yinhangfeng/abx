@@ -928,18 +928,24 @@ async fn hub_session(
                             chrome_port,
                             &access.allowed_ports,
                         );
-                        let (allowed, chrome_listening, message) = match decision {
+                        let (allowed, chrome_listening, chrome_ws_path, message) = match decision {
                             Ok(()) => {
                                 let listening = probe_local_port(chrome_port).await;
-                                (true, listening, None)
+                                let ws_path = if listening {
+                                    crate::chrome_debug::devtools_ws_path(chrome_port)
+                                } else {
+                                    None
+                                };
+                                (true, listening, ws_path, None)
                             }
-                            Err(message) => (false, false, Some(message)),
+                            Err(message) => (false, false, None, Some(message)),
                         };
                         let _ = outbound_tx.send(NodeMessage::AccessProbeResult {
                             request_id,
                             allowed,
                             chrome_port,
                             chrome_listening,
+                            chrome_ws_path,
                             message,
                         });
                     }
