@@ -110,7 +110,7 @@ npm install -g agent-browser
 从 0.2.0 起同时发布到 crates.io，`cargo install abx` 会安装 `abx` 与 `abw` 两个二进制：
 
 ```bash
-cargo install abx --version 0.2.0-alpha.13 --locked
+cargo install abx --version 0.2.0-alpha.14 --locked
 abx --version
 abw --version
 ```
