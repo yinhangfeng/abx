@@ -358,7 +358,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
    - `--state <path>` 放在命令前，对 `session list` 等也接受。**state 只在浏览器首次启动时加载**；改写 state 后对已运行 session 再调用不会重新加载（`launched:false`），所以 watch 需要 CDP。
    - `--cdp` 接受端口 `9222` 或 URL `http://127.0.0.1:9222`，**不接受** `127.0.0.1:9222`（报 Invalid CDP value）；`--pin-tab` 可在 `--cdp` 下用。
    - `agent-browser session list --json` → `{"success":true,"data":{"sessions":["name"]}}`；`agent-browser --session <name> --json get cdp-url` → `{"success":true,"data":{"cdpUrl":"ws://127.0.0.1:<port>/devtools/browser/..."}}`。
-   - `--scope worktree` 属于 `agent-browser session id --scope worktree` 的参数，不是全局开关。skill 文档应写 `SESSION="$(abw session id --scope worktree)"`。
+   - `--scope worktree` 属于 `agent-browser session id --scope worktree` 的参数，不是全局开关；`abw --session-scope <worktree|cwd|git-root|off>`（或 `ABX_SESSION_SCOPE=<scope>`，CLI 优先）开启后自动调用 `agent-browser session id --scope <scope> --prefix abw-<scope>` 并注入 `--session <id>`（显式 `--session` / `AGENT_BROWSER_SESSION` 优先）。
    - 官方 skill：npm 包内 `skills/agent-browser/SKILL.md`（discovery stub，随包发布）+ `skill-data/`；`agent-browser skills get core` / `skills path` 可动态取与版本匹配的正文；当前机器全局位于 `~/.agents/skills/agent-browser/SKILL.md`。
 2. **agentcookie**
    - Go 二进制，v1.11.0，MIT，无 npm 包；官方发布 Apple Developer ID 签名二进制。

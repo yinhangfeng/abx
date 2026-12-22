@@ -403,6 +403,7 @@ fn abw(home: &Path) -> Command {
         "AGENT_BROWSER_SESSION",
         "AGENT_BROWSER_STATE",
         "ABX_NO_COOKIE_SYNC",
+        "ABX_SESSION_SCOPE",
         "FAKE_ARGV",
         "FAKE_EXIT",
         "FAKE_SLEEP",
@@ -472,6 +473,116 @@ fn abw_default_injects_state_and_registers_managed() {
     let registry = read_registry(home.path());
     assert_eq!(registry["sessions"]["s1"]["cookieSync"], true);
     assert_eq!(registry["sessions"]["s1"]["kind"], "managed");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_session_scope_injects_derived_session_and_registers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let fake = home.path().join("fake-agent-browser");
+    fs::write(
+        &fake,
+        "#!/bin/sh\n\
+if [ \"$1\" = \"session\" ] && [ \"$2\" = \"id\" ]; then\n\
+  case \"$4\" in\n\
+    cwd) printf 'abw-cwd-deadbeef1234\\n';;\n\
+    *) printf 'abw-worktree-deadbeef1234\\n';;\n\
+  esac\n\
+  exit 0\n\
+fi\n\
+if [ -n \"$FAKE_ARGV\" ]; then printf '%s\\n' \"$@\" > \"$FAKE_ARGV\"; fi\n\
+exit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    create_sidecar(
+        &home.path().join(".agentcookie/cookies-plain.db"),
+        &[(".example.com", "sid", "abc", 1)],
+    );
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--session-scope", "worktree", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let state_path = home.path().join(".cache/abx/state.json");
+    assert_eq!(
+        read_argv(home.path()),
+        vec![
+            "--state".to_string(),
+            state_path.to_string_lossy().into_owned(),
+            "--session".to_string(),
+            "abw-worktree-deadbeef1234".to_string(),
+            "open".to_string(),
+            "https://example.com".to_string(),
+        ]
+    );
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["abw-worktree-deadbeef1234"]["cookieSync"], true);
+    assert_eq!(registry["sessions"]["abw-worktree-deadbeef1234"]["kind"], "managed");
+
+    // 环境变量等价开关：ABX_SESSION_SCOPE=cwd 自动使用 cwd 作用域
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .env("ABX_SESSION_SCOPE", "cwd")
+        .args(["open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        read_argv(home.path()),
+        vec![
+            "--state".to_string(),
+            state_path.to_string_lossy().into_owned(),
+            "--session".to_string(),
+            "abw-cwd-deadbeef1234".to_string(),
+            "open".to_string(),
+            "https://example.com".to_string(),
+        ]
+    );
+
+    // 显式 --session 优先于自动 session（即使开启了 ABX_SESSION_SCOPE）
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .env("ABX_SESSION_SCOPE", "worktree")
+        .args(["--session", "explicit", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        read_argv(home.path()),
+        vec![
+            "--state".to_string(),
+            state_path.to_string_lossy().into_owned(),
+            "--session".to_string(),
+            "explicit".to_string(),
+            "open".to_string(),
+            "https://example.com".to_string(),
+        ]
+    );
+
+    // 未开启时保持原行为：不自动生成 session
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        read_argv(home.path()),
+        vec![
+            "--state".to_string(),
+            state_path.to_string_lossy().into_owned(),
+            "open".to_string(),
+            "https://example.com".to_string(),
+        ]
+    );
 }
 
 #[cfg(unix)]
@@ -1180,8 +1291,8 @@ fn abw_skill_install_dry_run_then_force_backup_and_uninstall_restore() {
     assert!(text.starts_with("---\nname: agent-browser\n"), "{text}");
     assert!(text.contains("Bash(abw:*)"), "{text}");
     assert!(text.contains("## abx 扩展"), "{text}");
-    assert!(text.contains("SESSION=\"$(abw session id --scope worktree)\""), "{text}");
-    assert!(text.contains("abw --session \"$SESSION\" open https://example.com"), "{text}");
+    assert!(text.contains("abw --session-scope worktree open https://example.com"), "{text}");
+    assert!(text.contains("ABX_SESSION_SCOPE=worktree"), "{text}");
     assert!(text.contains("abw skills get core"), "{text}");
     assert!(text.contains("abx hub approve"), "{text}");
     assert!(text.contains("abw --node"), "{text}");

@@ -9,7 +9,7 @@ Agent Browser eXtension Kit — 把 Mac Chrome 的登录态由 [agentcookie](htt
 ## 两个命令
 
 - `abx`：初始化、sync、watch、inject、节点网络（hub/node/connect）、agentcookie 包装、skill 安装、doctor/status
-- `abw`：agent-browser wrapper（默认注入同步后的 cookie state，可 `--no-cookie-sync` 关闭；`--remote` 连接指定 Chrome；`--node` 经节点网络连接任意节点的 Chrome）
+- `abw`：agent-browser wrapper（默认注入同步后的 cookie state，可 `--no-cookie-sync` 关闭；`--remote` 连接指定 Chrome；`--node` 经节点网络连接任意节点的 Chrome；`--session-scope <worktree|cwd|git-root|off>` 自动按作用域生成 session（如 `worktree` 按 git worktree 隔离））
 
 ## 工作原理
 
@@ -179,9 +179,9 @@ abx sync                                        # 默认 source 的 sidecar → 
 abx sync --source mac-2                         # 指定 source → ~/.cache/abx/states/mac-2.json
 abx watch                                       # 常驻监听默认 source 的 sidecar 变化并增量注入
 abx watch --source mac-2                        # 监听并注入归属 mac-2 的 session
-SESSION="$(abw session id --scope worktree)"    # 每个 worktree 独立 session
-abw --session "$SESSION" open https://example.com   # 默认同步并注入默认 source 的 cookie
-abw --cookie-source mac-2 --session "$SESSION" open https://example.com  # 使用非默认 source
+abw --session-scope worktree open https://example.com   # 按当前 git worktree 自动隔离 session；默认同步并注入默认 source 的 cookie
+abw --session-scope worktree --cookie-source mac-2 open https://example.com  # 使用非默认 source
+SESSION="$(abw session id --scope worktree --prefix abw-worktree)"  # 需要手动 inject 时对应自动生成的 session id
 abx inject --session "$SESSION" --no-sync       # 手动向单个 session 注入一次（默认 source）
 abx inject --all-managed --source mac-2 --dry-run  # 只列出将注入的 managed session
 ```
@@ -243,7 +243,7 @@ abx skill show [--json]      # 只读输出 abx 自身 skill（不落盘、不�
 abx doctor [--json]
 abx status [--json]
 
-abw [--no-cookie-sync] [--strict-cookie-sync] [--cookie-source <source-id>] [--remote [port]] [--node [<hub>/]<id[:port]>] <agent-browser 参数...>
+abw [--no-cookie-sync] [--strict-cookie-sync] [--session-scope <worktree|cwd|git-root|off>] [--cookie-source <source-id>] [--remote [port]] [--node [<hub>/]<id[:port]>] <agent-browser 参数...>
 abw --list-nodes [--hub <HUB>] [--all] [--json]
 abw --list-cookie-sources [--json]
 abw skill install [--force] [--dry-run]     # 改版官方 agent-browser skill 并覆盖到 ~/.agents/skills/agent-browser/SKILL.md

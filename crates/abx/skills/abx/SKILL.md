@@ -81,9 +81,10 @@ allowed-tools: Bash(abx:*), Bash(abw:*), Bash(npm:*), Bash(ssh:*)
 2. 用 `abw` 执行浏览器动作：
 
    ```bash
-   SESSION="$(abw session id --scope worktree)"
-   abw --session "$SESSION" open https://example.com
+   abw --session-scope worktree open https://example.com
+   SESSION="$(abw session id --scope worktree --prefix abw-worktree)"  # 需要手动 inject 时对应自动生成的 session id
    ```
+   加 `--session-scope worktree` 会按当前 git worktree 自动生成并注入独立 session（`abw-worktree-<hash>`；也支持 `cwd`/`git-root`，`off` 关闭）；需要指定固定 session 时用 `--session <name>`。
 
    `abw` 默认刷新 state 并给新浏览器注入 `--state`，`abx watch` 常驻向活跃 managed session 增量注入 cookie；无需登录态时加 `--no-cookie-sync`。完成标准：页面动作成功且登录态生效。需要手动注入时用 `abx inject --session "$SESSION" --no-sync`；批量前先 `abx inject --all-managed --dry-run` 预览目标。
 

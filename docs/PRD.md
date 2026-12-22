@@ -54,8 +54,8 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 ## 4. 用户与典型场景
 
-1. **单机远端开发机（如 n37）**：Mac 上 `abx init --as node` 自动成为 cookie source，再用 `abx node hub add <名称> <hub>` 连接 hub（入网不共享登录态；确认需要后用 `abx node peer set <peer> --send-cookie on` 授权向 hub 推送，也可用 `abx node peer add <名称> <hub>/<node-id> --send-cookie on` 同步给任意 sink 节点）；agent 在任意 worktree 里用 `abw --session <id> open <url>`，直接已登录。
-2. **多 worktree 并行 agent**：每个 worktree 用 `agent-browser session id --scope worktree` 得到独立 session id；互不干扰，各自有独立 Chrome。
+1. **单机远端开发机（如 n37）**：Mac 上 `abx init --as node` 自动成为 cookie source，再用 `abx node hub add <名称> <hub>` 连接 hub（入网不共享登录态；确认需要后用 `abx node peer set <peer> --send-cookie on` 授权向 hub 推送，也可用 `abx node peer add <名称> <hub>/<node-id> --send-cookie on` 同步给任意 sink 节点）；agent 在任意 worktree 里用 `abw --session-scope worktree open <url>`，直接已登录且自动使用该 worktree 的独立 session。
+2. **多 worktree 并行 agent**：`abw --session-scope worktree ...` 自动按 worktree 生成独立 session（底层 `agent-browser session id --scope <scope> --prefix abw-<scope>`）；互不干扰，各自有独立 Chrome。
 3. **干净环境/测试账号**：`abw --no-cookie-sync ...` 启动的 session 不带 Mac cookie，也不会被 watcher 注入。
 4. **用 Mac 上已登录的 Chrome**：Mac 作为 node 加入网络，其他节点 `abw --node mac-1 open <url>`（经节点网络转发到 9222，展开为 `--cdp <本地端口> --pin-tab`）。
 5. **其他工具/自定义脚本**：`abx sync` 生成 `state.json` 供任意支持 Playwright storageState 的工具使用；`abx inject --cdp <url>` 给任意 CDP 端点注入。
@@ -105,6 +105,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 | --- | --- |
 | 默认 | 先 `abx sync`（必要时），然后给 agent-browser 注入 `--state <statePath>` |
 | `--no-cookie-sync` / `ABX_NO_COOKIE_SYNC=1` | 不刷新 state、不注入 `--state`，并记录该 session 为 disabled（watcher 不碰） |
+| `--session-scope <worktree|cwd|git-root|off>` / `ABX_SESSION_SCOPE=<scope>` | 未显式传 `--session` / `AGENT_BROWSER_SESSION` 时，调用 `agent-browser session id --scope <scope> --prefix abw-<scope>` 生成 session id 并注入 `--session <id>`（显式 `--session` / 环境变量优先）；`off` 关闭；信息命令不触发 |
 | `--cookie-source <id>` / `ABX_COOKIE_SOURCE=<id>` | 选择 sink 上的 source 快照（sidecar `~/.agentcookie/sources/<id>/cookies-plain.db`，state `~/.cache/abx/states/<id>.json`）；缺省为默认 source；非法 id 退出码 2，显式指定但尚无快照退出码 1 |
 | 用户已显式传 `--state` 或设置 `AGENT_BROWSER_STATE` | 不覆盖 |
 | `--cdp <v>` / `--auto-connect` | 跳过 state 注入与刷新，记录为 external |
@@ -122,7 +123,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
   - `kind: managed|external`
   - `cookieSource`（仅显式非默认 source 时记录）
   - 最近活动时间
-- session 名解析：`--session <name>` > `AGENT_BROWSER_SESSION` > 默认（agent-browser 的默认 session 名）；若无法确定则只做 state 注入，不做注册。
+- session 名解析：`--session <name>` > `AGENT_BROWSER_SESSION` > （开启 `--session-scope <worktree|cwd|git-root>` / `ABX_SESSION_SCOPE=<scope>` 时）按作用域自动生成的 session > 默认（agent-browser 的默认 session 名）；若无法确定则只做 state 注入，不做注册。
 - 同名 session 后续用 `--no-cookie-sync` 启动时覆盖为 disabled；`abw --no-cookie-sync` 对已存在且活跃的 session 不执行注入。
 - watcher 周期清理已不活跃的注册项。
 
@@ -244,7 +245,7 @@ abx connect --node <id> [--remote <port>] [--local <host:port>] [--hub <name|hos
 abx doctor [--json]
 abx status [--json]
 
-abw [--no-cookie-sync] [--strict-cookie-sync] [--cookie-source <source-id>] [--remote [port]] [--node [<hub>/]<id[:port]>] <agent-browser 参数...>
+abw [--no-cookie-sync] [--strict-cookie-sync] [--session-scope <worktree|cwd|git-root|off>] [--cookie-source <source-id>] [--remote [port]] [--node [<hub>/]<id[:port]>] <agent-browser 参数...>
 abw --list-nodes [--hub <HUB>] [--all] [--json]
 abw --list-cookie-sources [--json]
 abw skill install [--force] [--dry-run]

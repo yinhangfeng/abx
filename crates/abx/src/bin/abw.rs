@@ -11,8 +11,9 @@ use abx::config::LoadedConfig;
 use abx::registry::RegistryStore;
 use abx_core::paths::Paths;
 use abx_core::wrapper::{
-    FLAG_AUTO_CONNECT, FLAG_CDP, LaunchMode, Plan, PlanInput, RemoteSpec, WrapperArgs, build_plan,
-    has_flag, is_info_command, is_truthy, parse_args, strip_state_injection,
+    FLAG_AUTO_CONNECT, FLAG_CDP, LaunchMode, Plan, PlanInput, RemoteSpec, SessionScope,
+    WrapperArgs, build_plan, has_flag, is_info_command, is_truthy, parse_args,
+    resolve_session_name, strip_state_injection,
 };
 
 const HELP: &str = "\
@@ -30,6 +31,10 @@ abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）
                             并在注册表把该 session 标记为 disabled（watcher 不碰）
                             也可用环境变量 ABX_NO_COOKIE_SYNC=1
   --strict-cookie-sync      state 同步失败时中止（默认只告警并继续启动）
+  --session-scope <worktree|cwd|git-root|off>
+                            未显式传 --session / AGENT_BROWSER_SESSION 时，按所选作用域
+                            自动生成 session id（abw-<scope>-<hash>）并注入 --session；
+                            off 显式关闭；也可用环境变量 ABX_SESSION_SCOPE 设置
   --cookie-source <SOURCE>  使用 sink 上指定 source 的 cookie（默认用 sink 的默认 source；
                             也可用环境变量 ABX_COOKIE_SOURCE；非默认 source 的 state 独立存放）
   --remote [PORT|HOST:PORT] 连接 Mac Chrome：展开为 --cdp <PORT> --pin-tab
@@ -178,7 +183,24 @@ fn main() -> ExitCode {
         }
     };
     let state_path_text = sync_options.state_path.to_string_lossy().into_owned();
-    let mut plan = make_plan(&loaded, &parsed, &state_path_text);
+    let env_session = std::env::var("AGENT_BROWSER_SESSION").ok();
+    let session_scope = match resolve_session_scope(&parsed) {
+        Ok(scope) => scope,
+        Err(err) => {
+            eprintln!("abw: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let auto_session = if let Some(scope) =
+        session_scope.filter(|scope| *scope != SessionScope::Off)
+        && !is_info_command(&parsed.pass)
+        && resolve_session_name(&parsed.pass, env_session.as_deref()).is_none()
+    {
+        derive_scoped_session(&browser, scope)
+    } else {
+        None
+    };
+    let mut plan = make_plan(&loaded, &parsed, &state_path_text, auto_session.as_deref());
     // 同一 session 已在运行时不要重复传 --state：agent-browser 会重置当前页面。
     if plan.inject_state
         && let Some(session) = plan.session.as_deref()
@@ -708,7 +730,49 @@ fn resolve_cookie_source(parsed: &WrapperArgs) -> Result<Option<String>, String>
     Ok(Some(id.to_string()))
 }
 
-fn make_plan(loaded: &LoadedConfig, parsed: &WrapperArgs, state_path: &str) -> Plan {
+fn resolve_session_scope(parsed: &WrapperArgs) -> Result<Option<SessionScope>, String> {
+    if let Some(scope) = parsed.session_scope {
+        return Ok(Some(scope));
+    }
+    let raw = std::env::var("ABX_SESSION_SCOPE").ok();
+    let Some(raw) = raw.filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    SessionScope::parse(&raw).map(Some).ok_or_else(|| {
+        format!("无效的 ABX_SESSION_SCOPE 取值 `{raw}`（可选 worktree、cwd、git-root、off）")
+    })
+}
+
+fn derive_scoped_session(browser: &AgentBrowser, scope: SessionScope) -> Option<String> {
+    let scope_name = scope.as_str();
+    let prefix = scope.session_prefix();
+    match browser.run_output(&["session", "id", "--scope", scope_name, "--prefix", &prefix]) {
+        Ok(output) => {
+            let id = output.trim();
+            if !id.is_empty()
+                && id.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+            {
+                Some(id.to_string())
+            } else {
+                eprintln!(
+                    "abw: 警告：agent-browser 返回的 session id 非法（{id:?}），本次不启用自动 session"
+                );
+                None
+            }
+        }
+        Err(err) => {
+            eprintln!("abw: 警告：无法生成 {scope_name} session id（忽略）: {err:#}");
+            None
+        }
+    }
+}
+
+fn make_plan(
+    loaded: &LoadedConfig,
+    parsed: &WrapperArgs,
+    state_path: &str,
+    auto_session: Option<&str>,
+) -> Plan {
     let env_no_cookie_sync = std::env::var("ABX_NO_COOKIE_SYNC").is_ok_and(|v| is_truthy(&v));
     let env_state_set = std::env::var_os("AGENT_BROWSER_STATE").is_some_and(|v| !v.is_empty());
     let env_session = std::env::var("AGENT_BROWSER_SESSION").ok();
@@ -717,6 +781,7 @@ fn make_plan(loaded: &LoadedConfig, parsed: &WrapperArgs, state_path: &str) -> P
         env_no_cookie_sync,
         env_state_set,
         env_session: env_session.as_deref(),
+        auto_session,
         state_path,
         remote_port: loaded.config.remote.port,
     };

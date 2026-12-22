@@ -11,6 +11,8 @@ use crate::registry::SessionKind;
 pub const FLAG_NO_COOKIE_SYNC: &str = "--no-cookie-sync";
 /// `--strict-cookie-sync` 长选项。
 pub const FLAG_STRICT_COOKIE_SYNC: &str = "--strict-cookie-sync";
+/// `--session-scope` 长选项：未显式指定 session 时按作用域（worktree/cwd/git-root）自动生成并注入 session id。
+pub const FLAG_SESSION_SCOPE: &str = "--session-scope";
 /// `--cookie-source` 长选项：指定使用 sink 上某个非默认 source 的 cookie。
 pub const FLAG_COOKIE_SOURCE: &str = "--cookie-source";
 /// `--remote` 长选项。
@@ -48,6 +50,9 @@ pub enum WrapperError {
     /// `--cookie-source` 的取值非法。
     #[error("无效的 --cookie-source 取值 `{0}`（需要 source id，仅允许字母、数字、-、_、.）")]
     InvalidCookieSource(String),
+    /// `--session-scope` 的取值非法。
+    #[error("无效的 --session-scope 取值 `{0}`（可选 worktree、cwd、git-root、off）")]
+    InvalidSessionScope(String),
     /// `--hub` 的取值非法（仅用于查询模式）。
     #[error("无效的 --hub 取值 `{0}`（需要已配置的 hub 名称或地址）")]
     InvalidHub(String),
@@ -164,6 +169,50 @@ impl RemoteSpec {
     }
 }
 
+/// `--session-scope` 的取值：开启自动 session 推导时的作用域；`off` 表示显式关闭。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionScope {
+    /// 按当前 git worktree 生成（非 git 目录回退到 agent-browser 的 worktree 逻辑）。
+    Worktree,
+    /// 按当前工作目录生成。
+    Cwd,
+    /// 按当前 git 仓库根生成。
+    GitRoot,
+    /// 关闭自动 session 推导（用于覆盖环境变量）。
+    Off,
+}
+
+impl SessionScope {
+    /// 解析取值（不区分大小写，忽略首尾空白）。
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "worktree" => Some(Self::Worktree),
+            "cwd" => Some(Self::Cwd),
+            "git-root" => Some(Self::GitRoot),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// 传给 `agent-browser session id --scope` 的作用域名。
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Worktree => "worktree",
+            Self::Cwd => "cwd",
+            Self::GitRoot => "git-root",
+            Self::Off => "off",
+        }
+    }
+
+    /// 自动生成 session id 时使用的 `--prefix`。
+    #[must_use]
+    pub fn session_prefix(self) -> String {
+        format!("abw-{}", self.as_str())
+    }
+}
+
 /// 解析后的 `abw` 参数：wrapper 自身选项与要透传给 agent-browser 的参数。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[expect(clippy::struct_excessive_bools, reason = "WrapperArgs 直接映射 abw 的多个独立开关参数")]
@@ -172,6 +221,8 @@ pub struct WrapperArgs {
     pub no_cookie_sync: bool,
     /// 是否出现 `--strict-cookie-sync`。
     pub strict_cookie_sync: bool,
+    /// `--session-scope` 的取值（未出现为 `None`；CLI 优先级高于 `ABX_SESSION_SCOPE`）。
+    pub session_scope: Option<SessionScope>,
     /// `--remote` 的取值（未出现为 `None`）。
     pub remote: Option<RemoteSpec>,
     /// `--node` 的取值（未出现为 `None`）。
@@ -196,7 +247,7 @@ pub struct WrapperArgs {
 ///
 /// 规则：
 /// - `--` 之后的所有参数原样透传；
-/// - `--no-cookie-sync`、`--strict-cookie-sync`、`--remote[=value]` 被 abw 消费；
+/// - `--no-cookie-sync`、`--strict-cookie-sync`、`--session-scope <scope>`、`--remote[=value]` 被 abw 消费；
 /// - `--remote` 后紧跟的 token 只有看起来像端口（纯数字）或 `host:port` 时才作为取值，
 ///   否则视为裸 `--remote` 并把该 token 留给 agent-browser；
 /// - 其余参数保持顺序透传。
@@ -227,6 +278,21 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
             parsed.no_cookie_sync = true;
         } else if arg == FLAG_STRICT_COOKIE_SYNC {
             parsed.strict_cookie_sync = true;
+        } else if arg == FLAG_SESSION_SCOPE {
+            let Some(next) = argv.get(i + 1) else {
+                return Err(WrapperError::InvalidSessionScope(String::new()));
+            };
+            parsed.session_scope = Some(
+                SessionScope::parse(next)
+                    .ok_or_else(|| WrapperError::InvalidSessionScope(next.clone()))?,
+            );
+            i += 2;
+            continue;
+        } else if let Some(value) = arg.strip_prefix("--session-scope=") {
+            parsed.session_scope = Some(
+                SessionScope::parse(value)
+                    .ok_or_else(|| WrapperError::InvalidSessionScope(value.to_string()))?,
+            );
         } else if arg == FLAG_COOKIE_SOURCE {
             let Some(next) = argv.get(i + 1) else {
                 return Err(WrapperError::InvalidCookieSource(String::new()));
@@ -482,6 +548,8 @@ pub struct PlanInput<'a> {
     pub env_state_set: bool,
     /// `AGENT_BROWSER_SESSION` 的值。
     pub env_session: Option<&'a str>,
+    /// 由调用方按 `--session-scope` / `ABX_SESSION_SCOPE` 自动推导的 session id（优先级低于显式 `--session` / 环境变量）。
+    pub auto_session: Option<&'a str>,
     /// 生效的 storageState 路径（用于 `--state`）。
     pub state_path: &'a str,
     /// 裸 `--remote` 使用的默认端口（配置 `remote.port` / `ABX_REMOTE_PORT` / 9222）。
@@ -492,7 +560,6 @@ pub struct PlanInput<'a> {
 #[must_use]
 pub fn build_plan(input: &PlanInput<'_>) -> Plan {
     let pass = &input.args.pass;
-    let session = resolve_session_name(pass, input.env_session);
     if is_info_command(pass) {
         return Plan {
             argv: pass.clone(),
@@ -504,82 +571,62 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
             session: None,
         };
     }
+    let explicit_session = resolve_session_name(pass, input.env_session);
+    let auto_session = if explicit_session.is_none() {
+        input.auto_session.filter(|session| !session.is_empty())
+    } else {
+        None
+    };
+    let session = explicit_session.or_else(|| auto_session.map(str::to_string));
     let register = session.is_some();
+    let build =
+        |mut argv: Vec<String>, refresh_state: bool, inject_state: bool, mode: LaunchMode| {
+            if let Some(auto) = auto_session {
+                let insert_at =
+                    if argv.first().map(String::as_str) == Some(FLAG_STATE) && argv.len() >= 2 {
+                        2
+                    } else {
+                        0
+                    };
+                argv.splice(insert_at..insert_at, [FLAG_SESSION.to_string(), auto.to_string()]);
+            }
+            Plan {
+                argv,
+                refresh_state,
+                inject_state,
+                mode,
+                register,
+                info_only: false,
+                session: session.clone(),
+            }
+        };
     // 0) --node：由 abw 主入口先建立本地转发并把 --node 解析成 --cdp；这里保底为 external
     if input.args.node.is_some() {
-        return Plan {
-            argv: pass.clone(),
-            refresh_state: false,
-            inject_state: false,
-            mode: LaunchMode::External,
-            register,
-            info_only: false,
-            session,
-        };
+        return build(pass.clone(), false, false, LaunchMode::External);
     }
     // 1) --remote 或显式 --cdp/--auto-connect：external，不注入、不刷新
     if let Some(remote) = &input.args.remote {
         let mut argv = remote.expand(input.remote_port);
         argv.extend(pass.iter().cloned());
-        return Plan {
-            argv,
-            refresh_state: false,
-            inject_state: false,
-            mode: LaunchMode::External,
-            register,
-            info_only: false,
-            session,
-        };
+        return build(argv, false, false, LaunchMode::External);
     }
     if has_flag(pass, FLAG_CDP) || has_flag(pass, FLAG_AUTO_CONNECT) {
-        return Plan {
-            argv: pass.clone(),
-            refresh_state: false,
-            inject_state: false,
-            mode: LaunchMode::External,
-            register,
-            info_only: false,
-            session,
-        };
+        return build(pass.clone(), false, false, LaunchMode::External);
     }
     // 2) --no-cookie-sync / ABX_NO_COOKIE_SYNC=1：disabled，不注入、不刷新
     if input.args.no_cookie_sync || input.env_no_cookie_sync {
-        return Plan {
-            argv: pass.clone(),
-            refresh_state: false,
-            inject_state: false,
-            mode: LaunchMode::Disabled,
-            register,
-            info_only: false,
-            session,
-        };
+        return build(pass.clone(), false, false, LaunchMode::Disabled);
     }
     // 3) 用户显式 state：不覆盖、不刷新，也不让 watcher 注入
     if input.env_state_set || has_flag(pass, FLAG_STATE) {
-        return Plan {
-            argv: pass.clone(),
-            refresh_state: false,
-            inject_state: false,
-            mode: LaunchMode::Disabled,
-            register,
-            info_only: false,
-            session,
-        };
+        return build(pass.clone(), false, false, LaunchMode::Disabled);
     }
     // 4) 默认：刷新 state 并在最前面插入 --state <path>
     let mut argv = Vec::with_capacity(pass.len() + 2);
     argv.push(FLAG_STATE.to_string());
     argv.push(input.state_path.to_string());
     argv.extend(pass.iter().cloned());
-    Plan {
-        argv,
-        refresh_state: true,
-        inject_state: true,
-        mode: LaunchMode::Managed,
-        register,
-        info_only: false,
-        session,
-    }
+    build(argv, true, true, LaunchMode::Managed)
 }
 
 /// 去掉 `build_plan` 在最前面插入的 `--state <path>`（已运行 session 的后续命令不应重复注入）。
@@ -614,6 +661,7 @@ mod tests {
             env_no_cookie_sync: false,
             env_state_set: false,
             env_session: None,
+            auto_session: None,
             state_path,
             remote_port: 9222,
         }
@@ -643,6 +691,63 @@ mod tests {
         let plan = build_plan(&input(&parsed, "/s.json"));
         assert!(plan.inject_state);
         assert!(!plan.register);
+        assert!(plan.session.is_none());
+    }
+
+    #[test]
+    fn session_scope_auto_session_is_injected_but_explicit_session_wins() {
+        let parsed =
+            parse_args(&args(&["--session-scope", "worktree", "open", "https://x"])).unwrap();
+        assert_eq!(parsed.session_scope, Some(SessionScope::Worktree));
+        assert_eq!(parsed.pass, args(&["open", "https://x"]));
+        let mut inp = input(&parsed, "/s.json");
+        inp.auto_session = Some("abw-worktree-abc123");
+        let plan = build_plan(&inp);
+        assert_eq!(
+            plan.argv,
+            args(&["--state", "/s.json", "--session", "abw-worktree-abc123", "open", "https://x"])
+        );
+        assert!(plan.inject_state);
+        assert!(plan.refresh_state);
+        assert!(plan.register);
+        assert_eq!(plan.session.as_deref(), Some("abw-worktree-abc123"));
+
+        let parsed =
+            parse_args(&args(&["--session-scope=worktree", "--session", "explicit", "open"]))
+                .unwrap();
+        assert_eq!(parsed.session_scope, Some(SessionScope::Worktree));
+        let mut inp = input(&parsed, "/s.json");
+        inp.auto_session = Some("abw-worktree-ignored");
+        let plan = build_plan(&inp);
+        assert_eq!(plan.argv, args(&["--state", "/s.json", "--session", "explicit", "open"]));
+        assert_eq!(plan.session.as_deref(), Some("explicit"));
+
+        let parsed = parse_args(&args(&["--session-scope", "cwd", "open"])).unwrap();
+        assert_eq!(parsed.session_scope, Some(SessionScope::Cwd));
+        let mut inp = input(&parsed, "/s.json");
+        inp.env_session = Some("from-env");
+        inp.auto_session = Some("abw-cwd-ignored");
+        let plan = build_plan(&inp);
+        assert_eq!(plan.argv, args(&["--state", "/s.json", "open"]));
+        assert_eq!(plan.session.as_deref(), Some("from-env"));
+
+        for raw in ["worktree", "WORKTREE", "cwd", "git-root", "off"] {
+            let parsed = parse_args(&args(&["--session-scope", raw, "open"])).unwrap();
+            assert_eq!(parsed.session_scope, Some(SessionScope::parse(raw).unwrap()), "{raw}");
+        }
+        assert_eq!(SessionScope::parse("bogus"), None);
+        assert!(parse_args(&args(&["--session-scope", "bogus", "open"])).is_err());
+        assert!(parse_args(&args(&["--session-scope", "open"])).is_err());
+        assert!(parse_args(&args(&["--session-scope"])).is_err());
+
+        // 信息命令不注入自动 session
+        let parsed =
+            parse_args(&args(&["--session-scope", "worktree", "skills", "get", "core"])).unwrap();
+        let mut inp = input(&parsed, "/s.json");
+        inp.auto_session = Some("abw-worktree-ignored");
+        let plan = build_plan(&inp);
+        assert!(plan.info_only);
+        assert_eq!(plan.argv, args(&["skills", "get", "core"]));
         assert!(plan.session.is_none());
     }
 

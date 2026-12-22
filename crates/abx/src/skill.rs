@@ -169,14 +169,14 @@ pub fn extension_section() -> &'static str {
 
 ### session 规范
 
-- 每个 worktree / 任务用独立 session id：
+- 默认沿用 agent-browser 自己的 session。需要自动按 worktree 隔离 session 时，在命令中加 `--session-scope worktree`（或设置 `ABX_SESSION_SCOPE=worktree`；也支持 `cwd`、`git-root`，`off` 显式关闭）：
 
   ```bash
-  SESSION="$(abw session id --scope worktree)"
-  abw --session "$SESSION" open https://example.com
+  abw --session-scope worktree open https://example.com
   ```
 
-- 后续所有命令都带上 `--session "$SESSION"`，`abx watch` 才能把新 cookie 增量注入到这个活跃 session。
+- 开启后若未显式传 `--session` / `AGENT_BROWSER_SESSION`，abw 会通过 agent-browser 的 `session id --scope <scope> --prefix abw-<scope>` 生成 session id（如 `abw-worktree-<hash>`）并自动注入 `--session <id>`；显式 `--session <name>` 或 `AGENT_BROWSER_SESSION` 优先级更高。
+- 后续所有命令继续带同一个 `--session-scope`（或使用同一个 `--session`），`abx watch` 才能把新 cookie 增量注入到这个活跃 session。
 
 ### 什么时候不要同步
 
@@ -513,7 +513,7 @@ mod tests {
         assert!(out.contains("body abw"));
         // 扩展章节中的 abw 不会被破坏
         assert!(out.contains(EXTENSION_HEADING));
-        assert!(out.contains("abw --session \"$SESSION\" open"));
+        assert!(out.contains("abw --session-scope worktree open https://example.com"));
     }
 
     #[test]
@@ -529,8 +529,9 @@ mod tests {
             "默认",
             "--no-cookie-sync",
             "ABX_NO_COOKIE_SYNC=1",
-            "SESSION=\"$(abw session id --scope worktree)\"",
-            "--session \"$SESSION\"",
+            "--session-scope",
+            "ABX_SESSION_SCOPE=worktree",
+            "abw --session-scope worktree open",
             "abx watch",
             "abx inject --session",
             "--dry-run",
