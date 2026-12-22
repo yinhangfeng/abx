@@ -1576,11 +1576,35 @@ fn cmd_uninstall(dry_run: bool) -> ExitCode {
 }
 
 fn cmd_agentcookie(args: &[String]) -> ExitCode {
+    let is_setup_alias = args.len() == 2 && args[0] == "wizard" && args[1] == "set-keychain-access";
+    if args.first().is_some_and(|arg| arg == "setup")
+        && args.iter().skip(1).any(|arg| arg == "-h" || arg == "--help")
+    {
+        println!(
+            "abx agentcookie setup\n\
+\n\
+一次性完成 macOS 钥匙串授权并验证 Chrome Cookie 导出：\n\
+  1. 执行 `agentcookie wizard set-keychain-access`（会在终端提示输入一次登录密码）\n\
+  2. 验证 `agentcookie export` 能成功读取\n\
+  3. 写入恢复状态，解除后台 source 导出暂停\n\
+\n\
+请在 macOS 交互终端中运行；不要把登录密码写入脚本或聊天。"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let is_setup = is_setup_alias || (args.len() == 1 && args[0] == "setup");
+    if args.first().is_some_and(|arg| arg == "setup") && !is_setup {
+        eprintln!("abx agentcookie setup: 不接受额外参数（仅用于一次性钥匙串授权）");
+        return ExitCode::from(2);
+    }
     let loaded = match abx::config::load() {
         Ok(loaded) => loaded,
         Err(err) => return report_error(false, &err),
     };
     let get_env = |key: &str| std::env::var(key).ok();
+    if is_setup {
+        return ExitCode::from(abx::agentcookie::setup_keychain_exit_code(&loaded.paths, &get_env));
+    }
     let code = abx::agentcookie::proxy_args_exit_code(&loaded.paths, args, &get_env);
     ExitCode::from(code)
 }
@@ -1672,6 +1696,21 @@ fn cmd_status(json: bool) -> ExitCode {
                 source.updated_at.map_or_else(|| "-".to_string(), |t| t.to_string()),
                 source.sidecar_db.display()
             );
+        }
+        if let Some(state) = &report.cookie_source_state {
+            println!(
+                "cookieSourceState: status={} updated_at={} last_success_at={}{}",
+                state.status.as_str(),
+                state.updated_at,
+                state.last_success_at.map_or_else(|| "-".to_string(), |t| t.to_string()),
+                state
+                    .last_error
+                    .as_ref()
+                    .map_or_else(String::new, |err| format!(" last_error={err}"))
+            );
+            if let Some(hint) = &state.hint {
+                println!("  hint: {hint}");
+            }
         }
         println!(
             "node: id={} listen={} hubs={} peers={} token={} node_key={} cookie_sync={} chrome_access={} role={}",

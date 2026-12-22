@@ -1635,6 +1635,99 @@ fn agentcookie_proxy_passes_arguments_and_exit_code() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "args:--version --json");
 }
 
+#[cfg(unix)]
+#[test]
+fn agentcookie_setup_runs_wizard_verifies_export_and_reports_status() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let fake = home.path().join("setup-agentcookie");
+    let log = home.path().join("setup-agentcookie.log");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+echo "$*" >> "$FAKE_SETUP_LOG"
+case "$*" in
+  *"wizard set-keychain-access"*)
+    if [ "$FAKE_SETUP_FAIL" = "1" ]; then
+      echo "synthetic wizard failure" >&2
+      exit 9
+    fi
+    exit 0
+    ;;
+  *" export"*)
+    printf '%s' '[{"name":"sid","value":"synthetic-secret","domain":".example.com","path":"/","secure":true,"httpOnly":true,"sameSite":"Lax","expirationDate":1900000000}]'
+    exit 0
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake)
+        .env("FAKE_SETUP_LOG", &log)
+        .args(["agentcookie", "setup"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("授权成功"), "{stdout}");
+    assert!(!stdout.contains("synthetic-secret"), "不得输出 cookie 值: {stdout}");
+    let log_text = fs::read_to_string(&log).unwrap();
+    assert!(log_text.contains("wizard set-keychain-access"), "{log_text}");
+    assert!(log_text.contains("export"), "{log_text}");
+
+    let state_path = home.path().join(".cache/abx/cookie-source-state.json");
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(state["status"], "ok");
+    assert!(state["lastSuccessAt"].as_i64().is_some());
+
+    let status = abx(home.path()).args(["status", "--json"]).output().unwrap();
+    assert!(status.status.success(), "stderr: {}", String::from_utf8_lossy(&status.stderr));
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["data"]["cookieSourceState"]["status"], "ok");
+    let human = abx(home.path()).arg("status").output().unwrap();
+    assert!(String::from_utf8_lossy(&human.stdout).contains("cookieSourceState: status=ok"));
+
+    // `wizard set-keychain-access` 旧命令形式也走同一 setup 包装并清除暂停状态。
+    let out = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake)
+        .env("FAKE_SETUP_LOG", &log)
+        .args(["agentcookie", "wizard", "set-keychain-access"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // wizard 失败时不得把状态写成 ok。
+    let failed_home = tempfile::tempdir().unwrap();
+    let out = abx(failed_home.path())
+        .env("ABX_AGENTCOOKIE", &fake)
+        .env("FAKE_SETUP_LOG", failed_home.path().join("setup.log"))
+        .env("FAKE_SETUP_FAIL", "1")
+        .args(["agentcookie", "setup"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(!failed_home.path().join(".cache/abx/cookie-source-state.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn agentcookie_setup_help_prints_usage() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path()).args(["agentcookie", "setup", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("abx agentcookie setup"), "{stdout}");
+    assert!(stdout.contains("wizard set-keychain-access"), "{stdout}");
+}
+
 #[test]
 fn skill_show_prints_abx_skill_without_installing() {
     let home = tempfile::tempdir().unwrap();

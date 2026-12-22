@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::LoadedConfig;
 use crate::cookie_sync::{
-    CookieSourceStatus, collect_source_statuses, default_source, resolve_sidecar_path,
+    CookieSourceState, CookieSourceStatus, collect_source_statuses, default_source,
+    read_cookie_source_state, resolve_sidecar_path,
 };
 use crate::inject::read_state_cookies;
 use crate::registry::RegistryStore;
@@ -166,6 +167,8 @@ pub struct StatusReport {
     pub default_cookie_source: Option<String>,
     /// sink 上已收到的所有 cookie source。
     pub cookie_sources: Vec<CookieSourceStatus>,
+    /// source 本机最近一次 Chrome Cookie 导出状态（存在状态文件时返回）。
+    pub cookie_source_state: Option<CookieSourceState>,
     /// 节点网络配置。
     pub node: NodeStatus,
 }
@@ -226,6 +229,7 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
         },
         default_cookie_source: default_source(loaded),
         cookie_sources: collect_source_statuses(loaded, sys),
+        cookie_source_state: read_cookie_source_state(&loaded.paths.cache_dir),
         node: NodeStatus {
             role: loaded.config.node.role,
             id: loaded.config.node.id.clone(),
@@ -306,5 +310,41 @@ mod tests {
         assert_eq!(state.sessions, 2);
         assert_eq!(state.cookies, 42);
         assert!(state.last_inject_at > 0);
+    }
+
+    #[test]
+    fn collect_reports_cookie_source_state() {
+        use crate::cookie_sync::{
+            CookieSourceState, CookieSourceStateKind, write_cookie_source_state,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::resolve(home.path(), |_| None);
+        let loaded = LoadedConfig {
+            config: Config::default(),
+            paths,
+            rules: DomainRules::default(),
+            max_cookies: 3000,
+        };
+        let before = collect(&loaded, &crate::system::RealSystem);
+        assert!(before.cookie_source_state.is_none());
+
+        write_cookie_source_state(
+            &loaded.paths.cache_dir,
+            &CookieSourceState {
+                status: CookieSourceStateKind::NeedsAuthorization,
+                updated_at: 100,
+                last_success_at: None,
+                last_error: Some("keychain timed out".into()),
+                hint: Some("abx agentcookie setup".into()),
+            },
+        )
+        .unwrap();
+        let report = collect(&loaded, &crate::system::RealSystem);
+        let state = report.cookie_source_state.as_ref().expect("应读取 source 状态文件");
+        assert_eq!(state.status, CookieSourceStateKind::NeedsAuthorization);
+        assert!(state.hint.as_deref().unwrap_or_default().contains("abx agentcookie setup"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["cookieSourceState"]["status"], "needs_authorization");
     }
 }

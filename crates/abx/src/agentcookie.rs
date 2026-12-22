@@ -396,6 +396,65 @@ fn exit_code_of(status: std::process::ExitStatus) -> u8 {
     1
 }
 
+/// 一次性完成 macOS 钥匙串授权并验证导出，成功后写回 `ok` 状态解除后台暂停。
+///
+/// 必须在交互终端执行（或由调用方通过环境变量提供密码），以便 agentcookie 的
+/// `wizard set-keychain-access` 能完成一次登录密码授权；后台守护进程不应调用此函数。
+#[must_use]
+pub fn setup_keychain_exit_code(paths: &Paths, get_env: &dyn Fn(&str) -> Option<String>) -> u8 {
+    let real = crate::system::RealSystem;
+    let Some(binary) = resolve_binary(paths, get_env, &real) else {
+        eprintln!(
+            "abx agentcookie setup: 未找到托管的 agentcookie 二进制（期望位于 {}）。\n\
+请先运行 `abx init` 下载安装，或设置 ABX_AGENTCOOKIE 指向已有的 agentcookie 可执行文件。",
+            managed_binary_path(paths).display()
+        );
+        return 127;
+    };
+    let config_dir = paths.home.join(".config/agentcookie");
+    if let Err(err) = std::fs::create_dir_all(&config_dir) {
+        eprintln!("abx agentcookie setup: 创建配置目录失败（{}）: {err}", config_dir.display());
+        return 1;
+    }
+    let status = Command::new(&binary)
+        .arg("--config-dir")
+        .arg(&config_dir)
+        .args(["wizard", "set-keychain-access"])
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!(
+                "abx agentcookie setup: 钥匙串授权命令未完成（退出码 {:?}）；后台导出仍保持暂停",
+                status.code()
+            );
+            return exit_code_of(status);
+        }
+        Err(err) => {
+            eprintln!("abx agentcookie setup: 启动 {} 失败: {err}", binary.display());
+            return if err.kind() == std::io::ErrorKind::NotFound { 127 } else { 1 };
+        }
+    }
+    match crate::cookie_sync::export_local_cookies_blocking(&paths.home) {
+        Ok(cookies) => {
+            if let Err(err) = crate::cookie_sync::record_cookie_source_success(&paths.cache_dir) {
+                eprintln!("abx agentcookie setup: 导出验证成功，但写入授权状态失败: {err:#}");
+                return 1;
+            }
+            println!(
+                "abx agentcookie setup: 钥匙串授权成功，已验证可读取 {} 条本机 Chrome Cookie；后台导出会自动恢复。",
+                cookies.len()
+            );
+            0
+        }
+        Err(err) => {
+            eprintln!("abx agentcookie setup: 授权命令已执行，但导出验证失败: {err:#}");
+            eprintln!("提示: 请在 macOS 终端交互执行并按提示输入登录密码；后台导出仍保持暂停。");
+            1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

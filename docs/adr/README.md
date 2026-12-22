@@ -23,3 +23,4 @@
 | [0017](0017-trusted-node-network.md) | 节点网络信任模型（审批即信任） | 已接受（资源授权部分由 0018 补充） |
 | [0018](0018-unified-node-peers-and-chrome-access.md) | 统一 `[[node.peers]]` 资源授权与 Chrome 入站 allowlist | 已接受 |
 | [0019](0019-hub-as-first-class-node.md) | hub 作为一等 node（统一客户端身份与 self-uplink） | 已接受 |
+| [0020](0020-keychain-auth-pause-and-setup.md) | macOS 钥匙串未授权时暂停后台 cookie 导出并提供一次性授权 | 已接受 |

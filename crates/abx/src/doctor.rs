@@ -10,7 +10,8 @@ use crate::agent_browser::{AgentBrowser, is_executable_file};
 use crate::agentcookie::resolve_binary;
 use crate::config::LoadedConfig;
 use crate::cookie_sync::{
-    default_source_path, source_sidecar_path, sources_dir, validate_source_id,
+    CookieSourceStateKind, KEYCHAIN_AUTH_HINT, cookie_source_state_path, default_source_path,
+    parse_cookie_source_state, source_sidecar_path, sources_dir, validate_source_id,
 };
 use crate::inject::read_state_cookies;
 use crate::registry::RegistryStore;
@@ -171,6 +172,52 @@ fn check_agentcookie(loaded: &LoadedConfig, sys: &dyn System, report: &mut Docto
             CheckStatus::Warn,
             "source 节点未找到托管 agentcookie（运行 abx init 下载，或设置 ABX_AGENTCOOKIE）",
         );
+    }
+}
+
+fn check_cookie_source_state(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
+    let path = cookie_source_state_path(&loaded.paths.cache_dir);
+    match sys.read_to_string(&path) {
+        Ok(Some(text)) => match parse_cookie_source_state(&text) {
+            Some(state) => match state.status {
+                CookieSourceStateKind::NeedsAuthorization => report.push(
+                    "cookie-source",
+                    CheckStatus::Warn,
+                    format!(
+                        "后台导出已暂停，等待钥匙串授权：{}（{}）",
+                        state.last_error.as_deref().unwrap_or("需要 macOS 钥匙串授权"),
+                        state.hint.as_deref().unwrap_or(KEYCHAIN_AUTH_HINT)
+                    ),
+                ),
+                CookieSourceStateKind::Error => report.push(
+                    "cookie-source",
+                    CheckStatus::Warn,
+                    format!(
+                        "最近一次 Chrome Cookie 导出失败：{}",
+                        state.last_error.as_deref().unwrap_or("未知错误")
+                    ),
+                ),
+                CookieSourceStateKind::Ok => report.push(
+                    "cookie-source",
+                    CheckStatus::Ok,
+                    format!(
+                        "最近一次 Chrome Cookie 导出成功（at={}）",
+                        state.last_success_at.unwrap_or(state.updated_at)
+                    ),
+                ),
+            },
+            None => report.push(
+                "cookie-source",
+                CheckStatus::Warn,
+                format!("无法解析 cookie source 状态文件：{}", path.display()),
+            ),
+        },
+        Ok(None) => {}
+        Err(err) => report.push(
+            "cookie-source",
+            CheckStatus::Warn,
+            format!("读取 cookie source 状态文件失败：{err:#}"),
+        ),
     }
 }
 
@@ -563,7 +610,10 @@ pub fn run_doctor_with(
     check_agent_browser(loaded, &mut report);
     check_abw(std::env::var_os("PATH").as_deref(), sys, &mut report);
     match loaded.config.node.cookie_sync {
-        CookieSyncMode::Source => check_agentcookie(loaded, sys, &mut report),
+        CookieSyncMode::Source => {
+            check_agentcookie(loaded, sys, &mut report);
+            check_cookie_source_state(loaded, sys, &mut report);
+        }
         CookieSyncMode::Sink => check_sink_files(loaded, sys, &mut report),
         CookieSyncMode::Off => {
             for name in ["sidecar", "state"] {
@@ -716,6 +766,38 @@ mod tests {
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.detail.contains("source 节点"), "{}", check.detail);
         assert!(check.detail.contains("ABX_AGENTCOOKIE"), "{}", check.detail);
+    }
+
+    #[test]
+    fn doctor_warns_when_cookie_source_needs_keychain_authorization() {
+        let home = tempfile::tempdir().unwrap();
+        let mut source = loaded(home.path());
+        source.config.node.cookie_sync = CookieSyncMode::Source;
+        let state_path = cookie_source_state_path(&source.paths.cache_dir);
+        let state = crate::cookie_sync::CookieSourceState {
+            status: CookieSourceStateKind::NeedsAuthorization,
+            updated_at: 100,
+            last_success_at: None,
+            last_error: Some("keychain timed out".into()),
+            hint: Some(KEYCHAIN_AUTH_HINT.into()),
+        };
+        let sys = FakeSys {
+            files: RefCell::new(BTreeMap::from([(
+                state_path,
+                serde_json::to_string(&state).unwrap(),
+            )])),
+            outputs: RefCell::new(BTreeMap::new()),
+            is_macos: false,
+        };
+        let report = run_doctor_with(&source, None, &sys);
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "cookie-source")
+            .expect("source 有暂停状态时应出现 cookie-source 检查");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("abx agentcookie setup"), "{}", check.detail);
+        assert!(check.detail.contains("已暂停"), "{}", check.detail);
     }
 
     #[cfg(unix)]
