@@ -57,7 +57,7 @@ jobs:
 
   build-macos:
     name: build (macOS x64 + arm64)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
