@@ -77,6 +77,8 @@ listen = \"{listen}\"\n\
 network_token = \"\"\n\
 # cookie 同步角色：source / sink / off（abx init 按平台自动配置）\n\
 # cookie_sync = \"source\"\n\
+# 本机 Chrome / 远程端口的入站访问策略：all（所有已批准节点）或 allowlist（仅 [[node.peers]] 中 allow_chrome = true）\n\
+chrome_access = \"all\"\n\
 # 除 remote.port 与 cookie sink 端口外额外允许转发的本地目标端口\n\
 # allowed_ports = [9223]\n\
 \n\
@@ -84,10 +86,17 @@ network_token = \"\"\n\
 # [[node.hubs]]\n\
 # name = \"win11\"\n\
 # address = \"10.66.0.5:7940\"\n\
-# cookie_sync = true\n\
-# cookie_target = \"hub\"\n\
-# cookie_port = 9999\n\
-# network_token = \"\"\n",
+# network_token = \"\"\n\
+\n\
+# 统一的对端配置：send_cookie 控制本机是否向对端推送 cookie（出站），\n\
+# allow_chrome 控制是否允许对端连接本机 Chrome（入站，需 chrome_access = \"allowlist\"）。\n\
+# [[node.peers]]\n\
+# name = \"win11\"\n\
+# hub = \"win11\"\n\
+# node_id = \"hub\"\n\
+# enabled = true\n\
+# send_cookie = true\n\
+# allow_chrome = false\n",
         listen = abx_core::config::DEFAULT_NODE_LISTEN,
     )
 }
@@ -112,18 +121,21 @@ pub fn merge_node_config(existing: &str, node: &NodeConfig) -> String {
     }
     let _ = writeln!(section, "network_token = {}", toml_string(&node.network_token));
     let _ = writeln!(section, "cookie_sync = {}", toml_string(node.cookie_sync.as_str()));
+    let _ = writeln!(section, "chrome_access = {}", toml_string(node.chrome_access.as_str()));
     for hub in &node.hubs {
         let _ = writeln!(section, "\n[[node.hubs]]");
         let _ = writeln!(section, "name = {}", toml_string(&hub.name));
         let _ = writeln!(section, "address = {}", toml_string(&hub.address));
         let _ = writeln!(section, "network_token = {}", toml_string(&hub.network_token));
     }
-    for target in &node.cookie_targets {
-        let _ = writeln!(section, "\n[[node.cookie_targets]]");
-        let _ = writeln!(section, "name = {}", toml_string(&target.name));
-        let _ = writeln!(section, "hub = {}", toml_string(&target.hub));
-        let _ = writeln!(section, "node_id = {}", toml_string(&target.node_id));
-        let _ = writeln!(section, "enabled = {}", target.enabled);
+    for peer in &node.peers {
+        let _ = writeln!(section, "\n[[node.peers]]");
+        let _ = writeln!(section, "name = {}", toml_string(&peer.name));
+        let _ = writeln!(section, "hub = {}", toml_string(&peer.hub));
+        let _ = writeln!(section, "node_id = {}", toml_string(&peer.node_id));
+        let _ = writeln!(section, "enabled = {}", peer.enabled);
+        let _ = writeln!(section, "send_cookie = {}", peer.send_cookie);
+        let _ = writeln!(section, "allow_chrome = {}", peer.allow_chrome);
     }
 
     let lines: Vec<&str> = existing.split_inclusive('\n').collect();
@@ -198,18 +210,18 @@ pub fn validate_hub_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 校验 cookie 目标节点在本机的别名（与 hub 名称使用相同的安全字符集）。
+/// 校验对端（`[[node.peers]]`）在本机的别名（与 hub 名称使用相同的安全字符集）。
 ///
 /// # Errors
 ///
 /// 为空、超长或包含不安全字符时返回错误文本。
-pub fn validate_cookie_target_name(name: &str) -> Result<(), String> {
+pub fn validate_peer_name(name: &str) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 64 {
-        return Err("cookie 目标名称不能为空且不超过 64 个字符".to_string());
+        return Err("对端名称不能为空且不超过 64 个字符".to_string());
     }
     if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
-        return Err("cookie 目标名称仅允许字母、数字、`-` 与 `_`".to_string());
+        return Err("对端名称仅允许字母、数字、`-` 与 `_`".to_string());
     }
     Ok(())
 }

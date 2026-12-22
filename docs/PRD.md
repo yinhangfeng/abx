@@ -54,7 +54,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 ## 4. 用户与典型场景
 
-1. **单机远端开发机（如 n37）**：Mac 上 `abx init --as node` 自动成为 cookie source，再用 `abx node hub add <名称> <hub>` 连接 hub（默认同步给 hub 自身，也可用 `abx node cookie add <名称> <hub>/<node-id>` 同步给任意 sink 节点）；agent 在任意 worktree 里用 `abw --session <id> open <url>`，直接已登录。
+1. **单机远端开发机（如 n37）**：Mac 上 `abx init --as node` 自动成为 cookie source，再用 `abx node hub add <名称> <hub>` 连接 hub（默认同步给 hub 自身，也可用 `abx node peer add <名称> <hub>/<node-id> --send-cookie on` 同步给任意 sink 节点）；agent 在任意 worktree 里用 `abw --session <id> open <url>`，直接已登录。
 2. **多 worktree 并行 agent**：每个 worktree 用 `agent-browser session id --scope worktree` 得到独立 session id；互不干扰，各自有独立 Chrome。
 3. **干净环境/测试账号**：`abw --no-cookie-sync ...` 启动的 session 不带 Mac cookie，也不会被 watcher 注入。
 4. **用 Mac 上已登录的 Chrome**：Mac 作为 node 加入网络，其他节点 `abw --node mac-1 open <url>`（经节点网络转发到 9222，展开为 `--cdp <本地端口> --pin-tab`）。
@@ -164,16 +164,18 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 ### F7 cookie 同步经节点网络（abx 原生同步，原 `abx relay` 已移除）
 
 - hub / Linux node 默认 `cookie_sync = "sink"`：由 `abx hub` / `abx node` 自身在 `127.0.0.1:9998` 提供 sink 服务（不再由 agentcookie 监听），接收加密快照并写入 sidecar；`abx watch` 监听 sidecar 变化注入 managed session。
-- macOS node 默认 `cookie_sync = "source"`：任意两个节点之间都可以同步 cookie，同步关系由 **source 节点** 决定：`[[node.cookie_targets]]` 每个目标包含本机唯一名称、所属已配置 hub、目标 `node_id`（`hub` 表示 hub 自身）与 `enabled`（默认开启）。`abx node hub add` 默认创建并启用一个指向该 hub 自身的默认目标；`abx node cookie list|add <名称> <hub>/<node_id>|on|off|remove` 与快捷命令 `abx node hub cookie <hub> on|off` 管理目标。
-- agentcookie 只作为 source 的本机读取器：`abx node` 内置 source worker 监听本机 Chrome Cookies DB mtime，变化时调用 `agentcookie export` 导出完整快照；对每个启用目标，经节点网络隧道连接目标节点的 9998 端口，并以目标所属 hub 的 `network_token` 做应用层加密（SHA-256 密钥流 + HMAC-SHA256，token 派生 enc/mac 子密钥）与帧协议（4 字节长度 + JSON `CookieEnvelope`，上限 32 MiB）推送。不再生成 `source.yaml`/`sink.yaml`、不再派生/写入 `shared_secret`，也不再安装独立的 agentcookie-source/agentcookie-sink 服务。
-- sink 使用当前配置的 `node.network_token` 及各 `[[node.hubs]].network_token` 依次认证快照，因此支持同一 sink 同时连接多个不同 token 的 hub。认证通过后按 `source_id`（source 节点 `[node].id`）原子写入 `<home>/.agentcookie/sources/<source_id>/cookies-plain.db`（0600，目录 0700），完整快照替换该 source 的 sidecar（空快照可清空该 source 的 cookie）；首个成功推送的 source 原子写入 `<home>/.agentcookie/sources/default` 成为默认 source 且之后不变，其他 source 的快照也会保留。
+- macOS node 默认 `cookie_sync = "source"`：任意两个节点之间都可以同步 cookie，同步关系统一由 **`[[node.peers]]`** 表表达（同时承载 cookie 出站与 Chrome 入站授权）：每条 peer 包含本机唯一名称、所属已配置 hub、目标 `node_id`（`hub` 表示 hub 自身）、`enabled`（默认 `true`）、`send_cookie`（本机是否向对端推送 cookie，默认 `false`）与 `allow_chrome`（是否允许对端连接本机 Chrome，默认 `false`）。`abx node hub add` 默认创建一个指向该 hub 自身、`send_cookie = true` 的 peer；`abx node peer list|add <name> <hub>/<node_id> [--send-cookie on|off] [--allow-chrome on|off]|set|on|off|remove` 管理；旧 `[[node.cookie_targets]]` 只在读取配置时自动迁移为 peers，旧 `abx node cookie` 命令已移除。
+- agentcookie 只作为 source 的本机读取器：`abx node` 内置 source worker 监听本机 Chrome Cookies DB mtime，变化时调用 `agentcookie export` 导出完整快照；对每个 `enabled && send_cookie` 的 peer，经节点网络隧道连接目标节点的 9998 端口，并以目标所属 hub 的 `network_token` 做应用层加密（SHA-256 密钥流 + HMAC-SHA256，token 派生 enc/mac 子密钥）与帧协议（4 字节长度 + JSON `CookieEnvelope`，上限 32 MiB）推送。不再生成 `source.yaml`/`sink.yaml`、不再派生/写入 `shared_secret`，也不再安装独立的 agentcookie-source/agentcookie-sink 服务。
+- sink 使用当前配置的 `node.network_token` 及各 `[[node.hubs]].network_token` 依次认证快照，因此支持同一 sink 同时连接多个不同 token 的 hub；**sink 不按来源节点做白名单**，是否推送由源节点 `send_cookie` 决定（安全边界在源节点出站），接收端对已批准节点的推送按 `source_id` 接收保存。认证通过后按 `source_id`（source 节点 `[node].id`）原子写入 `<home>/.agentcookie/sources/<source_id>/cookies-plain.db`（0600，目录 0700），完整快照替换该 source 的 sidecar（空快照可清空该 source 的 cookie）；首个成功推送的 source 原子写入 `<home>/.agentcookie/sources/default` 成为默认 source 且之后不变，其他 source 的快照也会保留。
 - 默认 source 的 sidecar/state 路径保持兼容（`~/.cache/abx/state.json`）；非默认 source 的 state 为 `~/.cache/abx/states/<source_id>.json`。`abw` / `abx sync` / `abx watch` / `abx inject` 支持指定 source：`abw --cookie-source <id>` / `ABX_COOKIE_SOURCE`，`abx sync|watch|inject --source <id>`；watcher 跳过注册表中 `cookieSource` 与当前 source 不一致的 session（reason `other-source`），非默认 source 的实时注入需单独运行 `abx watch --source <id>`。
 - sink 节点的 9998 自动加入节点转发端口白名单；不再监听公网 9999，也不再需要独立 `abx relay`。
 
 ### F8 远程 Chrome（原 `abx remote` / SSH 反向隧道已移除）
 
 - 任意节点运行 `abx connect --node <id> [--remote <port>] [--local <host:port>] [--once]` 或 `abw --node <id[:port]>`，经节点网络（优先直连，失败回退 hub 中继）访问目标节点 `127.0.0.1:<port>`。
-- 目标机器 Chrome 需打开 `chrome://inspect/#remote-debugging` 并开启「Allow remote debugging」；`abw --node` 展开为 `--cdp <本地端口> --pin-tab`，记录为 external（不注入 state）。
+- `abw --list-nodes [--hub <HUB>] [--all] [--json]` 查询当前可连接节点 Chrome（默认仅 `online && allowed`，`--all` 含离线/被拒绝及原因）；`abw --list-cookie-sources [--json]` 查询可用 cookie source 与默认 source。
+- 目标机器 Chrome 需打开 `chrome://inspect/#remote-debugging` 并开启「Allow remote debugging」；`abw --node` 展开为 `--cdp <本地端口> --pin-tab`，记录为 external（不注入 state）。连接方须具备 `[node].id` 与 `[node].node_key`（用于向 hub 证明来源身份）。
+- Chrome 入站控制：`[node].chrome_access = "all" | "allowlist"`（默认 `all`）；`allowlist` 时仅 `[[node.peers]]` 中 `enabled && allow_chrome` 且 `hub`/`node_id` 匹配的来源可访问本机 Chrome（cookie sink 9998 不受限，由 `send_cookie` 控制）。连接方通过 hub `Authorize` 获取目标节点签发的一次性 grant（30s TTL，绑定 hub/来源/端口），直连与中继都必须携带并消费一次；目标节点每次实时读取配置复核。
 - 不提供 `abx remote up/status/down/setup/uninstall`。
 
 ### F9 skill（`abx skill` 展示 abx 自身；`abw skill` 管理改版 agent-browser）
@@ -190,31 +192,31 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 ### F10 诊断与状态
 
 - `abx doctor [--json]`：检查 agent-browser 解析路径与版本、agentcookie 二进制与版本（仅 `cookie_sync=source` 节点检查；sink/off 节点不产生该项告警）、sidecar 更新时间与条数、state 新鲜度、节点配置/服务、session 注册表、skill 安装状态。
-- `abx status [--json]`：人类可读的状态摘要（sidecar/state/活跃 managed session 数/最后注入时间、默认 cookie source 与全部 source 状态、node 的 id/listen/hubs/cookieTargets/hasNetworkToken/hasNodeKey/cookieSync、skill）。
+- `abx status [--json]`：人类可读的状态摘要（sidecar/state/活跃 managed session 数/最后注入时间、默认 cookie source 与全部 source 状态、node 的 id/listen/hubs/peers/hasNetworkToken/hasNodeKey/cookieSync/chromeAccess、skill）。
 
 ### F11 配置
 
 - 位置：`~/.config/abx/config.toml`（支持 `ABX_CONFIG` 覆盖）；首次 `abx init` 生成带注释的默认配置。
 - 字段（已实现）：`agent_browser_path`、`state_path`、`sidecar_db`、`watch.interval_ms`、`remote.port`、`domain_allowlist`、`domain_blocklist`、`cookie.max`。
-- `[node]` 字段（v0.2）：`id`、`listen`（默认 `127.0.0.1:7940`）、`advertise`、`node_key`（`init --as node` 自动生成的节点身份密钥，无环境变量覆盖）、`network_token`（仅 hub 角色自身 token）、`cookie_sync`（`off|source|sink`）、`allowed_ports`（除 `remote.port` 与 sink 9998 外额外允许转发的目标端口列表，默认空）。多个 hub 存于 `[[node.hubs]]`：`name`、`address`、`network_token`（各 hub 审批后自动写回，无手工参数/环境变量）；cookie 目标存于 `[[node.cookie_targets]]`：`name`、`hub`、`node_id`（默认 `hub`）、`enabled`（默认 `true`）。
+- `[node]` 字段（v0.2）：`id`、`listen`（默认 `127.0.0.1:7940`）、`advertise`、`node_key`（`init --as node` 自动生成的节点身份密钥，无环境变量覆盖）、`network_token`（仅 hub 角色自身 token）、`cookie_sync`（`off|source|sink`）、`chrome_access`（`all|allowlist`，默认 `all`）、`allowed_ports`（除 `remote.port` 与 sink 9998 外额外允许转发的目标端口列表，默认空）。多个 hub 存于 `[[node.hubs]]`：`name`、`address`、`network_token`（各 hub 审批后自动写回，无手工参数/环境变量）；统一对端表存于 `[[node.peers]]`：`name`、`hub`、`node_id`（默认 `hub`）、`enabled`（默认 `true`）、`send_cookie`（默认 `false`）、`allow_chrome`（默认 `false`）；旧 `[[node.cookie_targets]]` 读取时自动迁移。
 
 ### F12 节点网络（v0.2）
 
-- 命令：`abx hub [--id] [--listen] [--advertise]`（管理子命令 `abx hub pending|approve <id>|revoke <id>|nodes`）、`abx node [--id] [--listen] [--advertise]`（管理子命令 `abx node hub add|list|remove|cookie` 与 `abx node cookie list|add|on|off|remove`）、`abx init --as node`（默认角色，初始化与连接 hub 分离）、`abx connect --node <id> [--remote <port>] [--local <host:port>] [--hub] [--once]`、`abw --node [<hub>/]<id[:port]>`；均无 `--token` 参数。
+- 命令：`abx hub [--id] [--listen] [--advertise]`（管理子命令 `abx hub pending|approve <id>|revoke <id>|nodes`）、`abx node [--id] [--listen] [--advertise]`（管理子命令 `abx node hub add|list|remove`、`abx node peer list|add|set|on|off|remove`、`abx node chrome-access [all|allowlist]`）、`abx init --as node`（默认角色，初始化与连接 hub 分离）、`abx connect --node <id> [--remote <port>] [--local <host:port>] [--hub] [--once]`、`abw --node [<hub>/]<id[:port]>`、`abw --list-nodes [--hub] [--all] [--json]`、`abw --list-cookie-sources [--json]`；均无 `--token` 参数。
 - 免 token 入网：`abx init --as node` 自动生成 `node_key`，节点通过 `abx node hub add` 连接的一个或多个 hub 分别发送 `Enroll` 申请（每个 hub 从 `node_key` 独立派生申请密钥）；hub 用 `hub-nodes.json`（0600，密钥仅存 SHA-256 摘要）管理 `pending/approved/revoked`，`approve` 后节点自动获取并持久化对应 `[[node.hubs]].network_token`；`revoke` 拒绝注册并轮换共享 token，其他已批准节点自动用 `node_key` 重新获取；仅 approved 登记节点可注册，未登记节点即使持有共享 token 也拒绝（无旧模式兼容）。
 - 模型：固定地址节点作为 `hub`（自身也是节点），其余节点主动连接 hub 注册并保持控制长连接；连接方先向 hub `lookup`，有直连地址先尝试直连（900ms 超时），失败或不可达改走 hub 中继。
 - 默认监听 `127.0.0.1:7940`（仅回环）；跨机直连需显式 `--listen 0.0.0.0:7940`（监听非回环会告警）。`abx connect` 默认 `--local 127.0.0.1:0`（系统分配并打印实际地址）。
-- 安全与限额：控制协议与转发连接都校验共享 token（非空、常量时间比较）；token 只保存在 0600 配置（hub 自身的 `[node].network_token` 与 node 的 `[[node.hubs]].network_token`），不在日志/状态/错误信息中回显；`advertise` 必须是合法 `host:port`；并发连接上限 256（hub/node/本地转发器各自），每节点中继并发上限 256；同一 IP 60s 内鉴权失败 10 次封禁 30s；按 ADR 0017 审批即信任，已批准节点之间互信、不做逐节点 ACL/隔离，协议为明文 TCP 无 TLS，跨公网/不可信网络需部署层 WireGuard/Tailscale/SSH 加密。
+- 安全与限额：控制协议与转发连接都校验共享 token（非空、常量时间比较）；`Register`/`Authorize`/`ListChrome` 及 allowlist 授权请求由 hub 校验 `node_key` 派生身份（未登记/密钥不匹配返回 `InvalidIdentity`，`source_node = "hub"` 仅本机回环）；token 只保存在 0600 配置（hub 自身的 `[node].network_token` 与 node 的 `[[node.hubs]].network_token`），不在日志/状态/错误信息中回显；`advertise` 必须是合法 `host:port`；并发连接上限 256（hub/node/本地转发器各自），每节点中继并发上限 256；同一 IP 60s 内鉴权失败 10 次封禁 30s；按 ADR 0017 + 0018，审批即信任且传输仍为明文 TCP 无 TLS（跨公网需 WireGuard/Tailscale/SSH），但资源授权有明确边界：cookie 出站由源节点 `send_cookie` 控制、sink 不做来源白名单；Chrome 入站由目标节点 `chrome_access`（默认 `all`）与 `allow_chrome` 控制，allowlist 连接使用 hub 签发的 30s 一次性 grant（绑定 hub/source/port，最多 1024 条，目标节点实时读配置复核）。
 - 目标端口白名单：默认只允许 `remote.port`（9222），sink 节点自动加入 9998，额外端口需 `[node].allowed_ports`；目标节点与 hub 双侧校验，端口 0 永远拒绝。
 - 中继：`RelayJoin` 必须带 `node_id` 且与 hub 记录的 `target_node` 一致；`stream_id` 由 CSPRNG 生成 16 字节 hex；目标节点失败/不可达通过 `RelayFailed` 快速回传；`pending_relays` 记录过期时间并在失败/超时/取消/新请求/节点离线时清理，晚到 `RelayJoin` 回错误后关闭连接。
-- 协议与连接加固：控制消息使用 `NodeEnvelope` 信封携带 `version`（当前 1，不支持版本断开）与可选 `req_id`（响应原样回显）；所有节点网络 TCP 连接启用 keepalive（30s 空闲 / 10s 间隔 / 3 次重试）；配置、state 与 session 注册表的读改写使用 `.lock` 进程间锁。
+- 协议与连接加固：控制消息使用 `NodeEnvelope` 信封携带 `version`（当前 2，不支持版本断开）与可选 `req_id`（响应原样回显）；所有节点网络 TCP 连接启用 keepalive（30s 空闲 / 10s 间隔 / 3 次重试）；配置、state 与 session 注册表的读改写使用 `.lock` 进程间锁。
 - 可靠：控制连接双向 `Ping`/`Pong`（10s 间隔，35s 超时），node 断线按 2s→30s 指数退避 + 抖动重连；hub 可优雅关闭并通知节点；`--once` 转发中断返回非 0。
-- 初始化：`abx init --as hub|node` 合并 `[node]` 配置、保留 `allowed_ports` 与已有 `[[node.hubs]]`/`[[node.cookie_targets]]`、为旧无标记配置补 `# managed by abx` 标记（`uninstall` 可清理）、`--as hub` 清空上游 hubs 与 cookie_targets 与 node_key；id 缺省取主机名，hub 网络 token 缺省随机生成且不打印，node 缺省自动生成 `node_key` 且不要求 token；默认监听 hub `0.0.0.0:7940` / node `127.0.0.1:7940`；自动配置 cookie source/sink（source 仅准备本机 agentcookie 与 blocklist；sink 仅安装 `abx watch` 服务）；安装 `abx-hub`/`abx-node`（sink 额外 `abx-watch`）；`uninstall` 一并清理带托管标记的文件。
-- 诊断：`abx doctor` 增加 `node` 检查（network_token 或 node_key 任一有效；缺 hub 且未安装 hub 服务时 warn）；`abx status` 输出 `defaultCookieSource`、`cookieSources[{id,default,cookies,modifiedAt,statePath,stateExists}]` 与 `node{id,listen,hubs[{name,address,hasNetworkToken}],hasNetworkToken,hasNodeKey,cookieSync,cookieTargets[{name,hub,nodeId,enabled}]}`（字段名以实际 JSON 为准，不输出 token）。
+- 初始化：`abx init --as hub|node` 合并 `[node]` 配置、保留 `allowed_ports`、`chrome_access` 与已有 `[[node.hubs]]`/`[[node.peers]]`、为旧无标记配置补 `# managed by abx` 标记（`uninstall` 可清理）、`--as hub` 清空上游 hubs 与 peers 与 node_key；id 缺省取主机名，hub 网络 token 缺省随机生成且不打印，node 缺省自动生成 `node_key` 且不要求 token；默认监听 hub `0.0.0.0:7940` / node `127.0.0.1:7940`；自动配置 cookie source/sink（source 仅准备本机 agentcookie 与 blocklist；sink 仅安装 `abx watch` 服务）；安装 `abx-hub`/`abx-node`（sink 额外 `abx-watch`）；`uninstall` 一并清理带托管标记的文件。
+- 诊断：`abx doctor` 增加 `node` 检查（network_token 或 node_key 任一有效；缺 hub 且未安装 hub 服务时 warn）；`abx status` 输出 `defaultCookieSource`、`cookieSources[{id,default,cookies,modifiedAt,statePath,stateExists}]` 与 `node{id,listen,hubs[{name,address,hasNetworkToken}],peers[{name,hub,nodeId,enabled,sendCookie,allowChrome}],hasNetworkToken,hasNodeKey,cookieSync,chromeAccess}`（字段名以实际 JSON 为准，不输出 token）。
 
 ## 7. 非功能需求
 
-- **安全**：state/注册表 0600，目录 0700；sidecar 只读打开；日志不打印 cookie 值；下载校验 sha256（macOS 另验签名）；cookie sink 只监听回环 127.0.0.1:9998，快照经节点网络隧道传输时在应用层加密并做 HMAC 认证；source 目录名校验仅允许 `[A-Za-z0-9_.-]` 且拒绝 `default`/`.` 开头；节点网络默认只监听回环、token 常量时间校验、目标端口白名单、连接与鉴权限额；节点网络信任模型为审批即信任（ADR 0017）；配置/state/注册表读改写由 `.lock` 进程间锁保护。
+- **安全**：state/注册表 0600，目录 0700；sidecar 只读打开；日志不打印 cookie 值；下载校验 sha256（macOS 另验签名）；cookie sink 只监听回环 127.0.0.1:9998，快照经节点网络隧道传输时在应用层加密并做 HMAC 认证；source 目录名校验仅允许 `[A-Za-z0-9_.-]` 且拒绝 `default`/`.` 开头；节点网络默认只监听回环、token 常量时间校验、目标端口白名单、连接与鉴权限额；节点网络信任模型为审批即信任（ADR 0017），资源授权按 ADR 0018（cookie 源节点 `send_cookie` 出站控制、Chrome 目标节点 `chrome_access`/`allow_chrome` 入站控制 + hub 身份校验与一次性 grant）；配置/state/注册表读改写由 `.lock` 进程间锁保护。
 - **可靠**：state 原子写；单条转发连接异常隔离；watcher 单 session 失败不影响其他；服务由 systemd/launchd 保活；节点断线指数退避自动重连。
 - **兼容**：macOS arm64、Linux x64（glibc）为首要目标；Linux arm64 / macOS x64 次之；需要 docker/CI 交叉构建。
 - **性能**：state 生成 + 注入在典型 1500~3000 条 cookie 下应在秒级完成；watcher 空轮询开销极低。
@@ -234,13 +236,17 @@ abx skill show [--json]
 abx hub [--id <id>] [--listen <host:port>] [--advertise <host:port>]
 abx hub pending | approve <node-id> | revoke <node-id> | nodes
 abx node [--id <id>] [--listen <host:port>] [--advertise <host:port>]
-abx node hub add <name> <host:port> | list [--json] | remove <name> | cookie <name> on|off
-abx node cookie list [--json] | add <name> <hub>/<node_id> | remove <name> | on <name> | off <name>
+abx node hub add <name> <host:port> | list [--json] | remove <name>
+abx node peer list [--json] | add <name> <hub>/<node_id> [--send-cookie on|off] [--allow-chrome on|off]
+abx node peer remove <name> | on <name> | off <name> | set <name> [--send-cookie on|off] [--allow-chrome on|off]
+abx node chrome-access [all|allowlist]
 abx connect --node <id> [--remote <port>] [--local <host:port>] [--hub <name|host:port>] [--once]
 abx doctor [--json]
 abx status [--json]
 
 abw [--no-cookie-sync] [--strict-cookie-sync] [--cookie-source <source-id>] [--remote [port]] [--node [<hub>/]<id[:port]>] <agent-browser 参数...>
+abw --list-nodes [--hub <HUB>] [--all] [--json]
+abw --list-cookie-sources [--json]
 abw skill install [--force] [--dry-run]
 abw skill uninstall [--dry-run]
 ```
@@ -256,7 +262,7 @@ abw skill uninstall [--dry-run]
 | M4 | `abx init`（macOS/Linux，LaunchAgent/systemd）、`abx agentcookie` 包装与下载校验 |
 | M5 | skill 安装、`doctor/status`（原 `abx remote` 已移除） |
 | M6 | 文档、安装脚本、内部/公开推广材料、真实环境端到端验证 |
-| v0.2 | 节点网络（hub/node/connect、`abw --node`）与安全/可靠性加固（默认回环、端口白名单、中继身份校验、心跳/快速失败、限速限额）；各机器一次 `abx init` 审批入网，cookie 同步经节点网络承载，移除旧 relay/remote/手工 token/cookie 独立角色 |
+| v0.2 | 节点网络（hub/node/connect、`abw --node`、`abw --list-nodes`/`--list-cookie-sources`）与安全/可靠性加固（默认回环、端口白名单、中继身份校验、心跳/快速失败、限速限额）；统一 `[[node.peers]]`（`send_cookie`/`allow_chrome`）、`chrome_access` + hub 身份校验 + 一次性 grant；各机器一次 `abx init` 审批入网，cookie 同步经节点网络承载，移除旧 relay/remote/手工 token/cookie 独立角色与旧 `abx node cookie` |
 
 ## 10. 开放问题
 

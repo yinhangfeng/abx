@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use abx_core::NodeMessage;
+use abx_core::{ChromeNodeInfo, NodeMessage};
 use anyhow::{Context, Result, anyhow};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -48,14 +48,29 @@ pub(super) async fn lookup_direct(
     }
 }
 
-async fn try_direct(addr: &str, token: &str, target_port: u16) -> Result<TcpStream> {
+/// 错误是否提示需要 Chrome 访问 grant（allowlist 目标）。
+fn grant_required(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains("allowlist") || text.contains("grant")
+}
+
+async fn try_direct(
+    addr: &str,
+    token: &str,
+    target_port: u16,
+    grant: Option<&str>,
+) -> Result<TcpStream> {
     let connect = async {
         let mut socket =
             TcpStream::connect(addr).await.with_context(|| format!("直连 {addr} 失败"))?;
         configure_tcp_keepalive(&socket, "connect");
         let req_id = write_request(
             &mut socket,
-            &NodeMessage::Connect { token: token.to_string(), target_port },
+            &NodeMessage::Connect {
+                token: token.to_string(),
+                target_port,
+                grant: grant.map(str::to_string),
+            },
         )
         .await?;
         let response = read_reply(&mut socket, &req_id).await?.context("直连节点关闭了连接")?;
@@ -73,6 +88,7 @@ async fn open_relay(
     token: &str,
     target_node: &str,
     target_port: u16,
+    grant: Option<&str>,
 ) -> Result<TcpStream> {
     let mut socket = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr))
         .await
@@ -85,6 +101,7 @@ async fn open_relay(
             token: token.to_string(),
             target_node: target_node.to_string(),
             target_port,
+            grant: grant.map(str::to_string),
         },
     )
     .await?;
@@ -100,7 +117,48 @@ async fn open_relay(
     }
 }
 
+async fn authorize_grant(
+    hub_addr: SocketAddr,
+    token: &str,
+    source_node: &str,
+    node_key: &str,
+    target_node: &str,
+    target_port: u16,
+) -> Result<String> {
+    if source_node.trim().is_empty() {
+        return Err(anyhow!("缺少发起节点身份（source_node），无法申请 Chrome 访问授权"));
+    }
+    let mut socket = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr))
+        .await
+        .context("连接 hub 超时")?
+        .with_context(|| format!("连接 hub {hub_addr} 失败"))?;
+    configure_tcp_keepalive(&socket, "connect");
+    let req_id = write_request(
+        &mut socket,
+        &NodeMessage::Authorize {
+            token: token.to_string(),
+            source_node: source_node.to_string(),
+            node_key: node_key.to_string(),
+            target_node: target_node.to_string(),
+            target_port,
+        },
+    )
+    .await?;
+    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_reply(&mut socket, &req_id))
+        .await
+        .context("等待 AuthorizeOk 超时")?
+        .context("读取 AuthorizeOk 失败")?;
+    match response {
+        Some(NodeMessage::AuthorizeOk { grant, .. }) if !grant.trim().is_empty() => Ok(grant),
+        Some(NodeMessage::Error { message, .. }) => Err(anyhow!("hub 拒绝授权: {message}")),
+        Some(other) => Err(anyhow!("hub 返回了意外消息: {other:?}")),
+        None => Err(anyhow!("hub 关闭了授权连接")),
+    }
+}
+
 /// 经节点网络打开到 `target_node:target_port` 的数据流：先尝试直连，失败后走 hub 中继。
+///
+/// 旧签名（不携带发起节点身份，适用于 `chrome_access = all` 的目标与 cookie sink）。
 ///
 /// # Errors
 ///
@@ -111,15 +169,61 @@ pub async fn open_tunnel(
     target_node: &str,
     target_port: u16,
 ) -> Result<TcpStream> {
+    open_tunnel_with_identity(hub_addr, token, "", "", target_node, target_port).await
+}
+
+/// 携带发起节点身份（`source_node` + 按目标 hub 派生的 `node_key`）打开隧道。
+///
+/// 直连仍优先；目标启用 `chrome_access = "allowlist"` 拒绝无 grant 的连接时，
+/// 自动向 hub 申请一次性 grant 并重试直连 / hub 中继。
+///
+/// # Errors
+///
+/// hub 不可达、目标不在线、身份校验失败或访问策略拒绝时返回错误。
+#[allow(clippy::too_many_arguments)]
+pub async fn open_tunnel_with_identity(
+    hub_addr: SocketAddr,
+    token: &str,
+    source_node: &str,
+    node_key: &str,
+    target_node: &str,
+    target_port: u16,
+) -> Result<TcpStream> {
     if target_port == 0 {
         return Err(anyhow!("target_port 无效"));
     }
     let direct_addr = lookup_direct(hub_addr, token, target_node).await?;
-    if let Some(addr) = direct_addr {
-        match try_direct(&addr, token, target_port).await {
+    let mut grant: Option<String> = None;
+    if let Some(addr) = direct_addr.as_deref() {
+        match try_direct(addr, token, target_port, None).await {
             Ok(stream) => {
                 log("connect", &format!("直连 {target_node} ({addr}:{target_port})"));
                 return Ok(stream);
+            }
+            Err(err) if grant_required(&err) => {
+                log("connect", &format!("直连 {target_node} 需要授权，向 hub 申请 grant"));
+                let issued = authorize_grant(
+                    hub_addr,
+                    token,
+                    source_node,
+                    node_key,
+                    target_node,
+                    target_port,
+                )
+                .await?;
+                match try_direct(addr, token, target_port, Some(&issued)).await {
+                    Ok(stream) => {
+                        log("connect", &format!("直连 {target_node} ({addr}:{target_port})"));
+                        return Ok(stream);
+                    }
+                    Err(err) => {
+                        log(
+                            "connect",
+                            &format!("携 grant 直连 {target_node} 失败，改走 hub 中继: {err:#}"),
+                        );
+                        grant = Some(issued);
+                    }
+                }
             }
             Err(err) => {
                 log("connect", &format!("直连 {target_node} 失败，改走 hub 中继: {err:#}"));
@@ -128,9 +232,65 @@ pub async fn open_tunnel(
     } else {
         log("connect", &format!("{target_node} 无直连地址，走 hub 中继"));
     }
-    let stream = open_relay(hub_addr, token, target_node, target_port).await?;
-    log("connect", &format!("经 hub 中继连接 {target_node}:{target_port}"));
-    Ok(stream)
+    if let Some(existing) = grant.as_deref() {
+        let stream = open_relay(hub_addr, token, target_node, target_port, Some(existing)).await?;
+        log("connect", &format!("经 hub 中继连接 {target_node}:{target_port}"));
+        return Ok(stream);
+    }
+    match open_relay(hub_addr, token, target_node, target_port, None).await {
+        Ok(stream) => {
+            log("connect", &format!("经 hub 中继连接 {target_node}:{target_port}"));
+            Ok(stream)
+        }
+        Err(err) if grant_required(&err) => {
+            log("connect", &format!("中继 {target_node} 需要授权，向 hub 申请 grant"));
+            let issued =
+                authorize_grant(hub_addr, token, source_node, node_key, target_node, target_port)
+                    .await?;
+            let stream =
+                open_relay(hub_addr, token, target_node, target_port, Some(&issued)).await?;
+            log("connect", &format!("经 hub 中继连接 {target_node}:{target_port}"));
+            Ok(stream)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// 向 hub 查询当前发起节点可访问的 Chrome 节点列表。
+///
+/// # Errors
+///
+/// hub 不可达、身份校验失败或 hub 返回错误时返回错误。
+pub async fn list_chrome_nodes(
+    hub_addr: SocketAddr,
+    token: &str,
+    source_node: &str,
+    node_key: &str,
+) -> Result<Vec<ChromeNodeInfo>> {
+    let mut socket = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr))
+        .await
+        .context("连接 hub 超时")?
+        .with_context(|| format!("连接 hub {hub_addr} 失败"))?;
+    configure_tcp_keepalive(&socket, "abw-list");
+    let req_id = write_request(
+        &mut socket,
+        &NodeMessage::ListChrome {
+            token: token.to_string(),
+            source_node: source_node.to_string(),
+            node_key: node_key.to_string(),
+        },
+    )
+    .await?;
+    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_reply(&mut socket, &req_id))
+        .await
+        .context("等待 ListChromeOk 超时")?
+        .context("读取 ListChromeOk 失败")?;
+    match response {
+        Some(NodeMessage::ListChromeOk { nodes }) => Ok(nodes),
+        Some(NodeMessage::Error { message, .. }) => Err(anyhow!("hub 拒绝查询: {message}")),
+        Some(other) => Err(anyhow!("hub 返回了意外消息: {other:?}")),
+        None => Err(anyhow!("hub 关闭了连接")),
+    }
 }
 
 /// 接受本地连接并逐个转发到远端 node 端口（使用共享 token 状态，token 轮换后自动生效）。
@@ -138,15 +298,18 @@ pub async fn open_tunnel(
 /// # Errors
 ///
 /// 本地 `accept` 失败或 `once=true` 时转发失败返回错误。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_local_forwarder_with_token_state(
     listener: TcpListener,
     hub_addr: SocketAddr,
     token_state: Arc<RwLock<String>>,
+    source_node: Option<(String, String)>,
     target_node: String,
     target_port: u16,
     once: bool,
 ) -> Result<()> {
     let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let identity = source_node.map(|(node, key)| Arc::new((node, key)));
     loop {
         let (inbound, peer) = listener.accept().await.context("accept 本地连接失败")?;
         configure_tcp_keepalive(&inbound, "connect");
@@ -160,7 +323,16 @@ pub(super) async fn serve_local_forwarder_with_token_state(
             continue;
         }
         if once {
-            forward_connection(inbound, peer, hub_addr, &token, &target_node, target_port).await?;
+            forward_connection(
+                inbound,
+                peer,
+                hub_addr,
+                &token,
+                identity.as_deref(),
+                &target_node,
+                target_port,
+            )
+            .await?;
             return Ok(());
         }
         let Some(permit) = try_acquire_permit(&limit) else {
@@ -168,10 +340,19 @@ pub(super) async fn serve_local_forwarder_with_token_state(
             continue;
         };
         let target_node = target_node.clone();
+        let identity = identity.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(err) =
-                forward_connection(inbound, peer, hub_addr, &token, &target_node, target_port).await
+            if let Err(err) = forward_connection(
+                inbound,
+                peer,
+                hub_addr,
+                &token,
+                identity.as_deref(),
+                &target_node,
+                target_port,
+            )
+            .await
             {
                 log("connect", &format!("连接 {peer} 转发失败: {err:#}"));
             }
@@ -198,6 +379,35 @@ pub async fn serve_local_forwarder(
         listener,
         hub_addr,
         Arc::new(RwLock::new(token)),
+        None,
+        target_node,
+        target_port,
+        once,
+    )
+    .await
+}
+
+/// 携带发起节点身份的本地转发器（`abx connect` / `abw --node` 使用）。
+///
+/// # Errors
+///
+/// 本地 `accept` 失败或 `once=true` 时转发失败返回错误。
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_local_forwarder_with_identity(
+    listener: TcpListener,
+    hub_addr: SocketAddr,
+    token: String,
+    source_node: String,
+    node_key: String,
+    target_node: String,
+    target_port: u16,
+    once: bool,
+) -> Result<()> {
+    serve_local_forwarder_with_token_state(
+        listener,
+        hub_addr,
+        Arc::new(RwLock::new(token)),
+        Some((source_node, node_key)),
         target_node,
         target_port,
         once,
@@ -210,15 +420,31 @@ async fn forward_connection(
     _peer: SocketAddr,
     hub_addr: SocketAddr,
     token: &str,
+    identity: Option<&(String, String)>,
     target_node: &str,
     target_port: u16,
 ) -> Result<()> {
-    let mut outbound = open_tunnel(hub_addr, token, target_node, target_port).await?;
+    let mut outbound = match identity {
+        Some((source_node, node_key)) => {
+            open_tunnel_with_identity(
+                hub_addr,
+                token,
+                source_node,
+                node_key,
+                target_node,
+                target_port,
+            )
+            .await?
+        }
+        None => open_tunnel(hub_addr, token, target_node, target_port).await?,
+    };
     tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await.context("转发中断")?;
     Ok(())
 }
 
 /// 在后台线程启动仅监听 `127.0.0.1:0` 的临时转发器，返回分配到的本地端口（`abw --node` 用）。
+///
+/// 旧签名不带发起节点身份；allowlist 目标应使用 [`spawn_forwarder_thread_with_identity`]。
 ///
 /// # Errors
 ///
@@ -226,6 +452,39 @@ async fn forward_connection(
 pub fn spawn_forwarder_thread(
     hub_addr: String,
     token: String,
+    target_node: String,
+    target_port: u16,
+) -> Result<u16, String> {
+    spawn_forwarder_thread_inner(hub_addr, token, None, target_node, target_port)
+}
+
+/// 携带发起节点身份的临时转发器启动入口。
+///
+/// # Errors
+///
+/// hub 地址非法、绑定失败或线程启动超时时返回错误文本。
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_forwarder_thread_with_identity(
+    hub_addr: String,
+    token: String,
+    source_node: String,
+    node_key: String,
+    target_node: String,
+    target_port: u16,
+) -> Result<u16, String> {
+    spawn_forwarder_thread_inner(
+        hub_addr,
+        token,
+        Some((source_node, node_key)),
+        target_node,
+        target_port,
+    )
+}
+
+fn spawn_forwarder_thread_inner(
+    hub_addr: String,
+    token: String,
+    identity: Option<(String, String)>,
     target_node: String,
     target_port: u16,
 ) -> Result<u16, String> {
@@ -266,10 +525,11 @@ pub fn spawn_forwarder_thread(
                 if tx.send(Ok(port)).is_err() {
                     return;
                 }
-                if let Err(err) = serve_local_forwarder(
+                if let Err(err) = serve_local_forwarder_with_token_state(
                     listener,
                     hub_socket,
-                    token,
+                    Arc::new(RwLock::new(token)),
+                    identity,
                     target_node,
                     target_port,
                     false,

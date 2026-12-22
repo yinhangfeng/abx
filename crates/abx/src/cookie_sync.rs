@@ -901,7 +901,7 @@ async fn source_worker_tick(
         return Ok(());
     }
     let mut seen_targets = BTreeSet::new();
-    for target in cfg.node.cookie_targets.iter().filter(|target| target.enabled) {
+    for target in cfg.node.peers.iter().filter(|peer| peer.enabled && peer.send_cookie) {
         let Some(hub) = cfg.node.hub_by_name(&target.hub) else {
             continue;
         };
@@ -1021,7 +1021,7 @@ pub async fn export_local_cookies(home: &Path) -> Result<Vec<ExportedCookie>> {
 /// 是否配置了可用的 source 目标（供 init/status 提示）。
 #[must_use]
 pub fn enabled_target_count(node: &abx_core::config::NodeConfig) -> usize {
-    node.cookie_targets.iter().filter(|target| target.enabled).count()
+    node.peers.iter().filter(|peer| peer.enabled && peer.send_cookie).count()
 }
 
 /// 读取 sidecar 行用于测试（保持公开方便集成测试构造检查）。

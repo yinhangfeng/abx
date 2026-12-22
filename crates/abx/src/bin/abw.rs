@@ -3,6 +3,7 @@
 //! 纯逻辑（参数解析、拼装与 session 归类）在 `abx_core::wrapper`；这里只做配置加载、
 //! 刷新 state、写注册表与 spawn agent-browser。
 
+use std::net::ToSocketAddrs;
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 use abx::agent_browser::{AgentBrowser, SessionQuerier};
@@ -38,6 +39,11 @@ abw — agent-browser wrapper（带 abx cookie 同步；默认注入 --state）
                             （只配置一个 hub 时可省略 <HUB>/，多 hub 时用它选择
                             经哪个已配置 hub 路由；端口缺省取 remote.port / 9222；
                             不能与 --remote / --cdp / --auto-connect / --pin-tab 同时使用）
+  --list-nodes [--hub <HUB>] [--all] [--json]
+                            查询当前可连接的节点 Chrome（默认只显示 online 且允许访问的节点；
+                            --all 同时显示离线/被拒绝节点及原因）
+  --list-cookie-sources [--json]
+                            查询 sink 上可用的 cookie source 与默认 source
   -h, --help                显示 agent-browser --help 与 abw 扩展（本页）
   -V, --version             显示 abw 版本
 
@@ -108,6 +114,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if parsed.list_nodes || parsed.list_cookie_sources {
+        if !parsed.pass.is_empty() {
+            eprintln!("abw: 查询选项不接受额外参数：{}", parsed.pass.join(" "));
+            return ExitCode::from(2);
+        }
+        let loaded = load_config_lenient();
+        return if parsed.list_nodes {
+            run_list_nodes(&loaded, &parsed)
+        } else {
+            run_list_cookie_sources(&loaded, &parsed)
+        };
+    }
     if parsed.pass.is_empty() {
         eprint!("{HELP}");
         return ExitCode::from(2);
@@ -120,6 +138,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(source) = cookie_source.as_deref()
+        && let Err(err) = validate_available_cookie_source(&loaded, source)
+    {
+        eprintln!("abw: {err}");
+        return ExitCode::from(2);
+    }
     let sync_options =
         match abx::cookie_sync::sync_options_for_source(&loaded, cookie_source.as_deref(), false) {
             Ok(options) => options,
@@ -401,9 +425,30 @@ fn prepare_node_forward(
     if target_port == 0 {
         return Err("目标端口不能为 0（检查 --node <id:port> 与 remote.port）".to_string());
     }
-    let local_port = abx::tunnel::spawn_forwarder_thread(
+    let source_node = loaded
+        .config
+        .node
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            "使用 --node 需要配置 [node].id（作为发起节点身份申请 Chrome 授权）".to_string()
+        })?;
+    let root_key = loaded
+        .config
+        .node
+        .node_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "使用 --node 需要配置 [node].node_key，请先执行 `abx init`".to_string())?;
+    let node_key = abx::tunnel::enroll::derive_hub_node_key(root_key, &hub.name);
+    let local_port = abx::tunnel::spawn_forwarder_thread_with_identity(
         hub.address.clone(),
         token.to_string(),
+        source_node.to_string(),
+        node_key,
         node.node_id.clone(),
         target_port,
     )
@@ -411,6 +456,231 @@ fn prepare_node_forward(
     parsed.remote = Some(RemoteSpec::Port(local_port));
     parsed.node = None;
     Ok(())
+}
+
+fn validate_available_cookie_source(loaded: &LoadedConfig, source: &str) -> Result<(), String> {
+    let statuses = abx::cookie_sync::collect_source_statuses(loaded, &abx::system::RealSystem);
+    if statuses.iter().any(|status| status.id == source) {
+        return Ok(());
+    }
+    let available: Vec<String> =
+        statuses
+            .iter()
+            .map(|status| {
+                if status.default {
+                    format!("{}（默认）", status.id)
+                } else {
+                    status.id.clone()
+                }
+            })
+            .collect();
+    let default = abx::cookie_sync::default_source(loaded).unwrap_or_else(|| "（无）".to_string());
+    Err(format!(
+        "未知的 cookie source `{source}`；可用 source: {}；默认 source: {default}（可用 `abw --list-cookie-sources` 查看）",
+        if available.is_empty() { "（无）".to_string() } else { available.join(", ") }
+    ))
+}
+
+fn resolve_hub_socket(hub: &abx_core::config::NodeHub) -> Result<std::net::SocketAddr, String> {
+    let hp = abx_core::parse_host_port(&hub.address)
+        .map_err(|err| format!("hub `{}` 地址非法 `{}`: {err}", hub.name, hub.address))?;
+    (hp.host.as_str(), hp.port)
+        .to_socket_addrs()
+        .map_err(|err| format!("解析 hub `{}` 地址 `{}` 失败: {err}", hub.name, hub.address))?
+        .next()
+        .ok_or_else(|| format!("解析 hub `{}` 地址 `{}` 未得到结果", hub.name, hub.address))
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_list_nodes(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
+    let hubs = &loaded.config.node.hubs;
+    let selected: Vec<&abx_core::config::NodeHub> = if let Some(selector) =
+        parsed.list_hub.as_deref()
+    {
+        let matched: Vec<_> =
+            hubs.iter().filter(|hub| hub.name == selector || hub.address == selector).collect();
+        if matched.is_empty() {
+            eprintln!("abw: 未找到 hub `{selector}`（可用 `abx node hub list` 查看已配置 hub）");
+            return ExitCode::from(2);
+        }
+        matched
+    } else {
+        hubs.iter().collect()
+    };
+    if selected.is_empty() {
+        eprintln!("abw: 尚未配置 hub（先执行 `abx node hub add <name> <host:port>` 并完成审批）");
+        return ExitCode::from(1);
+    }
+    let source_node = loaded
+        .config
+        .node
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let root_key = loaded
+        .config
+        .node
+        .node_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let (Some(source_node), Some(root_key)) = (source_node, root_key) else {
+        eprintln!("abw: 配置缺少 [node].id 或 [node].node_key；请先执行 `abx init`");
+        return ExitCode::from(1);
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("abw: 初始化运行时失败: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    let mut errors: Vec<serde_json::Value> = Vec::new();
+    let mut any_ok = false;
+    for hub in selected {
+        let token = hub.network_token.trim();
+        if token.is_empty() {
+            errors.push(serde_json::json!({
+                "hub": hub.name,
+                "error": "尚未获取 hub token（等待 hub 管理员执行 abx hub approve）",
+            }));
+            continue;
+        }
+        let socket = match resolve_hub_socket(hub) {
+            Ok(socket) => socket,
+            Err(err) => {
+                errors.push(serde_json::json!({ "hub": hub.name, "error": err }));
+                continue;
+            }
+        };
+        let node_key = abx::tunnel::enroll::derive_hub_node_key(&root_key, &hub.name);
+        match runtime.block_on(abx::tunnel::list_chrome_nodes(
+            socket,
+            token,
+            &source_node,
+            &node_key,
+        )) {
+            Ok(nodes) => {
+                any_ok = true;
+                for node in nodes {
+                    if !(parsed.list_all || (node.online && node.allowed)) {
+                        continue;
+                    }
+                    entries.push(serde_json::json!({
+                        "hub": hub.name,
+                        "nodeId": node.node_id,
+                        "online": node.online,
+                        "allowed": node.allowed,
+                        "chromePort": node.chrome_port,
+                        "chromeListening": node.chrome_listening,
+                        "message": node.message,
+                    }));
+                }
+            }
+            Err(err) => errors.push(serde_json::json!({
+                "hub": hub.name,
+                "error": format!("{err:#}"),
+            })),
+        }
+    }
+    if parsed.list_json {
+        let envelope = serde_json::json!({
+            "ok": any_ok && errors.is_empty(),
+            "data": { "nodes": entries },
+            "errors": errors,
+        });
+        println!("{envelope}");
+    } else {
+        if entries.is_empty() {
+            if parsed.list_all {
+                println!("没有可查询的节点（仅显示已批准节点）");
+            } else {
+                println!("没有可连接的节点 Chrome（使用 --all 查看离线或被拒绝的节点）");
+            }
+        } else {
+            println!(
+                "HUB              NODE               ONLINE  ALLOWED  CHROME           MESSAGE"
+            );
+            for entry in &entries {
+                let chrome = match (
+                    entry.get("chromePort").and_then(serde_json::Value::as_u64),
+                    entry.get("chromeListening").and_then(serde_json::Value::as_bool),
+                ) {
+                    (Some(port), Some(true)) => format!("127.0.0.1:{port}"),
+                    (Some(port), _) => format!("127.0.0.1:{port} (未监听)"),
+                    _ => "-".to_string(),
+                };
+                println!(
+                    "{:<16} {:<18} {:<7} {:<8} {:<16} {}",
+                    entry.get("hub").and_then(serde_json::Value::as_str).unwrap_or("-"),
+                    entry.get("nodeId").and_then(serde_json::Value::as_str).unwrap_or("-"),
+                    if entry.get("online").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if entry.get("allowed").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    chrome,
+                    entry.get("message").and_then(serde_json::Value::as_str).unwrap_or(""),
+                );
+            }
+        }
+        for error in &errors {
+            eprintln!(
+                "abw: 警告: hub `{}`: {}",
+                error.get("hub").and_then(serde_json::Value::as_str).unwrap_or("-"),
+                error.get("error").and_then(serde_json::Value::as_str).unwrap_or("查询失败"),
+            );
+        }
+    }
+    if any_ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+fn run_list_cookie_sources(loaded: &LoadedConfig, parsed: &WrapperArgs) -> ExitCode {
+    if parsed.list_hub.is_some() || parsed.list_all {
+        eprintln!("abw: --list-cookie-sources 仅支持 --json 选项");
+        return ExitCode::from(2);
+    }
+    let statuses = abx::cookie_sync::collect_source_statuses(loaded, &abx::system::RealSystem);
+    let default = abx::cookie_sync::default_source(loaded);
+    if parsed.list_json {
+        let envelope = serde_json::json!({
+            "ok": true,
+            "data": {
+                "default": default,
+                "sources": statuses,
+            }
+        });
+        println!("{envelope}");
+        return ExitCode::SUCCESS;
+    }
+    if statuses.is_empty() {
+        println!(
+            "尚未收到任何 cookie source 快照；默认 source: {}",
+            default.as_deref().unwrap_or("（无）")
+        );
+        return ExitCode::SUCCESS;
+    }
+    println!("ID                   DEFAULT  UPDATED_AT  SIDECAR");
+    for status in &statuses {
+        println!(
+            "{:<20} {:<8} {:<11} {}",
+            status.id,
+            if status.default { "yes" } else { "no" },
+            status.updated_at.map_or_else(|| "-".to_string(), |ts| ts.to_string()),
+            status.sidecar_db.display(),
+        );
+    }
+    println!("默认 source: {}", default.as_deref().unwrap_or("（无）"));
+    ExitCode::SUCCESS
 }
 
 fn resolve_cookie_source(parsed: &WrapperArgs) -> Result<Option<String>, String> {

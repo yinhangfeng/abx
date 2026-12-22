@@ -17,6 +17,16 @@ pub const FLAG_COOKIE_SOURCE: &str = "--cookie-source";
 pub const FLAG_REMOTE: &str = "--remote";
 /// `--node` 长选项：经 abx 节点网络连接远端节点 Chrome。
 pub const FLAG_NODE: &str = "--node";
+/// `--list-nodes` 长选项：查询当前可连接的节点 Chrome。
+pub const FLAG_LIST_NODES: &str = "--list-nodes";
+/// `--list-cookie-sources` 长选项：查询 sink 上可用的 cookie source。
+pub const FLAG_LIST_COOKIE_SOURCES: &str = "--list-cookie-sources";
+/// 查询输出 JSON。
+pub const FLAG_JSON: &str = "--json";
+/// 查询包含不可用/离线项。
+pub const FLAG_ALL: &str = "--all";
+/// 查询指定 hub。
+pub const FLAG_HUB: &str = "--hub";
 /// agent-browser 的显式 state 选项。
 pub const FLAG_STATE: &str = "--state";
 /// agent-browser 的 CDP 选项。
@@ -38,6 +48,12 @@ pub enum WrapperError {
     /// `--cookie-source` 的取值非法。
     #[error("无效的 --cookie-source 取值 `{0}`（需要 source id，仅允许字母、数字、-、_、.）")]
     InvalidCookieSource(String),
+    /// `--hub` 的取值非法（仅用于查询模式）。
+    #[error("无效的 --hub 取值 `{0}`（需要已配置的 hub 名称）")]
+    InvalidHub(String),
+    /// 查询选项冲突。
+    #[error("--list-nodes 与 --list-cookie-sources 不能同时使用")]
+    ConflictingListFlags,
 }
 
 /// `--node` 的取值：节点 id + 可选远端 Chrome 端口。
@@ -146,6 +162,7 @@ impl RemoteSpec {
 
 /// 解析后的 `abw` 参数：wrapper 自身选项与要透传给 agent-browser 的参数。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[expect(clippy::struct_excessive_bools, reason = "WrapperArgs 直接映射 abw 的多个独立开关参数")]
 pub struct WrapperArgs {
     /// 是否出现 `--no-cookie-sync`。
     pub no_cookie_sync: bool,
@@ -157,6 +174,16 @@ pub struct WrapperArgs {
     pub node: Option<NodeSpec>,
     /// `--cookie-source` 的取值（未出现为 `None`）。
     pub cookie_source: Option<String>,
+    /// 查询当前可连接的节点 Chrome。
+    pub list_nodes: bool,
+    /// 查询 sink 上可用的 cookie source。
+    pub list_cookie_sources: bool,
+    /// 查询时包含离线/被拒绝项。
+    pub list_all: bool,
+    /// 查询输出 JSON。
+    pub list_json: bool,
+    /// 查询节点时指定 hub 名称。
+    pub list_hub: Option<String>,
     /// 透传给 agent-browser 的参数（已去掉 `--` 分隔符）。
     pub pass: Vec<String>,
 }
@@ -175,9 +202,16 @@ pub struct WrapperArgs {
 /// `--remote` 的取值非法时返回 [`WrapperError::InvalidRemote`]。
 pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
     let mut parsed = WrapperArgs::default();
+    let query_mode = argv
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| matches!(arg.as_str(), FLAG_LIST_NODES | FLAG_LIST_COOKIE_SOURCES));
     let mut i = 0;
     while i < argv.len() {
         let arg = argv[i].as_str();
+        if query_mode && consume_query_flag(argv, &mut i, &mut parsed)? {
+            continue;
+        }
         if arg == "--" {
             // 保留 `--` 分隔符，确保后续以 `-` 开头的参数在 agent-browser 侧仍被当作位置参数
             if i + 1 < argv.len() {
@@ -233,7 +267,58 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
         }
         i += 1;
     }
+    if parsed.list_nodes && parsed.list_cookie_sources {
+        return Err(WrapperError::ConflictingListFlags);
+    }
     Ok(parsed)
+}
+
+fn consume_query_flag(
+    argv: &[String],
+    index: &mut usize,
+    parsed: &mut WrapperArgs,
+) -> Result<bool, WrapperError> {
+    let arg = argv[*index].as_str();
+    if arg == FLAG_LIST_NODES {
+        parsed.list_nodes = true;
+        *index += 1;
+        return Ok(true);
+    }
+    if arg == FLAG_LIST_COOKIE_SOURCES {
+        parsed.list_cookie_sources = true;
+        *index += 1;
+        return Ok(true);
+    }
+    if arg == FLAG_ALL {
+        parsed.list_all = true;
+        *index += 1;
+        return Ok(true);
+    }
+    if arg == FLAG_JSON {
+        parsed.list_json = true;
+        *index += 1;
+        return Ok(true);
+    }
+    if arg == FLAG_HUB {
+        let Some(next) = argv.get(*index + 1) else {
+            return Err(WrapperError::InvalidHub(String::new()));
+        };
+        if !is_valid_hub_name(next) {
+            return Err(WrapperError::InvalidHub(next.clone()));
+        }
+        parsed.list_hub = Some(next.clone());
+        *index += 2;
+        return Ok(true);
+    }
+    if let Some(value) = arg.strip_prefix("--hub=") {
+        if !is_valid_hub_name(value) {
+            return Err(WrapperError::InvalidHub(value.to_string()));
+        }
+        parsed.list_hub = Some(value.to_string());
+        *index += 1;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn looks_like_remote_spec(token: &str) -> bool {
@@ -829,6 +914,33 @@ mod tests {
         let parsed = parse_args(&args(&["--", "--cookie-source", "mac-2", "open"])).unwrap();
         assert!(parsed.cookie_source.is_none());
         assert_eq!(parsed.pass, args(&["--", "--cookie-source", "mac-2", "open"]));
+    }
+
+    #[test]
+    fn list_query_flags_are_parsed_after_list_flag() {
+        let parsed =
+            parse_args(&args(&["--list-nodes", "--hub", "win11", "--all", "--json"])).unwrap();
+        assert!(parsed.list_nodes);
+        assert_eq!(parsed.list_hub.as_deref(), Some("win11"));
+        assert!(parsed.list_all);
+        assert!(parsed.list_json);
+        assert_eq!(parsed.pass, Vec::<String>::new());
+
+        let parsed = parse_args(&args(&["--list-cookie-sources", "--json"])).unwrap();
+        assert!(parsed.list_cookie_sources);
+        assert!(parsed.list_json);
+        assert!(!parsed.list_nodes);
+
+        assert!(parse_args(&args(&["--list-nodes", "--list-cookie-sources"])).is_err());
+        assert!(parse_args(&args(&["--list-nodes", "--hub", "bad hub"])).is_err());
+        assert!(parse_args(&args(&["--list-nodes", "--hub"])).is_err());
+        // 普通透传模式不消费 --json / --all / --hub
+        let parsed = parse_args(&args(&["--json", "open"])).unwrap();
+        assert!(!parsed.list_json);
+        assert_eq!(parsed.pass, args(&["--json", "open"]));
+        let parsed = parse_args(&args(&["--", "--list-nodes"])).unwrap();
+        assert!(!parsed.list_nodes);
+        assert_eq!(parsed.pass, args(&["--", "--list-nodes"]));
     }
 
     #[test]

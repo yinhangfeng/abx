@@ -18,6 +18,7 @@
 | [0012](0012-unified-node-network-cookie-remote.md) | 节点网络统一承载 cookie 同步与远程 Chrome，移除旧兼容路径 | 已接受 |
 | [0013](0013-derive-agentcookie-shared-secret.md) | 由节点网络 token 自动派生 agentcookie shared_secret | 已接受 |
 | [0014](0014-embedded-abx-skill.md) | 分离 abx 自身 skill 与 abw 改版 agent-browser skill | 已接受 |
-| [0015](0015-node-multi-hub-cookie-targets.md) | node 本地初始化解耦、多 hub 连接与源节点主导的 cookie 目标 | 已接受（部分由 0016 修订） |
+| [0015](0015-node-multi-hub-cookie-targets.md) | node 本地初始化解耦、多 hub 连接与源节点主导的 cookie 目标 | 已接受（部分由 0016、0018 修订） |
 | [0016](0016-native-cookie-sync.md) | 移除 agentcookie 远程同步，改由 abx 节点网络原生传输 cookie | 已接受 |
-| [0017](0017-trusted-node-network.md) | 节点网络信任模型（审批即信任） | 已接受 |
+| [0017](0017-trusted-node-network.md) | 节点网络信任模型（审批即信任） | 已接受（资源授权部分由 0018 补充） |
+| [0018](0018-unified-node-peers-and-chrome-access.md) | 统一 `[[node.peers]]` 资源授权与 Chrome 入站 allowlist | 已接受 |

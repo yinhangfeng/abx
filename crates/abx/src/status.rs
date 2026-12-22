@@ -106,18 +106,22 @@ pub struct NodeHubStatus {
     pub has_network_token: bool,
 }
 
-/// 单个 cookie 同步目标节点的配置摘要。
+/// 单个对端（`[[node.peers]]`）的配置摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NodeCookieTargetStatus {
-    /// 本机内唯一目标名称。
+pub struct NodePeerStatus {
+    /// 本机内唯一对端名称。
     pub name: String,
     /// 经哪个 hub 路由。
     pub hub: String,
-    /// 目标节点 id（`hub` 表示 hub 自身）。
+    /// 对端节点 id（`hub` 表示 hub 自身）。
     pub node_id: String,
-    /// 是否启用同步。
+    /// 是否启用该对端条目。
     pub enabled: bool,
+    /// 是否允许向该对端推送 cookie（出站）。
+    pub send_cookie: bool,
+    /// 是否允许该对端访问本机 Chrome（入站，需 allowlist）。
+    pub allow_chrome: bool,
 }
 
 /// 节点网络配置摘要。
@@ -134,10 +138,12 @@ pub struct NodeStatus {
     pub has_node_key: bool,
     /// cookie 同步角色。
     pub cookie_sync: abx_core::config::CookieSyncMode,
+    /// 本机 Chrome 入站访问策略。
+    pub chrome_access: abx_core::config::ChromeAccessMode,
     /// 已配置的上游 hub 列表。
     pub hubs: Vec<NodeHubStatus>,
-    /// 已配置的 cookie 同步目标节点列表。
-    pub cookie_targets: Vec<NodeCookieTargetStatus>,
+    /// 统一的对端配置列表。
+    pub peers: Vec<NodePeerStatus>,
 }
 
 /// `abx status` 汇总结果。
@@ -229,6 +235,7 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
                 .as_deref()
                 .is_some_and(|v| !v.trim().is_empty()),
             cookie_sync: loaded.config.node.cookie_sync,
+            chrome_access: loaded.config.node.chrome_access,
             hubs: loaded
                 .config
                 .node
@@ -240,16 +247,18 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
                     has_network_token: !hub.network_token.trim().is_empty(),
                 })
                 .collect(),
-            cookie_targets: loaded
+            peers: loaded
                 .config
                 .node
-                .cookie_targets
+                .peers
                 .iter()
-                .map(|target| NodeCookieTargetStatus {
-                    name: target.name.clone(),
-                    hub: target.hub.clone(),
-                    node_id: target.node_id.clone(),
-                    enabled: target.enabled,
+                .map(|peer| NodePeerStatus {
+                    name: peer.name.clone(),
+                    hub: peer.hub.clone(),
+                    node_id: peer.node_id.clone(),
+                    enabled: peer.enabled,
+                    send_cookie: peer.send_cookie,
+                    allow_chrome: peer.allow_chrome,
                 })
                 .collect(),
         },

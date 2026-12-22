@@ -278,6 +278,41 @@ pub fn registration_allowed(path: &Path, node_id: &str) -> Result<Result<(), Str
     }
 }
 
+/// 检查节点是否已批准，并校验其按 hub 派生的 `node_key` 与登记摘要一致。
+///
+/// 用于 `Register` / `Authorize` / `ListChrome`：共享 token 相同的前提下，
+/// 仍必须证明自己持有对应节点的身份密钥，避免其他已批准节点冒充。
+///
+/// # Errors
+///
+/// 注册表读取失败时返回错误；校验失败通过内层 `Err` 返回。
+pub fn registration_allowed_with_key(
+    path: &Path,
+    node_id: &str,
+    node_key: &str,
+) -> Result<Result<(), String>> {
+    let registry = load(path)?;
+    let Some(record) = registry.nodes.iter().find(|r| r.node_id == node_id) else {
+        return Ok(Err(format!(
+            "节点 `{node_id}` 未在 hub 登记，请先发起加入申请并执行 `abx hub approve {node_id}`"
+        )));
+    };
+    match record.status {
+        EnrollmentStatus::Approved => {}
+        EnrollmentStatus::Pending => {
+            return Ok(Err(format!("节点 `{node_id}` 尚未获得 hub 管理员批准")));
+        }
+        EnrollmentStatus::Revoked => return Ok(Err(format!("节点 `{node_id}` 已被 hub 吊销"))),
+    }
+    if node_key.trim().is_empty() {
+        return Ok(Err(format!("节点 `{node_id}` 缺少身份密钥 node_key")));
+    }
+    if record.key_hash != key_hash(node_key.trim()) {
+        return Ok(Err(format!("节点 `{node_id}` 身份密钥校验失败")));
+    }
+    Ok(Ok(()))
+}
+
 /// 批准一个待审批节点（也支持重新批准已吊销节点）。
 ///
 /// # Errors
@@ -341,6 +376,9 @@ mod tests {
             submit_enrollment(&path, "mac-1", &key, 7940, None, "10.0.0.5:5000").unwrap();
         assert_eq!(approved, EnrollmentDecision::Approved);
         assert!(registration_allowed(&path, "mac-1").unwrap().is_ok());
+        assert!(registration_allowed_with_key(&path, "mac-1", &key).unwrap().is_ok());
+        assert!(registration_allowed_with_key(&path, "mac-1", &other_key).unwrap().is_err());
+        assert!(registration_allowed_with_key(&path, "mac-1", "").unwrap().is_err());
 
         assert_eq!(revoke_node(&path, "mac-1").unwrap(), EnrollmentStatus::Approved);
         assert!(registration_allowed(&path, "mac-1").unwrap().is_err());

@@ -51,10 +51,10 @@ enum HubAction {
     Nodes,
 }
 
-/// `abx node hub` 子命令：管理 node 连接的多个 hub（仅连接关系，cookie 目标独立管理）。
+/// `abx node hub` 子命令：管理 node 连接的多个 hub（仅连接关系，资源授权在 peer 中配置）。
 #[derive(Debug, Subcommand)]
 enum NodeHubAction {
-    /// 添加一个上游 hub（默认同时启用向 hub 自身的 cookie 同步，可随后单独关闭）。
+    /// 添加一个上游 hub，并创建默认向该 hub 自身推送 cookie 的 peer 条目。
     Add {
         /// 本机内唯一的 hub 名称（用于 CLI 选择、服务名与派生密钥）。
         name: String,
@@ -67,51 +67,60 @@ enum NodeHubAction {
         #[arg(long)]
         json: bool,
     },
-    /// 移除一个 hub（同时移除经由它路由的 cookie 同步目标）。
+    /// 移除一个 hub（同时移除经由它路由的 peer 条目）。
     Remove {
         /// hub 名称。
         name: String,
     },
-    /// 开启/关闭向某个 hub 自身的 cookie 同步（默认目标节点的快捷方式）。
-    Cookie {
-        /// hub 名称。
-        name: String,
-        /// `on` 或 `off`。
-        #[arg(value_name = "on|off")]
-        mode: String,
-    },
 }
 
-/// `abx node cookie` 子命令：管理 source 节点向哪些目标节点同步 cookie。
+/// `abx node peer` 子命令：统一管理 cookie 出站授权与 Chrome 入站授权。
 #[derive(Debug, Subcommand)]
-enum NodeCookieAction {
-    /// 列出所有 cookie 同步目标节点。
+enum NodePeerAction {
+    /// 列出所有对端及其 `send_cookie` / `allow_chrome` 状态。
     List {
         /// 输出 JSON envelope。
         #[arg(long)]
         json: bool,
     },
-    /// 添加一个目标节点（任意节点均可作为目标，经其所属 hub 路由）。
+    /// 添加一个对端（默认 `send_cookie=off`、`allow_chrome=off`，按需开启）。
     Add {
-        /// 本机内唯一的目标名称（用于配置目录与服务名）。
+        /// 本机内唯一的对端名称。
         name: String,
-        /// 目标节点，格式 `<hub>/<node_id>`；`<hub>/hub` 表示 hub 自身。
+        /// 对端节点，格式 `<hub>/<node_id>`；单 hub 节点或 hub 自身可只写 `<node_id>`。
         target: String,
+        /// 是否向该对端推送 cookie（on / off；默认 off）。
+        #[arg(long = "send-cookie", value_name = "on|off")]
+        send_cookie: Option<String>,
+        /// 是否允许该对端访问本机 Chrome（on / off；默认 off）。
+        #[arg(long = "allow-chrome", value_name = "on|off")]
+        allow_chrome: Option<String>,
     },
-    /// 移除一个目标节点（同时停用并清理其 source 服务）。
+    /// 移除一个对端。
     Remove {
-        /// 目标名称。
+        /// 对端名称。
         name: String,
     },
-    /// 开启向该目标节点的 cookie 同步。
+    /// 启用该 peer 条目（同时生效 `send_cookie` 与 `allow_chrome`）。
     On {
-        /// 目标名称。
+        /// 对端名称。
         name: String,
     },
-    /// 关闭向该目标节点的 cookie 同步。
+    /// 停用该 peer 条目。
     Off {
-        /// 目标名称。
+        /// 对端名称。
         name: String,
+    },
+    /// 修改对端的 `send_cookie` / `allow_chrome` 权限。
+    Set {
+        /// 对端名称。
+        name: String,
+        /// 是否向该对端推送 cookie（on / off）。
+        #[arg(long = "send-cookie", value_name = "on|off")]
+        send_cookie: Option<String>,
+        /// 是否允许该对端访问本机 Chrome（on / off）。
+        #[arg(long = "allow-chrome", value_name = "on|off")]
+        allow_chrome: Option<String>,
     },
 }
 
@@ -123,10 +132,15 @@ enum NodeAction {
         #[command(subcommand)]
         action: NodeHubAction,
     },
-    /// 管理 cookie 同步的目标节点。
-    Cookie {
+    /// 管理统一的对端授权表（`send_cookie` / `allow_chrome`）。
+    Peer {
         #[command(subcommand)]
-        action: NodeCookieAction,
+        action: NodePeerAction,
+    },
+    /// 查看或设置本机 Chrome / 远程端口的入站访问策略（all / allowlist）。
+    ChromeAccess {
+        /// `all` 或 `allowlist`；省略时仅查看当前值。
+        mode: Option<String>,
     },
 }
 
@@ -310,7 +324,8 @@ fn main() -> ExitCode {
         Command::Hub { action, id, listen, advertise } => cmd_hub(action, id, listen, advertise),
         Command::Node { action, id, listen, advertise } => match action {
             Some(NodeAction::Hub { action }) => cmd_node_hub(action),
-            Some(NodeAction::Cookie { action }) => cmd_node_cookie(action),
+            Some(NodeAction::Peer { action }) => cmd_node_peer(action),
+            Some(NodeAction::ChromeAccess { mode }) => cmd_node_chrome_access(mode.as_deref()),
             None => cmd_node(id, listen, advertise),
         },
         Command::Connect { node, remote, local, hub, once } => {
@@ -610,25 +625,18 @@ fn parse_on_off(raw: &str, what: &str) -> Result<bool, String> {
 
 type HubRuntimeSpec = (String, String, String);
 
-fn unique_cookie_target_name(node: &abx_core::config::NodeConfig, base: &str) -> String {
-    if node.cookie_target_by_name(base).is_none() {
+fn unique_peer_name(node: &abx_core::config::NodeConfig, base: &str) -> String {
+    if node.peer_by_name(base).is_none() {
         return base.to_string();
     }
     let mut counter = 2usize;
     loop {
         let candidate = format!("{base}-{counter}");
-        if node.cookie_target_by_name(&candidate).is_none() {
+        if node.peer_by_name(&candidate).is_none() {
             return candidate;
         }
         counter += 1;
     }
-}
-
-fn find_default_hub_cookie_target(
-    node: &abx_core::config::NodeConfig,
-    hub_name: &str,
-) -> Option<usize> {
-    node.cookie_targets.iter().position(|target| target.hub == hub_name && target.node_id == "hub")
 }
 
 fn restart_node_service_after_config_change(sys: &dyn abx::system::System, home: &std::path::Path) {
@@ -680,6 +688,42 @@ fn apply_hub_config_change(
     }
     restart_node_service_after_config_change(sys, &reloaded.paths.home);
     Ok(())
+}
+
+fn resolve_peer_target(
+    node: &abx_core::config::NodeConfig,
+    raw: &str,
+) -> Result<(String, String), String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("对端不能为空".to_string());
+    }
+    if let Some((hub_selector, node_id)) = raw.split_once('/') {
+        let hub_selector = hub_selector.trim();
+        let node_id = node_id.trim();
+        if hub_selector.is_empty() || node_id.is_empty() {
+            return Err("目标格式应为 `<hub>/<node_id>`".to_string());
+        }
+        abx::tunnel::enroll::validate_node_id(node_id).map_err(|err| err.to_string())?;
+        let Some(hub) =
+            node.hubs.iter().find(|hub| hub.name == hub_selector || hub.address == hub_selector)
+        else {
+            return Err(format!(
+                "未找到 hub `{hub_selector}`（请先执行 `abx node hub add <name> <host:port>`）"
+            ));
+        };
+        return Ok((hub.name.clone(), node_id.to_string()));
+    }
+    abx::tunnel::enroll::validate_node_id(raw).map_err(|err| err.to_string())?;
+    match node.hubs.as_slice() {
+        [] => Ok((String::new(), raw.to_string())),
+        [only] => Ok((only.name.clone(), raw.to_string())),
+        _ => Err("配置了多个 hub，请用 `<hub>/<node_id>` 指定对端节点".to_string()),
+    }
+}
+
+fn parse_peer_flag(value: Option<String>, what: &str) -> Result<Option<bool>, String> {
+    value.map(|raw| parse_on_off(&raw, what)).transpose()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -743,38 +787,33 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
-            let target_name = unique_cookie_target_name(&loaded.config.node, &name);
+            let peer_name = unique_peer_name(&loaded.config.node, &name);
             let hub = abx_core::config::NodeHub {
                 name: name.clone(),
                 address: address.clone(),
                 network_token: String::new(),
             };
-            let target = abx_core::config::NodeCookieTarget {
-                name: target_name.clone(),
+            let peer = abx_core::config::NodePeer {
+                name: peer_name.clone(),
                 hub: name.clone(),
                 node_id: "hub".to_string(),
                 enabled: true,
+                send_cookie: true,
+                allow_chrome: false,
             };
             let config_path = loaded.paths.config_path.clone();
             let apply = abx::config::update_node_config(&config_path, |node| {
                 node.hubs.push(hub.clone());
-                node.cookie_targets.push(target.clone());
+                node.peers.push(peer.clone());
                 Ok(())
             });
             if let Err(err) = apply {
                 return report_error(false, &err);
             }
             println!("已添加 hub `{name}` → {address}");
-            if loaded.config.node.cookie_sync == abx_core::config::CookieSyncMode::Source {
-                println!(
-                    "已默认启用向该 hub 自身同步 cookie（目标 `{target_name}`）；可用 `abx node cookie off {target_name}` 关闭，或用 `abx node cookie add <name> {name}/<node_id>` 追加其他目标节点"
-                );
-            } else {
-                println!(
-                    "已保存默认 cookie 目标 `{target_name}`（{name} 自身）；当前 cookie_sync={} 不推送 cookie，额外目标可用 `abx node cookie add <name> {name}/<node_id>` 添加，切换到 source 后生效",
-                    loaded.config.node.cookie_sync.as_str(),
-                );
-            }
+            println!(
+                "已创建默认 peer `{peer_name}`（向该 hub 自身推送 cookie: on；允许访问本机 Chrome: off）；可用 `abx node peer set {peer_name} --send-cookie on|off --allow-chrome on|off` 调整，或 `abx node peer add <name> {name}/<node_id>` 添加其他对端"
+            );
             if let Err(err) = apply_hub_config_change(&loaded, &sys) {
                 eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
             }
@@ -790,68 +829,17 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
                 eprintln!("abx node hub remove: 不存在 hub `{name}`");
                 return ExitCode::from(2);
             }
-            let removed_targets = loaded
-                .config
-                .node
-                .cookie_targets
-                .iter()
-                .filter(|target| target.hub == name)
-                .count();
+            let removed_peers =
+                loaded.config.node.peers.iter().filter(|peer| peer.hub == name).count();
             let config_path = loaded.paths.config_path.clone();
             if let Err(err) = abx::config::update_node_config(&config_path, |node| {
                 node.hubs.retain(|hub| hub.name != name);
-                node.cookie_targets.retain(|target| target.hub != name);
+                node.peers.retain(|peer| peer.hub != name);
                 Ok(())
             }) {
                 return report_error(false, &err);
             }
-            println!("已移除 hub `{name}`（同时移除 {removed_targets} 个经由它的 cookie 目标）");
-            if let Err(err) = apply_hub_config_change(&loaded, &sys) {
-                eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
-            }
-            ExitCode::SUCCESS
-        }
-        NodeHubAction::Cookie { name, mode } => {
-            let name = name.trim().to_string();
-            let enabled = match parse_on_off(&mode, "mode") {
-                Ok(value) => value,
-                Err(err) => {
-                    eprintln!("abx node hub cookie: {err}");
-                    return ExitCode::from(2);
-                }
-            };
-            if !loaded.config.node.hubs.iter().any(|hub| hub.name == name) {
-                eprintln!("abx node hub cookie: 不存在 hub `{name}`");
-                return ExitCode::from(2);
-            }
-            let existing = find_default_hub_cookie_target(&loaded.config.node, &name);
-            if existing.is_none() && !enabled {
-                eprintln!(
-                    "abx node hub cookie: hub `{name}` 当前没有默认目标；可用 `abx node cookie list` 查看并用 `abx node cookie off <目标名>` 关闭"
-                );
-                return ExitCode::from(2);
-            }
-            let config_path = loaded.paths.config_path.clone();
-            let new_target_name = unique_cookie_target_name(&loaded.config.node, &name);
-            if let Err(err) = abx::config::update_node_config(&config_path, |node| {
-                if let Some(index) = find_default_hub_cookie_target(node, &name) {
-                    node.cookie_targets[index].enabled = enabled;
-                } else {
-                    node.cookie_targets.push(abx_core::config::NodeCookieTarget {
-                        name: new_target_name.clone(),
-                        hub: name.clone(),
-                        node_id: "hub".to_string(),
-                        enabled,
-                    });
-                }
-                Ok(())
-            }) {
-                return report_error(false, &err);
-            }
-            println!(
-                "已将 hub `{name}` 自身（默认 cookie 目标）的同步设为 {}",
-                if enabled { "on" } else { "off" }
-            );
+            println!("已移除 hub `{name}`（同时移除 {removed_peers} 个经由它的 peer 条目）");
             if let Err(err) = apply_hub_config_change(&loaded, &sys) {
                 eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
             }
@@ -861,110 +849,139 @@ fn cmd_node_hub(action: NodeHubAction) -> ExitCode {
 }
 
 #[allow(clippy::too_many_lines)]
-fn cmd_node_cookie(action: NodeCookieAction) -> ExitCode {
+fn cmd_node_peer(action: NodePeerAction) -> ExitCode {
     let loaded = match abx::config::load() {
         Ok(loaded) => loaded,
         Err(err) => return report_error(false, &err),
     };
     let sys = abx::system::RealSystem;
     match action {
-        NodeCookieAction::List { json } => {
+        NodePeerAction::List { json } => {
             if json {
                 let envelope = serde_json::json!({
                     "ok": true,
                     "data": {
                         "id": loaded.config.node.id,
                         "role": loaded.config.node.cookie_sync.as_str(),
-                        "targets": loaded.config.node.cookie_targets.iter().map(|target| {
+                        "chromeAccess": loaded.config.node.chrome_access.as_str(),
+                        "peers": loaded.config.node.peers.iter().map(|peer| {
                             serde_json::json!({
-                                "name": target.name,
-                                "hub": target.hub,
-                                "nodeId": target.node_id,
-                                "enabled": target.enabled,
+                                "name": peer.name,
+                                "hub": peer.hub,
+                                "nodeId": peer.node_id,
+                                "enabled": peer.enabled,
+                                "sendCookie": peer.send_cookie,
+                                "allowChrome": peer.allow_chrome,
                             })
                         }).collect::<Vec<_>>(),
                     }
                 });
                 println!("{envelope}");
-            } else if loaded.config.node.cookie_targets.is_empty() {
-                println!(
-                    "尚未配置 cookie 目标节点。执行 `abx node cookie add <name> <hub>/<node_id>` 添加。"
-                );
             } else {
-                println!("NAME             HUB            NODE               ENABLED");
-                for target in &loaded.config.node.cookie_targets {
+                println!("chrome_access = {}", loaded.config.node.chrome_access.as_str());
+                if loaded.config.node.peers.is_empty() {
                     println!(
-                        "{:<16} {:<14} {:<18} {}",
-                        target.name,
-                        target.hub,
-                        target.node_id,
-                        if target.enabled { "on" } else { "off" },
+                        "尚未配置 peer。执行 `abx node peer add <name> <hub>/<node_id> [--send-cookie on] [--allow-chrome on]` 添加。"
                     );
-                }
-                if loaded.config.node.cookie_sync != abx_core::config::CookieSyncMode::Source {
+                } else {
                     println!(
-                        "提示: 当前 cookie_sync={}；目标节点仅在 source 角色下生效",
-                        loaded.config.node.cookie_sync.as_str()
+                        "NAME             HUB            NODE               ENABLED  SEND_COOKIE  ALLOW_CHROME"
                     );
+                    for peer in &loaded.config.node.peers {
+                        println!(
+                            "{:<16} {:<14} {:<18} {:<8} {:<12} {}",
+                            peer.name,
+                            if peer.hub.is_empty() { "-" } else { &peer.hub },
+                            peer.node_id,
+                            if peer.enabled { "on" } else { "off" },
+                            if peer.send_cookie { "on" } else { "off" },
+                            if peer.allow_chrome { "on" } else { "off" },
+                        );
+                    }
+                    if loaded.config.node.cookie_sync != abx_core::config::CookieSyncMode::Source
+                        && loaded.config.node.peers.iter().any(|peer| peer.send_cookie)
+                    {
+                        println!(
+                            "提示: 当前 cookie_sync={}；send_cookie 仅在 source 角色下生效",
+                            loaded.config.node.cookie_sync.as_str()
+                        );
+                    }
+                    if loaded.config.node.chrome_access == abx_core::config::ChromeAccessMode::All
+                        && loaded.config.node.peers.iter().any(|peer| peer.allow_chrome)
+                    {
+                        println!(
+                            "提示: 当前 chrome_access=all，所有已批准节点都可访问本机 Chrome；切到 allowlist 后 allow_chrome 才会限制来源"
+                        );
+                    }
                 }
             }
             ExitCode::SUCCESS
         }
-        NodeCookieAction::Add { name, target } => {
+        NodePeerAction::Add { name, target, send_cookie, allow_chrome } => {
             let name = name.trim().to_string();
-            if let Err(err) = abx::templates::validate_cookie_target_name(&name) {
-                eprintln!("abx node cookie add: {err}");
+            if let Err(err) = abx::templates::validate_peer_name(&name) {
+                eprintln!("abx node peer add: {err}");
                 return ExitCode::from(2);
             }
-            if loaded.config.node.cookie_target_by_name(&name).is_some() {
-                eprintln!("abx node cookie add: 已存在同名目标 `{name}`");
+            if loaded.config.node.peer_by_name(&name).is_some() {
+                eprintln!("abx node peer add: 已存在同名 peer `{name}`");
                 return ExitCode::from(2);
             }
-            let raw = target.trim();
-            let Some((hub_selector, node_id)) = raw.split_once('/') else {
-                eprintln!(
-                    "abx node cookie add: 目标格式应为 `<hub>/<node_id>`（例如 `win11/n37`）"
-                );
-                return ExitCode::from(2);
+            let (hub_name, node_id) = match resolve_peer_target(&loaded.config.node, &target) {
+                Ok(value) => value,
+                Err(err) => {
+                    eprintln!("abx node peer add: {err}");
+                    return ExitCode::from(2);
+                }
             };
-            let (hub_selector, node_id) = (hub_selector.trim(), node_id.trim());
-            if let Err(err) = abx::tunnel::enroll::validate_node_id(node_id) {
-                eprintln!("abx node cookie add: {err}");
-                return ExitCode::from(2);
-            }
-            let Some(hub) = loaded
-                .config
-                .node
-                .hubs
-                .iter()
-                .find(|hub| hub.name == hub_selector || hub.address == hub_selector)
-            else {
-                eprintln!(
-                    "abx node cookie add: 未找到 hub `{hub_selector}`（请先执行 `abx node hub add <name> <host:port>`）"
-                );
-                return ExitCode::from(2);
+            let send_cookie = match parse_peer_flag(send_cookie, "send-cookie") {
+                Ok(value) => value.unwrap_or(false),
+                Err(err) => {
+                    eprintln!("abx node peer add: {err}");
+                    return ExitCode::from(2);
+                }
             };
-            let hub_name = hub.name.clone();
-            let new_target = abx_core::config::NodeCookieTarget {
+            let allow_chrome = match parse_peer_flag(allow_chrome, "allow-chrome") {
+                Ok(value) => value.unwrap_or(false),
+                Err(err) => {
+                    eprintln!("abx node peer add: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let peer = abx_core::config::NodePeer {
                 name: name.clone(),
                 hub: hub_name.clone(),
-                node_id: node_id.to_string(),
+                node_id: node_id.clone(),
                 enabled: true,
+                send_cookie,
+                allow_chrome,
             };
             let config_path = loaded.paths.config_path.clone();
-            let target_for_update = new_target.clone();
+            let peer_for_update = peer.clone();
             if let Err(err) = abx::config::update_node_config(&config_path, |node| {
-                node.cookie_targets.push(target_for_update.clone());
+                node.peers.push(peer_for_update.clone());
                 Ok(())
             }) {
                 return report_error(false, &err);
             }
             println!(
-                "已添加 cookie 目标 `{name}` → {node_id}@{hub_name}（经节点网络推送，默认开启）"
+                "已添加 peer `{name}` → {node_id}@{}：send_cookie={} allow_chrome={}",
+                if hub_name.is_empty() { "-" } else { &hub_name },
+                if send_cookie { "on" } else { "off" },
+                if allow_chrome { "on" } else { "off" },
             );
-            if loaded.config.node.cookie_sync != abx_core::config::CookieSyncMode::Source {
+            if allow_chrome
+                && loaded.config.node.chrome_access == abx_core::config::ChromeAccessMode::All
+            {
                 println!(
-                    "提示: 当前 cookie_sync={}；目标配置已保存，切换到 source 后生效",
+                    "提示: 当前 chrome_access=all；如需仅允许 allow_chrome 的对端访问本机 Chrome，请执行 `abx node chrome-access allowlist`"
+                );
+            }
+            if send_cookie
+                && loaded.config.node.cookie_sync != abx_core::config::CookieSyncMode::Source
+            {
+                println!(
+                    "提示: 当前 cookie_sync={}；send_cookie 配置已保存，切换到 source 后生效",
                     loaded.config.node.cookie_sync.as_str()
                 );
             }
@@ -973,54 +990,162 @@ fn cmd_node_cookie(action: NodeCookieAction) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        NodeCookieAction::Remove { name } => {
+        NodePeerAction::Remove { name } => {
             let name = name.trim().to_string();
-            if loaded.config.node.cookie_target_by_name(&name).is_none() {
-                eprintln!("abx node cookie remove: 不存在目标 `{name}`");
+            if loaded.config.node.peer_by_name(&name).is_none() {
+                eprintln!("abx node peer remove: 不存在 peer `{name}`");
                 return ExitCode::from(2);
             }
             let config_path = loaded.paths.config_path.clone();
             if let Err(err) = abx::config::update_node_config(&config_path, |node| {
-                node.cookie_targets.retain(|target| target.name != name);
+                node.peers.retain(|peer| peer.name != name);
                 Ok(())
             }) {
                 return report_error(false, &err);
             }
-            println!("已移除 cookie 目标 `{name}`");
+            println!("已移除 peer `{name}`");
             if let Err(err) = apply_hub_config_change(&loaded, &sys) {
                 eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
             }
             ExitCode::SUCCESS
         }
-        NodeCookieAction::On { name } => toggle_cookie_target(&name, true),
-        NodeCookieAction::Off { name } => toggle_cookie_target(&name, false),
+        NodePeerAction::On { name } => set_peer_enabled(&name, true),
+        NodePeerAction::Off { name } => set_peer_enabled(&name, false),
+        NodePeerAction::Set { name, send_cookie, allow_chrome } => {
+            let name = name.trim().to_string();
+            if loaded.config.node.peer_by_name(&name).is_none() {
+                eprintln!("abx node peer set: 不存在 peer `{name}`");
+                return ExitCode::from(2);
+            }
+            if send_cookie.is_none() && allow_chrome.is_none() {
+                eprintln!(
+                    "abx node peer set: 至少指定一个 --send-cookie on|off 或 --allow-chrome on|off"
+                );
+                return ExitCode::from(2);
+            }
+            let send_cookie = match parse_peer_flag(send_cookie, "send-cookie") {
+                Ok(value) => value,
+                Err(err) => {
+                    eprintln!("abx node peer set: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let allow_chrome = match parse_peer_flag(allow_chrome, "allow-chrome") {
+                Ok(value) => value,
+                Err(err) => {
+                    eprintln!("abx node peer set: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let config_path = loaded.paths.config_path.clone();
+            let peer_name = name.clone();
+            if let Err(err) = abx::config::update_node_config(&config_path, |node| {
+                if let Some(peer) = node.peers.iter_mut().find(|peer| peer.name == peer_name) {
+                    if let Some(value) = send_cookie {
+                        peer.send_cookie = value;
+                    }
+                    if let Some(value) = allow_chrome {
+                        peer.allow_chrome = value;
+                    }
+                }
+                Ok(())
+            }) {
+                return report_error(false, &err);
+            }
+            let peer = loaded.config.node.peer_by_name(&name).cloned().unwrap_or_default();
+            println!(
+                "已更新 peer `{name}`：send_cookie={} allow_chrome={}",
+                if send_cookie.unwrap_or(peer.send_cookie) { "on" } else { "off" },
+                if allow_chrome.unwrap_or(peer.allow_chrome) { "on" } else { "off" },
+            );
+            if allow_chrome == Some(true)
+                && loaded.config.node.chrome_access == abx_core::config::ChromeAccessMode::All
+            {
+                println!(
+                    "提示: 当前 chrome_access=all；如需仅允许 allow_chrome 的对端访问本机 Chrome，请执行 `abx node chrome-access allowlist`"
+                );
+            }
+            if let Err(err) = apply_hub_config_change(&loaded, &sys) {
+                eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
+            }
+            ExitCode::SUCCESS
+        }
     }
 }
 
-fn toggle_cookie_target(name: &str, enabled: bool) -> ExitCode {
+fn set_peer_enabled(name: &str, enabled: bool) -> ExitCode {
     let loaded = match abx::config::load() {
         Ok(loaded) => loaded,
         Err(err) => return report_error(false, &err),
     };
     let sys = abx::system::RealSystem;
     let name = name.trim().to_string();
-    if loaded.config.node.cookie_target_by_name(&name).is_none() {
-        eprintln!("abx node cookie: 不存在目标 `{name}`");
+    if loaded.config.node.peer_by_name(&name).is_none() {
+        eprintln!("abx node peer: 不存在 peer `{name}`");
         return ExitCode::from(2);
     }
     let config_path = loaded.paths.config_path.clone();
-    let target_name = name.clone();
+    let peer_name = name.clone();
     if let Err(err) = abx::config::update_node_config(&config_path, |node| {
-        if let Some(target) =
-            node.cookie_targets.iter_mut().find(|target| target.name == target_name)
-        {
-            target.enabled = enabled;
+        if let Some(peer) = node.peers.iter_mut().find(|peer| peer.name == peer_name) {
+            peer.enabled = enabled;
         }
         Ok(())
     }) {
         return report_error(false, &err);
     }
-    println!("已将 cookie 目标 `{name}` 设为 {}", if enabled { "on" } else { "off" });
+    println!("已将 peer `{name}` 设为 {}", if enabled { "on" } else { "off" });
+    if let Err(err) = apply_hub_config_change(&loaded, &sys) {
+        eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_node_chrome_access(mode: Option<&str>) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    let current = loaded.config.node.chrome_access;
+    let Some(raw) = mode else {
+        match current {
+            abx_core::config::ChromeAccessMode::All => {
+                println!("chrome_access = all（所有已批准节点均可访问本机 Chrome / 远程端口）");
+            }
+            abx_core::config::ChromeAccessMode::Allowlist => {
+                println!(
+                    "chrome_access = allowlist（仅 [[node.peers]] 中 enabled 且 allow_chrome = true 的对端可访问）"
+                );
+            }
+        }
+        return ExitCode::SUCCESS;
+    };
+    let new_mode = match abx_core::config::ChromeAccessMode::parse(raw) {
+        Ok(mode) => mode,
+        Err(err) => {
+            eprintln!("abx node chrome-access: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let config_path = loaded.paths.config_path.clone();
+    if let Err(err) = abx::config::update_node_config(&config_path, |node| {
+        node.chrome_access = new_mode;
+        Ok(())
+    }) {
+        return report_error(false, &err);
+    }
+    println!("已设置 chrome_access = {}", new_mode.as_str());
+    if new_mode == abx_core::config::ChromeAccessMode::Allowlist {
+        let allowed = loaded
+            .config
+            .node
+            .peers
+            .iter()
+            .filter(|peer| peer.enabled && peer.allow_chrome)
+            .count();
+        println!("当前有 {allowed} 个 peer 允许访问本机 Chrome（allow_chrome=on 且 enabled=on）");
+    }
+    let sys = abx::system::RealSystem;
     if let Err(err) = apply_hub_config_change(&loaded, &sys) {
         eprintln!("警告: 更新 cookie/节点服务失败: {err:#}");
     }
@@ -1102,6 +1227,19 @@ fn cmd_connect(
         eprintln!("abx connect: hub `{}` 尚未获批（等待 hub 审批并获取 token）", selected_hub.name);
         return ExitCode::from(2);
     }
+    let Some(source_node) =
+        loaded.config.node.id.as_deref().map(str::trim).filter(|value| !value.is_empty())
+    else {
+        eprintln!("abx connect: 配置缺少 [node].id，无法作为发起节点申请 Chrome 授权");
+        return ExitCode::from(2);
+    };
+    let Some(root_key) =
+        loaded.config.node.node_key.as_deref().map(str::trim).filter(|value| !value.is_empty())
+    else {
+        eprintln!("abx connect: 配置缺少 [node].node_key，请先执行 `abx init`");
+        return ExitCode::from(2);
+    };
+    let node_key = abx::tunnel::enroll::derive_hub_node_key(root_key, &hub_name);
     let runtime = match runtime_or_exit("abx connect") {
         Ok(runtime) => runtime,
         Err(code) => return code,
@@ -1115,7 +1253,17 @@ fn cmd_connect(
         let bound =
             listener.local_addr().map_err(|err| anyhow::anyhow!("获取本地监听地址失败: {err}"))?;
         println!("listening on {bound} → node {node}:{remote_port}（hub {hub_name} @ {hub_addr}）");
-        abx::tunnel::serve_local_forwarder(listener, hub_addr, token, node, remote_port, once).await
+        abx::tunnel::serve_local_forwarder_with_identity(
+            listener,
+            hub_addr,
+            token,
+            source_node.to_string(),
+            node_key,
+            node,
+            remote_port,
+            once,
+        )
+        .await
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1444,14 +1592,15 @@ fn cmd_status(json: bool) -> ExitCode {
             );
         }
         println!(
-            "node: id={} listen={} hubs={} cookie_targets={} token={} node_key={} cookie_sync={}",
+            "node: id={} listen={} hubs={} peers={} token={} node_key={} cookie_sync={} chrome_access={}",
             report.node.id.as_deref().unwrap_or("-"),
             report.node.listen,
             report.node.hubs.len(),
-            report.node.cookie_targets.len(),
+            report.node.peers.len(),
             if report.node.has_network_token { "已配置" } else { "未配置" },
             if report.node.has_node_key { "已配置" } else { "未配置" },
-            report.node.cookie_sync.as_str()
+            report.node.cookie_sync.as_str(),
+            report.node.chrome_access.as_str(),
         );
         for hub in &report.node.hubs {
             println!(
@@ -1461,13 +1610,15 @@ fn cmd_status(json: bool) -> ExitCode {
                 if hub.has_network_token { "已配置" } else { "未配置" }
             );
         }
-        for target in &report.node.cookie_targets {
+        for peer in &report.node.peers {
             println!(
-                "  cookie -> {}: {}@{} enabled={}",
-                target.name,
-                target.node_id,
-                target.hub,
-                if target.enabled { "on" } else { "off" },
+                "  peer {}: {}@{} enabled={} send_cookie={} allow_chrome={}",
+                peer.name,
+                peer.node_id,
+                if peer.hub.is_empty() { "-" } else { &peer.hub },
+                if peer.enabled { "on" } else { "off" },
+                if peer.send_cookie { "on" } else { "off" },
+                if peer.allow_chrome { "on" } else { "off" },
             );
         }
     }

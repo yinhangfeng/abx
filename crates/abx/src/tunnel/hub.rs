@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use abx_core::NodeMessage;
-use abx_core::config::COOKIE_SINK_PORT;
+use abx_core::config::{COOKIE_SINK_PORT, ChromeAccessMode};
+use abx_core::{ChromeNodeInfo, ErrorCode, NodeMessage};
 use anyhow::{Context, Result, anyhow};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -17,9 +17,10 @@ use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 
 use super::enroll::{self, EnrollmentDecision};
 use super::{
-    AuthLimiter, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MAX_CONNECTIONS,
-    RELAY_JOIN_TIMEOUT, authenticate, bridge_or_log, configure_tcp_keepalive, connect_local, log,
-    port_allowed, random_stream_id, read_envelope, read_message, send_error, shutdown_signal,
+    AuthLimiter, ChromePolicy, GrantStore, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL,
+    HEARTBEAT_TIMEOUT, MAX_CONNECTIONS, RELAY_JOIN_TIMEOUT, authenticate, bridge_or_log,
+    configure_tcp_keepalive, connect_local, current_chrome_policy, log, port_allowed,
+    random_stream_id, read_envelope, read_message, send_error, send_error_code, shutdown_signal,
     try_acquire_permit, validate_advertise, write_message, write_reply,
 };
 
@@ -35,6 +36,12 @@ struct PendingRelay {
     expires_at: Instant,
 }
 
+struct PendingQuery {
+    target_node: String,
+    tx: oneshot::Sender<Result<NodeMessage, String>>,
+    expires_at: Instant,
+}
+
 struct HubState {
     hub_id: String,
     token: String,
@@ -42,12 +49,15 @@ struct HubState {
     allowed_ports: Vec<u16>,
     nodes: Mutex<HashMap<String, NodeEntry>>,
     pending_relays: Mutex<HashMap<String, PendingRelay>>,
+    pending_queries: Mutex<HashMap<String, PendingQuery>>,
     auth: AuthLimiter,
     conn_limit: Arc<Semaphore>,
     shutdown_tx: watch::Sender<bool>,
     next_conn: AtomicU64,
     nodes_path: PathBuf,
     token_path: Option<PathBuf>,
+    policy: ChromePolicy,
+    grants: GrantStore,
 }
 
 impl HubState {
@@ -58,6 +68,7 @@ impl HubState {
         allowed_ports: Vec<u16>,
         nodes_path: PathBuf,
         token_path: Option<PathBuf>,
+        policy: ChromePolicy,
     ) -> Self {
         Self {
             hub_id,
@@ -66,13 +77,21 @@ impl HubState {
             allowed_ports,
             nodes: Mutex::new(HashMap::new()),
             pending_relays: Mutex::new(HashMap::new()),
+            pending_queries: Mutex::new(HashMap::new()),
             auth: AuthLimiter::new(),
             conn_limit: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             shutdown_tx: watch::channel(false).0,
             next_conn: AtomicU64::new(1),
             nodes_path,
             token_path,
+            policy,
+            grants: GrantStore::default(),
         }
+    }
+
+    async fn prune_expired_queries(&self) {
+        let now = Instant::now();
+        self.pending_queries.lock().await.retain(|_, entry| entry.expires_at > now);
     }
 
     /// 清理已经超过等待期限的挂起中继（正常情况下由等待任务自身清理，作为兜底）。
@@ -199,8 +218,17 @@ where
 {
     let sink_config_path = token_path.clone();
     let sink_enabled = allowed_ports.contains(&COOKIE_SINK_PORT);
-    let state =
-        Arc::new(HubState::new(hub_id, token, self_direct, allowed_ports, nodes_path, token_path));
+    let initial_policy =
+        current_chrome_policy(token_path.as_deref(), &ChromePolicy::default_allow());
+    let state = Arc::new(HubState::new(
+        hub_id,
+        token,
+        self_direct,
+        allowed_ports,
+        nodes_path,
+        token_path,
+        initial_policy,
+    ));
     let mut sink_task = None;
     if sink_enabled && let Some(home) = cookie_home.clone() {
         let sink_listener = TcpListener::bind(("127.0.0.1", COOKIE_SINK_PORT))
@@ -252,6 +280,7 @@ where
     Ok(())
 }
 
+#[expect(clippy::too_many_lines, reason = "hub 控制连接分发集中处理注册/心跳/授权/中继等协议消息")]
 async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer: SocketAddr) {
     let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_envelope(&mut socket)).await {
         Ok(Ok(Some(envelope))) => envelope,
@@ -273,7 +302,7 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
             handle_enroll(&state, socket, peer, req_id, node_id, node_key, listen_port, advertise)
                 .await;
         }
-        NodeMessage::Register { token, node_id, listen_port, advertise } => {
+        NodeMessage::Register { token, node_id, node_key, listen_port, advertise } => {
             if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
                 .await
             {
@@ -287,11 +316,16 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
                 send_error(&mut socket, req_id, "listen_port 无效").await;
                 return;
             }
-            if let Err(reason) = enroll::registration_allowed(&state.nodes_path, &node_id)
+            match enroll::registration_allowed_with_key(&state.nodes_path, &node_id, &node_key)
                 .unwrap_or_else(|err| Err(err.to_string()))
             {
-                send_error(&mut socket, req_id, reason).await;
-                return;
+                Ok(()) => {}
+                Err(reason) => {
+                    let _ =
+                        send_error_code(&mut socket, req_id, ErrorCode::InvalidIdentity, reason)
+                            .await;
+                    return;
+                }
             }
             if let Some(addr) = advertise.as_deref().filter(|s| !s.trim().is_empty())
                 && let Err(err) = validate_advertise(addr)
@@ -305,6 +339,7 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
                 peer,
                 req_id,
                 node_id,
+                node_key,
                 listen_port,
                 advertise,
                 current_token,
@@ -319,13 +354,41 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
             }
             handle_lookup(&state, socket, &node_id, req_id).await;
         }
-        NodeMessage::RelayOpen { token, target_node, target_port } => {
+        NodeMessage::Authorize { token, source_node, node_key, target_node, target_port } => {
             if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
                 .await
             {
                 return;
             }
-            handle_relay_open(state, socket, req_id, target_node, target_port).await;
+            let Some(source_node) =
+                verify_source_identity(&state, &mut socket, peer, req_id, &source_node, &node_key)
+                    .await
+            else {
+                return;
+            };
+            handle_authorize(&state, socket, req_id, source_node, target_node, target_port).await;
+        }
+        NodeMessage::ListChrome { token, source_node, node_key } => {
+            if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
+                .await
+            {
+                return;
+            }
+            let Some(source_node) =
+                verify_source_identity(&state, &mut socket, peer, req_id, &source_node, &node_key)
+                    .await
+            else {
+                return;
+            };
+            handle_list_chrome(&state, socket, req_id, &source_node).await;
+        }
+        NodeMessage::RelayOpen { token, target_node, target_port, grant } => {
+            if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
+                .await
+            {
+                return;
+            }
+            handle_relay_open(state, socket, req_id, target_node, target_port, grant).await;
         }
         NodeMessage::RelayJoin { token, stream_id, node_id } => {
             if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
@@ -335,13 +398,13 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
             }
             handle_relay_join(&state, socket, req_id, &stream_id, &node_id).await;
         }
-        NodeMessage::Connect { token, target_port } => {
+        NodeMessage::Connect { token, target_port, grant } => {
             if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
                 .await
             {
                 return;
             }
-            handle_connect(&state, socket, req_id, target_port).await;
+            handle_connect(&state, socket, req_id, target_port, grant).await;
         }
         _ => {
             let _ = send_error(&mut socket, req_id, "不支持的首条消息").await;
@@ -440,12 +503,14 @@ async fn handle_enroll(
     clippy::too_many_arguments,
     reason = "节点协议握手处理函数参数来自消息字段，拆分结构体反而增加调用噪音"
 )]
+#[expect(clippy::too_many_lines, reason = "注册处理包含身份校验、审批登记与欢迎响应")]
 async fn handle_register(
     state: Arc<HubState>,
     socket: TcpStream,
     peer: SocketAddr,
     req_id: Option<&str>,
     node_id: String,
+    node_key: String,
     listen_port: u16,
     advertise: Option<String>,
     session_token: String,
@@ -504,6 +569,21 @@ async fn handle_register(
                         last_seen = Instant::now();
                         let _ = tx.send(NodeMessage::Pong);
                     }
+                    Ok(Some(msg @ (NodeMessage::AccessDecision { .. } | NodeMessage::AccessProbeResult { .. }))) => {
+                        last_seen = Instant::now();
+                        let request_id = match &msg {
+                            NodeMessage::AccessDecision { request_id, .. }
+                            | NodeMessage::AccessProbeResult { request_id, .. } => request_id.clone(),
+                            _ => String::new(),
+                        };
+                        let mut queries = state.pending_queries.lock().await;
+                        if let Some(entry) = queries.get(&request_id)
+                            && entry.target_node == node_id
+                            && let Some(entry) = queries.remove(&request_id)
+                        {
+                            let _ = entry.tx.send(Ok(msg));
+                        }
+                    }
                     Ok(Some(_)) => {
                         last_seen = Instant::now();
                     }
@@ -522,7 +602,7 @@ async fn handle_register(
                 let _ = tx.send(NodeMessage::Ping);
             }
             _ = registry_ticker.tick() => {
-                if let Err(reason) = enroll::registration_allowed(&state.nodes_path, &node_id)
+                if let Err(reason) = enroll::registration_allowed_with_key(&state.nodes_path, &node_id, &node_key)
                     .unwrap_or_else(|err| Err(err.to_string()))
                 {
                     log(&scope, &format!("节点 {node_id} 审批状态失效，断开连接: {reason}"));
@@ -539,6 +619,7 @@ async fn handle_register(
     let removed = remove_node_if_current(&state, &node_id, conn_id).await;
     if removed {
         fail_pending_for_node(&state, &node_id, "目标节点已离线").await;
+        fail_pending_queries_for_node(&state, &node_id).await;
     }
     log(&scope, &format!("节点下线 {node_id}"));
 }
@@ -560,6 +641,20 @@ async fn remove_node_if_current(state: &HubState, node_id: &str, conn_id: u64) -
     false
 }
 
+async fn fail_pending_queries_for_node(state: &HubState, node_id: &str) {
+    let mut pending = state.pending_queries.lock().await;
+    let ids: Vec<String> = pending
+        .iter()
+        .filter(|(_, entry)| entry.target_node == node_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        if let Some(entry) = pending.remove(&id) {
+            let _ = entry.tx.send(Err("目标节点已离线".to_string()));
+        }
+    }
+}
+
 async fn fail_pending_for_node(state: &HubState, node_id: &str, message: &str) {
     let mut pending = state.pending_relays.lock().await;
     let ids: Vec<String> = pending
@@ -572,6 +667,276 @@ async fn fail_pending_for_node(state: &HubState, node_id: &str, message: &str) {
             let _ = entry.tx.send(Err(message.to_string()));
         }
     }
+}
+
+async fn verify_source_identity(
+    state: &HubState,
+    socket: &mut TcpStream,
+    peer: SocketAddr,
+    req_id: Option<&str>,
+    source_node: &str,
+    node_key: &str,
+) -> Option<String> {
+    if source_node == "hub" {
+        if peer.ip().is_loopback() {
+            return Some("hub".to_string());
+        }
+        let _ =
+            send_error_code(socket, req_id, ErrorCode::Forbidden, "hub 本机身份仅允许来自回环地址")
+                .await;
+        return None;
+    }
+    if let Err(err) = enroll::validate_node_id(source_node) {
+        let _ = send_error_code(socket, req_id, ErrorCode::InvalidIdentity, err.to_string()).await;
+        return None;
+    }
+    match enroll::registration_allowed_with_key(&state.nodes_path, source_node, node_key)
+        .unwrap_or_else(|err| Err(err.to_string()))
+    {
+        Ok(()) => Some(source_node.to_string()),
+        Err(reason) => {
+            let _ = send_error_code(socket, req_id, ErrorCode::InvalidIdentity, reason).await;
+            None
+        }
+    }
+}
+
+async fn handle_authorize(
+    state: &HubState,
+    mut socket: TcpStream,
+    req_id: Option<&str>,
+    source_node: String,
+    target_node: String,
+    target_port: u16,
+) {
+    if target_port == 0 {
+        send_error(&mut socket, req_id, "target_port 无效").await;
+        return;
+    }
+    let target_is_self = target_node == "hub" || target_node == state.hub_id;
+    if target_is_self {
+        let policy = current_chrome_policy(state.token_path.as_deref(), &state.policy);
+        match policy.decide(None, &source_node, target_port, &state.allowed_ports) {
+            Ok(()) => match state.grants.issue(None, &source_node, target_port) {
+                Ok((grant, expires_in_secs)) => {
+                    let _ = write_reply(
+                        &mut socket,
+                        req_id,
+                        &NodeMessage::AuthorizeOk { grant, expires_in_secs },
+                    )
+                    .await;
+                }
+                Err(message) => {
+                    send_error(&mut socket, req_id, message).await;
+                }
+            },
+            Err(message) => {
+                send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
+            }
+        }
+        return;
+    }
+    state.prune_expired_queries().await;
+    let target_tx = {
+        let nodes = state.nodes.lock().await;
+        nodes.get(&target_node).map(|entry| entry.tx.clone())
+    };
+    let Some(target_tx) = target_tx else {
+        send_error(&mut socket, req_id, format!("目标节点不在线: {target_node}")).await;
+        return;
+    };
+    let request_id = match random_stream_id() {
+        Ok(id) => id,
+        Err(err) => {
+            send_error(&mut socket, req_id, err.to_string()).await;
+            return;
+        }
+    };
+    let (tx, rx) = oneshot::channel();
+    state.pending_queries.lock().await.insert(
+        request_id.clone(),
+        PendingQuery {
+            target_node: target_node.clone(),
+            tx,
+            expires_at: Instant::now() + HANDSHAKE_TIMEOUT,
+        },
+    );
+    if target_tx
+        .send(NodeMessage::AccessRequest {
+            request_id: request_id.clone(),
+            source_node,
+            target_port,
+        })
+        .is_err()
+    {
+        state.pending_queries.lock().await.remove(&request_id);
+        send_error(&mut socket, req_id, format!("目标节点控制连接不可用: {target_node}")).await;
+        return;
+    }
+    let outcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, rx).await;
+    match outcome {
+        Ok(Ok(Ok(NodeMessage::AccessDecision {
+            allowed: true,
+            grant: Some(grant),
+            expires_in_secs,
+            ..
+        }))) => {
+            let _ = write_reply(
+                &mut socket,
+                req_id,
+                &NodeMessage::AuthorizeOk { grant, expires_in_secs },
+            )
+            .await;
+        }
+        Ok(Ok(Ok(NodeMessage::AccessDecision { allowed: false, message, .. }))) => {
+            let message = message.unwrap_or_else(|| "目标节点拒绝访问".to_string());
+            send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
+        }
+        Ok(Ok(Ok(other))) => {
+            send_error(&mut socket, req_id, format!("目标节点返回了意外消息: {other:?}")).await;
+        }
+        Ok(Ok(Err(message))) => {
+            send_error(&mut socket, req_id, message).await;
+        }
+        Ok(Err(_)) => {
+            send_error(&mut socket, req_id, "目标节点授权请求已取消").await;
+        }
+        Err(_) => {
+            state.pending_queries.lock().await.remove(&request_id);
+            send_error(&mut socket, req_id, "等待目标节点授权超时").await;
+        }
+    }
+}
+
+async fn probe_local_port(port: u16) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(("127.0.0.1", port)))
+            .await,
+        Ok(Ok(_))
+    )
+}
+
+async fn query_node_probe(
+    state: &HubState,
+    target_node: &str,
+    target_tx: &mpsc::UnboundedSender<NodeMessage>,
+    source_node: &str,
+) -> Result<NodeMessage, String> {
+    let request_id = random_stream_id().map_err(|err| format!("生成请求 id 失败: {err:#}"))?;
+    let (tx, rx) = oneshot::channel();
+    state.pending_queries.lock().await.insert(
+        request_id.clone(),
+        PendingQuery {
+            target_node: target_node.to_string(),
+            tx,
+            expires_at: Instant::now() + HANDSHAKE_TIMEOUT,
+        },
+    );
+    if target_tx
+        .send(NodeMessage::AccessProbe {
+            request_id: request_id.clone(),
+            source_node: source_node.to_string(),
+        })
+        .is_err()
+    {
+        state.pending_queries.lock().await.remove(&request_id);
+        return Err(format!("目标节点控制连接不可用: {target_node}"));
+    }
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, rx).await {
+        Ok(Ok(Ok(msg))) => Ok(msg),
+        Ok(Ok(Err(message))) => Err(message),
+        Ok(Err(_)) => Err("Chrome 探测请求已取消".to_string()),
+        Err(_) => {
+            state.pending_queries.lock().await.remove(&request_id);
+            Err("等待目标节点 Chrome 探测超时".to_string())
+        }
+    }
+}
+
+async fn handle_list_chrome(
+    state: &HubState,
+    mut socket: TcpStream,
+    req_id: Option<&str>,
+    source_node: &str,
+) {
+    state.prune_expired_queries().await;
+    let mut nodes_out: Vec<ChromeNodeInfo> = Vec::new();
+    let policy = current_chrome_policy(state.token_path.as_deref(), &state.policy);
+    if source_node != "hub" {
+        let chrome_port = policy.chrome_port;
+        let decision = policy.decide(None, source_node, chrome_port, &state.allowed_ports);
+        let (allowed, chrome_listening, message) = match decision {
+            Ok(()) => (true, probe_local_port(chrome_port).await, None),
+            Err(message) => (false, false, Some(message)),
+        };
+        nodes_out.push(ChromeNodeInfo {
+            node_id: "hub".to_string(),
+            online: true,
+            allowed,
+            chrome_port,
+            chrome_listening,
+            message,
+        });
+    }
+    let registry = enroll::load(&state.nodes_path).unwrap_or_default();
+    let online_nodes: HashMap<String, mpsc::UnboundedSender<NodeMessage>> = {
+        let nodes = state.nodes.lock().await;
+        nodes.iter().map(|(id, entry)| (id.clone(), entry.tx.clone())).collect()
+    };
+    for record in registry.nodes {
+        if record.status != enroll::EnrollmentStatus::Approved
+            || record.node_id == source_node
+            || record.node_id == "hub"
+        {
+            continue;
+        }
+        let Some(tx) = online_nodes.get(&record.node_id) else {
+            nodes_out.push(ChromeNodeInfo {
+                node_id: record.node_id,
+                online: false,
+                allowed: false,
+                chrome_port: 0,
+                chrome_listening: false,
+                message: Some("节点离线".to_string()),
+            });
+            continue;
+        };
+        let info = match query_node_probe(state, &record.node_id, tx, source_node).await {
+            Ok(NodeMessage::AccessProbeResult {
+                allowed,
+                chrome_port,
+                chrome_listening,
+                message,
+                ..
+            }) => ChromeNodeInfo {
+                node_id: record.node_id,
+                online: true,
+                allowed,
+                chrome_port,
+                chrome_listening,
+                message,
+            },
+            Ok(other) => ChromeNodeInfo {
+                node_id: record.node_id,
+                online: true,
+                allowed: false,
+                chrome_port: 0,
+                chrome_listening: false,
+                message: Some(format!("探测返回意外消息: {other:?}")),
+            },
+            Err(message) => ChromeNodeInfo {
+                node_id: record.node_id,
+                online: true,
+                allowed: false,
+                chrome_port: 0,
+                chrome_listening: false,
+                message: Some(message),
+            },
+        };
+        nodes_out.push(info);
+    }
+    nodes_out.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+    let _ = write_reply(&mut socket, req_id, &NodeMessage::ListChromeOk { nodes: nodes_out }).await;
 }
 
 async fn handle_lookup(
@@ -594,12 +959,14 @@ async fn handle_lookup(
     let _ = write_reply(&mut socket, req_id, &msg).await;
 }
 
+#[expect(clippy::too_many_lines, reason = "中继打开需处理身份、授权、目标连接与错误回包")]
 async fn handle_relay_open(
     state: Arc<HubState>,
     mut socket: TcpStream,
     req_id: Option<&str>,
     target_node: String,
     target_port: u16,
+    grant: Option<String>,
 ) {
     state.prune_expired_relays().await;
     if target_port == 0 {
@@ -616,6 +983,32 @@ async fn handle_relay_open(
             )
             .await;
             return;
+        }
+        let policy = current_chrome_policy(state.token_path.as_deref(), &state.policy);
+        if policy.access == ChromeAccessMode::Allowlist && target_port != COOKIE_SINK_PORT {
+            let Some(grant) = grant.as_deref().filter(|g| !g.trim().is_empty()) else {
+                send_error_code(
+                    &mut socket,
+                    req_id,
+                    ErrorCode::Forbidden,
+                    "hub 启用 chrome_access=allowlist，缺少 Chrome 访问 grant",
+                )
+                .await;
+                return;
+            };
+            let pending = match state.grants.consume(grant, None, target_port) {
+                Ok(pending) => pending,
+                Err(message) => {
+                    send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
+                    return;
+                }
+            };
+            if let Err(message) =
+                policy.decide(None, &pending.source_node, target_port, &state.allowed_ports)
+            {
+                send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
+                return;
+            }
         }
         let mut target = match connect_local(target_port).await {
             Ok(stream) => stream,
@@ -663,7 +1056,7 @@ async fn handle_relay_open(
         },
     );
     if target_tx
-        .send(NodeMessage::RelayRequest { stream_id: stream_id.clone(), target_port })
+        .send(NodeMessage::RelayRequest { stream_id: stream_id.clone(), target_port, grant })
         .is_err()
     {
         state.pending_relays.lock().await.remove(&stream_id);
@@ -745,6 +1138,7 @@ async fn handle_connect(
     mut socket: TcpStream,
     req_id: Option<&str>,
     target_port: u16,
+    grant: Option<String>,
 ) {
     if target_port == 0 {
         send_error(&mut socket, req_id, "target_port 无效").await;
@@ -758,6 +1152,32 @@ async fn handle_connect(
         )
         .await;
         return;
+    }
+    let policy = current_chrome_policy(state.token_path.as_deref(), &state.policy);
+    if policy.access == ChromeAccessMode::Allowlist && target_port != COOKIE_SINK_PORT {
+        let Some(grant) = grant.as_deref().filter(|g| !g.trim().is_empty()) else {
+            send_error_code(
+                &mut socket,
+                req_id,
+                ErrorCode::Forbidden,
+                "hub 启用 chrome_access=allowlist，缺少 Chrome 访问 grant",
+            )
+            .await;
+            return;
+        };
+        let pending = match state.grants.consume(grant, None, target_port) {
+            Ok(pending) => pending,
+            Err(message) => {
+                send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
+                return;
+            }
+        };
+        if let Err(message) =
+            policy.decide(None, &pending.source_node, target_port, &state.allowed_ports)
+        {
+            send_error_code(&mut socket, req_id, ErrorCode::Forbidden, message).await;
+            return;
+        }
     }
     let mut target = match connect_local(target_port).await {
         Ok(stream) => stream,
@@ -785,6 +1205,7 @@ mod tests {
             Vec::new(),
             PathBuf::from("nodes.json"),
             None,
+            ChromePolicy::default_allow(),
         );
         let (expired_tx, expired_rx) = oneshot::channel();
         state.pending_relays.lock().await.insert(

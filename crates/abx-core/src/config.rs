@@ -143,6 +143,41 @@ impl CookieSyncMode {
     }
 }
 
+/// 目标节点对 Chrome / 远程端口访问的策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ChromeAccessMode {
+    /// 允许所有已批准节点访问（默认，保持旧行为）。
+    #[default]
+    All,
+    /// 只允许 `[[node.peers]]` 中 `enabled = true` 且 `allow_chrome = true` 的对端访问。
+    Allowlist,
+}
+
+impl ChromeAccessMode {
+    /// 解析字符串形式。
+    ///
+    /// # Errors
+    ///
+    /// 非 `all` / `allowlist` 时返回错误文本。
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "allowlist" => Ok(Self::Allowlist),
+            other => Err(format!("无效的 Chrome 访问策略 `{other}`（可选：all、allowlist）")),
+        }
+    }
+
+    /// 稳定的配置字符串。
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Allowlist => "allowlist",
+        }
+    }
+}
+
 /// `[node]` 配置节：节点身份、监听地址与 hub 加入信息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -159,12 +194,14 @@ pub struct NodeConfig {
     pub node_key: Option<String>,
     /// 是否参与 cookie 同步（source / sink / off）。
     pub cookie_sync: CookieSyncMode,
+    /// 本机 Chrome / 远程端口访问策略（默认 all）。
+    pub chrome_access: ChromeAccessMode,
     /// 连接的多个 hub；node 初始化与连接 hub 解耦，默认初始化为空。
     #[serde(default)]
     pub hubs: Vec<NodeHub>,
-    /// cookie source 要推送到的目标节点（任意节点可经其所属 hub 接收）。
+    /// 统一的对端配置表：`send_cookie` 是出站 cookie 权限，`allow_chrome` 是入站 Chrome 权限。
     #[serde(default)]
-    pub cookie_targets: Vec<NodeCookieTarget>,
+    pub peers: Vec<NodePeer>,
     /// 除 `remote.port` 与 cookie sink 端口外额外允许经节点网络转发的目标端口。
     pub allowed_ports: Vec<u16>,
 }
@@ -178,8 +215,9 @@ impl Default for NodeConfig {
             network_token: String::new(),
             node_key: None,
             cookie_sync: CookieSyncMode::Off,
+            chrome_access: ChromeAccessMode::All,
             hubs: Vec::new(),
-            cookie_targets: Vec::new(),
+            peers: Vec::new(),
             allowed_ports: Vec::new(),
         }
     }
@@ -193,7 +231,7 @@ fn default_cookie_node_id() -> String {
     "hub".to_string()
 }
 
-/// 一个已配置的上游 hub（只描述连接关系；cookie 同步目标在 [`NodeCookieTarget`] 中独立配置）。
+/// 一个已配置的上游 hub（只描述连接关系；对端资源授权在 [`NodePeer`] 中独立配置）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeHub {
@@ -205,32 +243,37 @@ pub struct NodeHub {
     pub network_token: String,
 }
 
-/// source 节点向某个目标节点推送 cookie 的配置。
-///
-/// 任意两个节点之间都可以经节点网络同步 cookie，因此同步关系定义在源节点上：
-/// 源节点决定是否（以及向哪些目标节点）推送 cookie。
+/// 统一的对端配置：同一张表同时管理 cookie 出站授权与 Chrome 入站授权。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct NodeCookieTarget {
+pub struct NodePeer {
     /// 本机内唯一名称（用于 CLI 选择）。
     pub name: String,
-    /// 经由哪个已配置 hub 路由到目标节点。
+    /// 经由哪个已配置 hub 路由到目标节点（也用于匹配该 hub 发来的入站请求）。
     pub hub: String,
-    /// 目标节点 id；`"hub"` 表示该 hub 自身。
+    /// 对端节点 id；`"hub"` 表示该 hub 自身。
     #[serde(default = "default_cookie_node_id")]
     pub node_id: String,
-    /// 是否启用向该节点同步 cookie（默认开启，可单独关闭）。
+    /// 是否启用该 peer 条目（同时作用于 `send_cookie` 与 `allow_chrome`）。
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 本节点是否把 cookie 推送给该对端（出站权限，由源节点决定）。
+    #[serde(default)]
+    pub send_cookie: bool,
+    /// 是否允许该对端连接本节点的 Chrome / 远程端口（入站权限，由目标节点决定）。
+    #[serde(default)]
+    pub allow_chrome: bool,
 }
 
-impl Default for NodeCookieTarget {
+impl Default for NodePeer {
     fn default() -> Self {
         Self {
             name: String::new(),
             hub: String::new(),
             node_id: default_cookie_node_id(),
             enabled: true,
+            send_cookie: false,
+            allow_chrome: false,
         }
     }
 }
@@ -242,10 +285,16 @@ impl NodeConfig {
         self.hubs.iter().find(|hub| hub.name == name)
     }
 
-    /// 按名称查找 cookie 同步目标。
+    /// 按名称查找 peer。
     #[must_use]
-    pub fn cookie_target_by_name(&self, name: &str) -> Option<&NodeCookieTarget> {
-        self.cookie_targets.iter().find(|target| target.name == name)
+    pub fn peer_by_name(&self, name: &str) -> Option<&NodePeer> {
+        self.peers.iter().find(|peer| peer.name == name)
+    }
+
+    /// 查找某个 hub 下的对端节点。
+    #[must_use]
+    pub fn peer_by_target(&self, hub: &str, node_id: &str) -> Option<&NodePeer> {
+        self.peers.iter().find(|peer| peer.hub == hub && peer.node_id == node_id)
     }
 }
 
@@ -270,7 +319,14 @@ impl Config {
     ///
     /// `TOML` 语法错误、字段类型错误或域过滤规则非法时返回 [`ConfigError`]。
     pub fn parse(toml_str: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(toml_str)?;
+        let mut value: toml::Value = toml::from_str(toml_str)?;
+        let migrated = migrate_legacy_cookie_targets(&mut value);
+        let config: Self = if migrated {
+            let text = toml::to_string(&value).map_err(|err| ConfigError::Toml(err.to_string()))?;
+            toml::from_str(&text)?
+        } else {
+            toml::from_str(toml_str)?
+        };
         let _ = config.domain_rules()?;
         Ok(config)
     }
@@ -316,6 +372,12 @@ impl Config {
         Ok(())
     }
 
+    /// 默认远程 Chrome 调试端口：`remote.port` 为 0 时回退 9222。
+    #[must_use]
+    pub fn remote_port_or_default(&self) -> u16 {
+        if self.remote.port == 0 { 9222 } else { self.remote.port }
+    }
+
     /// 允许经节点网络转发的目标端口：`remote.port`（0 时回退默认 9222）加上 `[node].allowed_ports`。
     #[must_use]
     pub fn allowed_target_ports(&self) -> Vec<u16> {
@@ -339,6 +401,68 @@ impl Config {
     pub fn domain_rules(&self) -> Result<DomainRules, ConfigError> {
         DomainRules::new(&self.domain_allowlist, &self.domain_blocklist)
     }
+}
+
+/// 把旧配置中的 `[[node.cookie_targets]]` 迁移为 `[[node.peers]]`（`send_cookie = true`）。
+///
+/// 旧 `enabled` 语义保持不变；已被新 `peers` 占用的同名条目保留新条目，不覆盖。
+fn migrate_legacy_cookie_targets(value: &mut toml::Value) -> bool {
+    let Some(node) = value
+        .as_table_mut()
+        .and_then(|root| root.get_mut("node"))
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return false;
+    };
+    let Some(legacy) = node.get("cookie_targets").and_then(toml::Value::as_array) else {
+        return false;
+    };
+    let legacy_items = legacy.clone();
+    node.remove("cookie_targets");
+    let peers_value =
+        node.entry("peers".to_string()).or_insert_with(|| toml::Value::Array(Vec::new()));
+    let Some(peers) = peers_value.as_array_mut() else {
+        return false;
+    };
+    let mut names: Vec<String> = peers
+        .iter()
+        .filter_map(|item| {
+            item.as_table().and_then(|t| t.get("name")).and_then(toml::Value::as_str)
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+    for item in legacy_items {
+        let Some(table) = item.as_table() else {
+            continue;
+        };
+        let Some(name) = table.get("name").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        if names.iter().any(|existing| existing == name) {
+            continue;
+        }
+        let mut peer = toml::map::Map::new();
+        peer.insert("name".to_string(), toml::Value::String(name.to_string()));
+        peer.insert(
+            "hub".to_string(),
+            toml::Value::String(
+                table.get("hub").and_then(toml::Value::as_str).unwrap_or_default().to_string(),
+            ),
+        );
+        peer.insert(
+            "node_id".to_string(),
+            toml::Value::String(
+                table.get("node_id").and_then(toml::Value::as_str).unwrap_or("hub").to_string(),
+            ),
+        );
+        let enabled = table.get("enabled").and_then(toml::Value::as_bool).unwrap_or(true);
+        peer.insert("enabled".to_string(), toml::Value::Boolean(enabled));
+        peer.insert("send_cookie".to_string(), toml::Value::Boolean(true));
+        peer.insert("allow_chrome".to_string(), toml::Value::Boolean(false));
+        peers.push(toml::Value::Table(peer));
+        names.push(name.to_string());
+    }
+    true
 }
 
 fn parse_env_u16(name: &str, value: &str) -> Result<u16, ConfigError> {
@@ -466,7 +590,8 @@ mod tests {
         assert_eq!(cfg.cookie.max, 3000);
         assert_eq!(cfg.node.cookie_sync, CookieSyncMode::Off);
         assert_eq!(cfg.node.hubs.len(), 0);
-        assert_eq!(cfg.node.cookie_targets.len(), 0);
+        assert_eq!(cfg.node.peers.len(), 0);
+        assert_eq!(cfg.node.chrome_access, ChromeAccessMode::All);
         assert_eq!(cfg.domain_allowlist.len(), 0);
         assert_eq!(cfg.domain_blocklist.len(), 0);
         assert!(cfg.domain_rules().unwrap().allows("example.com"));
@@ -492,17 +617,20 @@ max = 100
 
 [node]
 cookie_sync = "sink"
+chrome_access = "allowlist"
 
 [[node.hubs]]
 name = "win11"
 address = "10.0.0.1:7940"
 network_token = "tok-1"
 
-[[node.cookie_targets]]
+[[node.peers]]
 name = "n37"
 hub = "win11"
 node_id = "n37"
 enabled = false
+send_cookie = true
+allow_chrome = true
 "#;
         let cfg = Config::parse(toml).unwrap();
         assert_eq!(
@@ -517,17 +645,51 @@ enabled = false
         assert_eq!(cfg.remote.port, 9333);
         assert_eq!(cfg.cookie.max, 100);
         assert_eq!(cfg.node.cookie_sync, CookieSyncMode::Sink);
+        assert_eq!(cfg.node.chrome_access, ChromeAccessMode::Allowlist);
         assert_eq!(cfg.node.hubs.len(), 1);
         let hub = &cfg.node.hubs[0];
         assert_eq!(hub.name, "win11");
         assert_eq!(hub.address, "10.0.0.1:7940");
         assert_eq!(hub.network_token, "tok-1");
-        assert_eq!(cfg.node.cookie_targets.len(), 1);
-        let target = &cfg.node.cookie_targets[0];
-        assert_eq!(target.name, "n37");
-        assert_eq!(target.hub, "win11");
-        assert_eq!(target.node_id, "n37");
-        assert!(!target.enabled);
+        assert_eq!(cfg.node.peers.len(), 1);
+        let peer = &cfg.node.peers[0];
+        assert_eq!(peer.name, "n37");
+        assert_eq!(peer.hub, "win11");
+        assert_eq!(peer.node_id, "n37");
+        assert!(!peer.enabled);
+        assert!(peer.send_cookie);
+        assert!(peer.allow_chrome);
+    }
+
+    #[test]
+    fn migrates_legacy_cookie_targets_to_peers() {
+        let toml = r#"
+[node]
+cookie_sync = "source"
+
+[[node.cookie_targets]]
+name = "win11"
+hub = "win11"
+
+[[node.cookie_targets]]
+name = "lan-a"
+hub = "lan"
+node_id = "mac-2"
+enabled = false
+"#;
+        let cfg = Config::parse(toml).unwrap();
+        assert_eq!(cfg.node.peers.len(), 2);
+        assert_eq!(cfg.node.peers[0].name, "win11");
+        assert_eq!(cfg.node.peers[0].node_id, "hub");
+        assert!(cfg.node.peers[0].enabled);
+        assert!(cfg.node.peers[0].send_cookie);
+        assert!(!cfg.node.peers[0].allow_chrome);
+        assert_eq!(cfg.node.peers[1].name, "lan-a");
+        assert_eq!(cfg.node.peers[1].hub, "lan");
+        assert_eq!(cfg.node.peers[1].node_id, "mac-2");
+        assert!(!cfg.node.peers[1].enabled);
+        assert!(cfg.node.peers[1].send_cookie);
+        assert!(!cfg.node.peers[1].allow_chrome);
     }
 
     #[test]
@@ -650,7 +812,7 @@ enabled = false
         assert_eq!(default_node.allowed_target_ports(), vec![9222]);
 
         let cfg = Config::parse(
-            "[remote]\nport = 9333\n[node]\nid = \"mac-1\"\nlisten = \"0.0.0.0:7940\"\nadvertise = \"10.0.0.2:7940\"\nnetwork_token = \"t\"\ncookie_sync = \"sink\"\nallowed_ports = [9223, 9333, 0]\n[[node.hubs]]\nname = \"win11\"\naddress = \"10.0.0.1:7940\"\nnetwork_token = \"t1\"\n[[node.hubs]]\nname = \"lan\"\naddress = \"10.0.0.3:7940\"\nnetwork_token = \"t2\"\n[[node.cookie_targets]]\nname = \"lan-a\"\nhub = \"lan\"\nnode_id = \"mac-2\"\n[[node.cookie_targets]]\nname = \"win11\"\nhub = \"win11\"\n",
+            "[remote]\nport = 9333\n[node]\nid = \"mac-1\"\nlisten = \"0.0.0.0:7940\"\nadvertise = \"10.0.0.2:7940\"\nnetwork_token = \"t\"\ncookie_sync = \"sink\"\nallowed_ports = [9223, 9333, 0]\n[[node.hubs]]\nname = \"win11\"\naddress = \"10.0.0.1:7940\"\nnetwork_token = \"t1\"\n[[node.hubs]]\nname = \"lan\"\naddress = \"10.0.0.3:7940\"\nnetwork_token = \"t2\"\n[[node.peers]]\nname = \"lan-a\"\nhub = \"lan\"\nnode_id = \"mac-2\"\nsend_cookie = true\n[[node.peers]]\nname = \"win11\"\nhub = \"win11\"\nsend_cookie = true\nallow_chrome = true\n",
         )
         .unwrap();
         assert_eq!(cfg.node.id.as_deref(), Some("mac-1"));
@@ -664,12 +826,15 @@ enabled = false
         assert_eq!(cfg.node.hubs[0].network_token, "t1");
         assert_eq!(cfg.node.hubs[1].name, "lan");
         assert_eq!(cfg.node.hubs[1].network_token, "t2");
-        assert_eq!(cfg.node.cookie_targets.len(), 2);
-        assert_eq!(cfg.node.cookie_targets[0].name, "lan-a");
-        assert_eq!(cfg.node.cookie_targets[0].hub, "lan");
-        assert_eq!(cfg.node.cookie_targets[0].node_id, "mac-2");
-        assert!(cfg.node.cookie_targets[0].enabled, "enabled 缺省应为 true");
-        assert_eq!(cfg.node.cookie_targets[1].node_id, "hub", "node_id 缺省应为 hub");
+        assert_eq!(cfg.node.peers.len(), 2);
+        assert_eq!(cfg.node.peers[0].name, "lan-a");
+        assert_eq!(cfg.node.peers[0].hub, "lan");
+        assert_eq!(cfg.node.peers[0].node_id, "mac-2");
+        assert!(cfg.node.peers[0].enabled, "enabled 缺省应为 true");
+        assert!(cfg.node.peers[0].send_cookie);
+        assert!(!cfg.node.peers[0].allow_chrome);
+        assert_eq!(cfg.node.peers[1].node_id, "hub", "node_id 缺省应为 hub");
+        assert!(cfg.node.peers[1].allow_chrome);
         assert_eq!(cfg.node.allowed_ports, vec![9223, 9333, 0]);
         assert_eq!(cfg.allowed_target_ports(), vec![9223, 9333, 9998]);
 

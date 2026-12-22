@@ -336,18 +336,28 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
             .collect::<Vec<_>>()
             .join("; ")
     };
-    let targets_summary = if node.cookie_targets.is_empty() {
+    let targets_summary = if node.peers.is_empty() {
         "-".to_string()
     } else {
-        node.cookie_targets
+        node.peers
             .iter()
-            .map(|target| {
+            .map(|peer| {
+                let mut flags = Vec::new();
+                if !peer.enabled {
+                    flags.push("off");
+                }
+                if peer.send_cookie {
+                    flags.push("send_cookie");
+                }
+                if peer.allow_chrome {
+                    flags.push("allow_chrome");
+                }
                 format!(
                     "{}=>{}@{}{}",
-                    target.name,
-                    target.node_id,
-                    target.hub,
-                    if target.enabled { "" } else { "(off)" }
+                    peer.name,
+                    peer.node_id,
+                    peer.hub,
+                    if flags.is_empty() { String::new() } else { format!("({})", flags.join(",")) }
                 )
             })
             .collect::<Vec<_>>()
@@ -357,13 +367,14 @@ fn check_node(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport
         "node",
         CheckStatus::Ok,
         format!(
-            "id={} listen={} hubs=[{}] cookie_targets=[{}] node_key={} cookie_sync={}",
+            "id={} listen={} hubs=[{}] peers=[{}] node_key={} cookie_sync={} chrome_access={}",
             node.id.as_deref().unwrap_or("-"),
             node.listen,
             hubs_summary,
             targets_summary,
             if has_node_key { "已配置" } else { "未配置" },
             node.cookie_sync.as_str(),
+            node.chrome_access.as_str(),
         ),
     );
 }

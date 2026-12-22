@@ -18,6 +18,7 @@ use super::node::{serve_node, serve_node_with_identity};
 use super::*;
 
 static REGISTRY_COUNTER: AtomicUsize = AtomicUsize::new(0);
+const TEST_NODE_KEY: &str = "test-node-key";
 
 fn approved_registry(ids: &[&str], path: Option<PathBuf>) -> PathBuf {
     let path = path.unwrap_or_else(|| {
@@ -34,7 +35,7 @@ fn approved_registry(ids: &[&str], path: Option<PathBuf>) -> PathBuf {
             .iter()
             .map(|id| enroll::NodeRecord {
                 node_id: (*id).to_string(),
-                key_hash: "0".repeat(64),
+                key_hash: enroll::key_hash(TEST_NODE_KEY),
                 status: enroll::EnrollmentStatus::Approved,
                 listen_port: 7940,
                 advertise: None,
@@ -49,7 +50,7 @@ fn approved_registry(ids: &[&str], path: Option<PathBuf>) -> PathBuf {
 }
 
 fn approved_leaf_registry() -> PathBuf {
-    approved_registry(&["leaf", "fake"], None)
+    approved_registry(&["leaf", "fake", "source"], None)
 }
 
 async fn echo_server() -> (SocketAddr, JoinHandle<()>) {
@@ -304,19 +305,25 @@ async fn rejects_wrong_token_on_all_hub_and_node_paths() {
             node_id: "evil".to_string(),
             listen_port: 1234,
             advertise: None,
+            node_key: TEST_NODE_KEY.to_string(),
         },
         NodeMessage::Lookup { token: "wrong".to_string(), node_id: "leaf".to_string() },
         NodeMessage::RelayOpen {
             token: "wrong".to_string(),
             target_node: "leaf".to_string(),
             target_port: echo_addr.port(),
+            grant: None,
         },
         NodeMessage::RelayJoin {
             token: "wrong".to_string(),
             stream_id: "x".to_string(),
             node_id: "leaf".to_string(),
         },
-        NodeMessage::Connect { token: "wrong".to_string(), target_port: echo_addr.port() },
+        NodeMessage::Connect {
+            token: "wrong".to_string(),
+            target_port: echo_addr.port(),
+            grant: None,
+        },
     ];
     for msg in &hub_msgs {
         let resp = raw_exchange(hub_addr, msg).await;
@@ -327,7 +334,11 @@ async fn rejects_wrong_token_on_all_hub_and_node_paths() {
     }
     let resp = raw_exchange(
         leaf_addr,
-        &NodeMessage::Connect { token: "wrong".to_string(), target_port: echo_addr.port() },
+        &NodeMessage::Connect {
+            token: "wrong".to_string(),
+            target_port: echo_addr.port(),
+            grant: None,
+        },
     )
     .await;
     assert!(matches!(
@@ -384,6 +395,7 @@ async fn rejects_invalid_advertise_on_register() {
                 node_id: "leaf".to_string(),
                 listen_port: 7940,
                 advertise: Some(bad.to_string()),
+                node_key: TEST_NODE_KEY.to_string(),
             },
         )
         .await;
@@ -448,7 +460,11 @@ async fn rejects_ports_outside_whitelist_on_direct_and_relay() {
     let leaf_addr: SocketAddr = direct_addr.parse().unwrap();
     let resp = raw_exchange(
         leaf_addr,
-        &NodeMessage::Connect { token: "secret".to_string(), target_port: echo_addr.port() },
+        &NodeMessage::Connect {
+            token: "secret".to_string(),
+            target_port: echo_addr.port(),
+            grant: None,
+        },
     )
     .await;
     assert!(
@@ -462,6 +478,7 @@ async fn rejects_ports_outside_whitelist_on_direct_and_relay() {
             token: "secret".to_string(),
             target_node: "hub".to_string(),
             target_port: echo_addr.port(),
+            grant: None,
         },
     )
     .await;
@@ -535,6 +552,7 @@ async fn relay_join_must_match_target_node_identity() {
             node_id: "fake".to_string(),
             listen_port: 1,
             advertise: Some("127.0.0.1:1".to_string()),
+            node_key: TEST_NODE_KEY.to_string(),
         },
     )
     .await
@@ -797,6 +815,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
             node_id: "new-node".into(),
             listen_port: 7940,
             advertise: None,
+            node_key: key.clone(),
         },
     )
     .await;
@@ -821,6 +840,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
             node_id: "new-node".into(),
             listen_port: 7940,
             advertise: None,
+            node_key: key.clone(),
         },
     )
     .await;
@@ -836,6 +856,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
             node_id: "new-node".into(),
             listen_port: 7940,
             advertise: None,
+            node_key: key.clone(),
         },
     )
     .await;
@@ -856,6 +877,7 @@ async fn register_rejects_unapproved_node_even_with_valid_shared_token() {
             node_id: "new-node".to_string(),
             listen_port: 7940,
             advertise: None,
+            node_key: TEST_NODE_KEY.to_string(),
         },
     )
     .await;
@@ -926,8 +948,7 @@ async fn node_without_token_enrolls_persists_token_and_comes_online_after_approv
     wait_online_within(hub_addr, "secret", "leaf-auto", Duration::from_secs(6)).await;
 
     // 节点拿到 token 后应写回配置并保留 node_key。
-    let config =
-        abx_core::config::Config::parse(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    let config = Config::parse(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
     assert_eq!(config.node.hubs[0].network_token, "secret");
     assert_eq!(config.node.node_key.as_deref().map(str::len), Some(64));
     node_task.abort();
@@ -1004,9 +1025,7 @@ async fn token_rotation_disconnects_node_and_it_re_enrolls_with_node_key() {
     // hub 在 5 秒内断开旧连接，节点清空旧 token 并用 node_key 自动重新获取新 token。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
-        let config =
-            abx_core::config::Config::parse(&std::fs::read_to_string(&node_config).unwrap())
-                .unwrap();
+        let config = Config::parse(&std::fs::read_to_string(&node_config).unwrap()).unwrap();
         if config.node.hubs[0].network_token == "new-token" {
             break;
         }
@@ -1016,6 +1035,207 @@ async fn token_rotation_disconnects_node_and_it_re_enrolls_with_node_key() {
     wait_online_within(hub_addr, "new-token", "leaf-rot", Duration::from_secs(3)).await;
     node_task.abort();
     hub_task.abort();
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "集成测试覆盖 allowlist 授权、grant 复用、身份拒绝与实时撤销全链路"
+)]
+async fn chrome_allowlist_issues_single_use_grant_and_rejects_untrusted_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let (echo_addr, echo_task) = echo_server().await;
+    let allowed = vec![echo_addr.port()];
+    let (hub_addr, hub_task) = start_hub("hub", "secret", allowed.clone()).await;
+    let node_config = dir.path().join("node.toml");
+    let write_config = |allow_chrome: bool| {
+        std::fs::write(
+            &node_config,
+            format!(
+                "[remote]\nport = {}\n\n[node]\nid = \"leaf\"\nchrome_access = \"allowlist\"\n\n[[node.peers]]\nname = \"source\"\nhub = \"hub\"\nnode_id = \"source\"\nenabled = true\nsend_cookie = false\nallow_chrome = {allow_chrome}\n",
+                echo_addr.port()
+            ),
+        )
+        .unwrap();
+    };
+    write_config(true);
+    let leaf_listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
+    let leaf_addr = leaf_listener.local_addr().unwrap();
+    let node_config_for_node = node_config.clone();
+    let leaf_task = tokio::spawn(async move {
+        let _ = serve_node_with_identity(
+            leaf_listener,
+            "leaf".to_string(),
+            "secret".to_string(),
+            Some(TEST_NODE_KEY.to_string()),
+            Some(leaf_addr.to_string()),
+            hub_addr,
+            allowed,
+            Some(node_config_for_node),
+            None,
+            std::future::pending::<()>(),
+        )
+        .await;
+    });
+    wait_online(hub_addr, "secret", "leaf").await;
+
+    // 无 grant 直连被拒绝，并带有明确的 allowlist 提示。
+    let resp = raw_exchange(
+        leaf_addr,
+        &NodeMessage::Connect {
+            token: "secret".to_string(),
+            target_port: echo_addr.port(),
+            grant: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(&resp, NodeMessage::Error { code: Some(ErrorCode::Forbidden), message, .. } if message.contains("allowlist")),
+        "期望 Forbidden allowlist，得到 {resp:?}"
+    );
+
+    // 携带身份走完整授权流程：直连失败 → 向 hub Authorize → 目标签发 grant → 重试成功。
+    let stream = open_tunnel_with_identity(
+        hub_addr,
+        "secret",
+        "source",
+        TEST_NODE_KEY,
+        "leaf",
+        echo_addr.port(),
+    )
+    .await
+    .unwrap();
+    echo_roundtrip(stream, b"hello-allowlist").await;
+
+    // 单独验证 grant 一次性：签发后使用成功，再次使用被拒绝。
+    let auth = raw_exchange(
+        hub_addr,
+        &NodeMessage::Authorize {
+            token: "secret".to_string(),
+            source_node: "source".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
+            target_node: "leaf".to_string(),
+            target_port: echo_addr.port(),
+        },
+    )
+    .await;
+    let grant = match auth {
+        NodeMessage::AuthorizeOk { grant, expires_in_secs } => {
+            assert!(expires_in_secs > 0);
+            grant
+        }
+        other => panic!("期望 AuthorizeOk，得到 {other:?}"),
+    };
+    let mut stream = TcpStream::connect(leaf_addr).await.unwrap();
+    write_message(
+        &mut stream,
+        &NodeMessage::Connect {
+            token: "secret".to_string(),
+            target_port: echo_addr.port(),
+            grant: Some(grant.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let reply = read_envelope(&mut stream).await.unwrap().unwrap();
+    assert!(matches!(reply.message, NodeMessage::ConnectOk), "{reply:?}");
+    echo_roundtrip(stream, b"grant-once").await;
+    let reused = raw_exchange(
+        leaf_addr,
+        &NodeMessage::Connect {
+            token: "secret".to_string(),
+            target_port: echo_addr.port(),
+            grant: Some(grant),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&reused, NodeMessage::Error { code: Some(ErrorCode::Forbidden), message, .. } if message.contains("无效或已过期")),
+        "reused grant 应被拒绝，得到 {reused:?}"
+    );
+
+    // ListChrome 需要合法身份，且能探测目标策略与 Chrome 监听状态。
+    let listed = raw_exchange(
+        hub_addr,
+        &NodeMessage::ListChrome {
+            token: "secret".to_string(),
+            source_node: "source".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
+        },
+    )
+    .await;
+    let nodes = match listed {
+        NodeMessage::ListChromeOk { nodes } => nodes,
+        other => panic!("期望 ListChromeOk，得到 {other:?}"),
+    };
+    let leaf = nodes.iter().find(|node| node.node_id == "leaf").expect("列表应包含 leaf");
+    assert!(leaf.online);
+    assert!(leaf.allowed);
+    assert!(leaf.chrome_listening);
+    assert_eq!(leaf.chrome_port, echo_addr.port());
+
+    // 伪造/未登记身份会被拒绝。
+    let wrong_key = raw_exchange(
+        hub_addr,
+        &NodeMessage::ListChrome {
+            token: "secret".to_string(),
+            source_node: "source".to_string(),
+            node_key: "wrong-key".to_string(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&wrong_key, NodeMessage::Error { code: Some(ErrorCode::InvalidIdentity), message, .. } if message.contains("身份密钥校验失败")),
+        "错误 node_key 应被拒绝，得到 {wrong_key:?}"
+    );
+    let unregistered = raw_exchange(
+        hub_addr,
+        &NodeMessage::Authorize {
+            token: "secret".to_string(),
+            source_node: "ghost".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
+            target_node: "leaf".to_string(),
+            target_port: echo_addr.port(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&unregistered, NodeMessage::Error { code: Some(ErrorCode::InvalidIdentity), message, .. } if message.contains("未在 hub 登记")),
+        "未登记来源应被拒绝，得到 {unregistered:?}"
+    );
+
+    // 目标节点实时读取策略：关闭 allow_chrome 后已有来源也被拒绝。
+    write_config(false);
+    let denied = raw_exchange(
+        hub_addr,
+        &NodeMessage::Authorize {
+            token: "secret".to_string(),
+            source_node: "source".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
+            target_node: "leaf".to_string(),
+            target_port: echo_addr.port(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&denied, NodeMessage::Error { code: Some(ErrorCode::Forbidden), message, .. } if message.contains("未允许节点")),
+        "关闭 allow_chrome 后应拒绝，得到 {denied:?}"
+    );
+    let err = open_tunnel_with_identity(
+        hub_addr,
+        "secret",
+        "source",
+        TEST_NODE_KEY,
+        "leaf",
+        echo_addr.port(),
+    )
+    .await
+    .expect_err("应拒绝连接");
+    assert!(format!("{err:#}").contains("未允许节点"), "{err:#}");
+
+    leaf_task.abort();
+    hub_task.abort();
+    echo_task.abort();
 }
 
 #[tokio::test]
@@ -1062,7 +1282,7 @@ async fn native_cookie_sync_pushes_multiple_sources_through_node_network() {
             node_listener,
             "sink-node".to_string(),
             "secret".to_string(),
-            None,
+            Some(TEST_NODE_KEY.to_string()),
             Some(node_addr.to_string()),
             hub_addr,
             vec![sink_addr.port()],
@@ -1151,13 +1371,13 @@ async fn hub_echoes_req_id_and_rejects_unknown_protocol_version() {
     assert_eq!(reply.req_id.as_deref(), Some("trace-123"));
     assert!(matches!(reply.message, NodeMessage::LookupOk { online: true, .. }));
 
-    let mut invalid = b"{\"version\":2,\"type\":\"ping\"}\n".as_slice();
+    let mut invalid = b"{\"version\":99,\"type\":\"ping\"}\n".as_slice();
     let err = read_envelope(&mut invalid).await.unwrap_err();
     assert!(format!("{err:#}").contains("不支持的节点协议版本"), "{err:#}");
 
     // 真实连接上 hub 会记录握手失败并直接关闭连接。
     let mut bad = TcpStream::connect(addr).await.unwrap();
-    bad.write_all(b"{\"version\":2,\"type\":\"ping\"}\n").await.unwrap();
+    bad.write_all(b"{\"version\":99,\"type\":\"ping\"}\n").await.unwrap();
     let closed = tokio::time::timeout(Duration::from_secs(2), read_envelope(&mut bad))
         .await
         .unwrap()

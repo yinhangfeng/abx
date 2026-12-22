@@ -347,10 +347,14 @@ fn init_node_network(
     ));
     match cookie_sync {
         abx_core::config::CookieSyncMode::Source => {
-            let enabled = node_cfg.cookie_targets.iter().filter(|target| target.enabled).count();
+            let enabled = node_cfg
+                .peers
+                .iter()
+                .filter(|peer| peer.enabled && peer.send_cookie)
+                .count();
             if enabled == 0 {
                 summary.action(
-                    "cookie 同步: source（尚未启用任何目标节点；执行 abx node hub add 或 abx node cookie add 后由 abx node 守护进程自动推送）",
+                    "cookie 同步: source（尚未启用任何发送目标；执行 abx node peer add ... --send-cookie 后由 abx node 守护进程自动推送）",
                 );
             } else {
                 summary.action(format!(
@@ -405,7 +409,8 @@ fn init_node_network(
             let _agentcookie =
                 ensure_agentcookie(loaded, sys, downloader, get_env, dry_run, summary)?;
             ensure_agentcookie_blocklist(sys, dry_run, home, summary)?;
-            let enabled = node_cfg.cookie_targets.iter().filter(|target| target.enabled).count();
+            let enabled =
+                node_cfg.peers.iter().filter(|peer| peer.enabled && peer.send_cookie).count();
             summary.action(format!(
                 "agentcookie 仅用于本机 Chrome 读取（agentcookie export）；cookie 推送由 abx node 守护进程完成（启用目标 {enabled} 个）"
             ));
@@ -452,17 +457,15 @@ fn build_node_config(
             .map_err(|err| anyhow!("无效的 --advertise 地址 `{addr}`：{err}"))?;
     }
     let cookie_sync = resolve_cookie_mode(opts, is_hub, sys)?;
-    if cookie_sync == abx_core::config::CookieSyncMode::Source {
-        if !sys.is_macos() {
-            return Err(anyhow!("cookie source 仅支持 macOS（Google Chrome 所在机器）"));
-        }
-        for target in &current.cookie_targets {
-            templates::validate_cookie_target_name(&target.name).map_err(|err| anyhow!(err))?;
-            crate::tunnel::enroll::validate_node_id(&target.node_id)?;
-        }
+    if cookie_sync == abx_core::config::CookieSyncMode::Source && !sys.is_macos() {
+        return Err(anyhow!("cookie source 仅支持 macOS（Google Chrome 所在机器）"));
+    }
+    for peer in &current.peers {
+        templates::validate_peer_name(&peer.name).map_err(|err| anyhow!(err))?;
+        crate::tunnel::enroll::validate_node_id(&peer.node_id)?;
     }
     let hubs = if is_hub { Vec::new() } else { current.hubs.clone() };
-    let cookie_targets = if is_hub { Vec::new() } else { current.cookie_targets.clone() };
+    let peers = current.peers.clone();
     Ok(abx_core::config::NodeConfig {
         id: Some(id.trim().to_string()),
         listen,
@@ -470,8 +473,9 @@ fn build_node_config(
         network_token: token.trim().to_string(),
         node_key,
         cookie_sync,
+        chrome_access: current.chrome_access,
         hubs,
-        cookie_targets,
+        peers,
         allowed_ports: current.allowed_ports.clone(),
     })
 }
@@ -1545,11 +1549,13 @@ mod tests {
             address: address.to_string(),
             network_token: "tok".into(),
         });
-        loaded.config.node.cookie_targets.push(abx_core::config::NodeCookieTarget {
+        loaded.config.node.peers.push(abx_core::config::NodePeer {
             name: name.to_string(),
             hub: name.to_string(),
             node_id: "hub".to_string(),
             enabled: true,
+            send_cookie: true,
+            allow_chrome: false,
         });
         loaded
     }
@@ -1622,11 +1628,13 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut loaded = loaded_with_hub(home.path(), "win11", "10.66.0.5:7940");
         loaded.config.node.hubs[0].network_token = "tok-win".into();
-        loaded.config.node.cookie_targets.push(abx_core::config::NodeCookieTarget {
+        loaded.config.node.peers.push(abx_core::config::NodePeer {
             name: "paused".into(),
             hub: "win11".into(),
             node_id: "n37".into(),
             enabled: false,
+            send_cookie: true,
+            allow_chrome: false,
         });
         let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys);
@@ -1649,7 +1657,7 @@ mod tests {
         assert_eq!(summary.role, "node");
         let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
         assert_eq!(config.node.cookie_sync, CookieSyncMode::Source);
-        assert_eq!(config.node.cookie_targets.len(), 2, "已有 targets 应保留");
+        assert_eq!(config.node.peers.len(), 2, "已有 peers 应保留");
         assert!(sys.get(&home.path().join(".config/agentcookie/blocklist.yaml")).is_some());
         assert!(sys.get(&home.path().join(".config/agentcookie/source.yaml")).is_none());
         assert!(!sys.exists(&old_source));

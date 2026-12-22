@@ -3,7 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 /// 当前节点控制协议版本。
-pub const NODE_PROTOCOL_VERSION: u8 = 1;
+pub const NODE_PROTOCOL_VERSION: u8 = 2;
+
+/// Chrome 访问一次性授权 grant 的有效期（秒）。
+pub const GRANT_TTL_SECS: u64 = 30;
 
 fn default_protocol_version() -> u8 {
     NODE_PROTOCOL_VERSION
@@ -44,6 +47,29 @@ impl NodeEnvelope {
 pub enum ErrorCode {
     /// 共享 token 无效或已轮换。
     InvalidToken,
+    /// 节点身份密钥缺失或与 hub 登记不匹配。
+    InvalidIdentity,
+    /// 目标节点策略拒绝访问。
+    Forbidden,
+}
+
+/// 一个节点可供 `abw --list-nodes` 展示的 Chrome 状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChromeNodeInfo {
+    /// 目标节点 id（`hub` 表示 hub 自身）。
+    pub node_id: String,
+    /// 节点当前是否在线。
+    pub online: bool,
+    /// 当前发起节点是否被允许访问其 Chrome。
+    pub allowed: bool,
+    /// 目标节点的 Chrome 调试端口。
+    pub chrome_port: u16,
+    /// 目标节点本机 Chrome 调试端口是否正在监听（未允许/离线时为 false）。
+    pub chrome_listening: bool,
+    /// 拒绝或离线原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// 节点之间 / 节点与 hub 之间的一条 JSON 行消息。
@@ -84,6 +110,9 @@ pub enum NodeMessage {
         token: String,
         /// 节点 id。
         node_id: String,
+        /// 按 hub 派生的节点身份密钥（hub 校验登记摘要，防止冒充目标节点控制连接）。
+        #[serde(default)]
+        node_key: String,
         /// 节点监听的 TCP 端口。
         listen_port: u16,
         /// 节点声明的直连地址（可选；缺省由 hub 使用来源 IP + `listen_port`）。
@@ -116,6 +145,9 @@ pub enum NodeMessage {
         token: String,
         /// 目标端口。
         target_port: u16,
+        /// `chrome_access = "allowlist"` 时由 hub 协调目标节点签发的一次性 grant。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<String>,
     },
     /// 直连握手成功，之后是裸字节流。
     ConnectOk,
@@ -127,6 +159,9 @@ pub enum NodeMessage {
         target_node: String,
         /// 目标端口。
         target_port: u16,
+        /// 经由 hub 中继时同样携带并校验一次性 grant。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<String>,
     },
     /// hub 已与目标节点建立中继，之后是裸字节流。
     RelayOpenOk {
@@ -139,6 +174,9 @@ pub enum NodeMessage {
         stream_id: String,
         /// 目标端口。
         target_port: u16,
+        /// 发起方携带的一次性 grant（由 hub 透传给目标节点校验）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<String>,
     },
     /// 目标节点连接 hub 并申请加入中继流。
     RelayJoin {
@@ -160,6 +198,88 @@ pub enum NodeMessage {
         stream_id: String,
         /// 失败原因。
         message: String,
+    },
+    /// 发起节点请 hub 协调目标节点签发 Chrome/远程端口访问 grant。
+    Authorize {
+        /// 共享令牌。
+        token: String,
+        /// 发起节点 id（hub 本机可用 `"hub"`）。
+        source_node: String,
+        /// 按 hub 派生的发起节点身份密钥（hub 校验登记摘要）。
+        #[serde(default)]
+        node_key: String,
+        /// 目标节点 id；`"hub"` 表示 hub 自身。
+        target_node: String,
+        /// 目标端口。
+        target_port: u16,
+    },
+    /// 目标节点允许访问，返回一次性 grant。
+    AuthorizeOk {
+        /// 一次性随机 grant。
+        grant: String,
+        /// 有效期（秒）。
+        expires_in_secs: u64,
+    },
+    /// hub 向目标节点控制连接转发访问判定请求。
+    AccessRequest {
+        /// hub 生成的请求 id。
+        request_id: String,
+        /// 发起节点 id。
+        source_node: String,
+        /// 目标端口。
+        target_port: u16,
+    },
+    /// 目标节点返回的访问判定与（允许时）一次性 grant。
+    AccessDecision {
+        /// 对应 [`NodeMessage::AccessRequest`] 的请求 id。
+        request_id: String,
+        /// 是否允许。
+        allowed: bool,
+        /// 允许时签发的一次性 grant。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<String>,
+        /// grant 有效期（秒）。
+        #[serde(default)]
+        expires_in_secs: u64,
+        /// 拒绝原因。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// 发起节点向 hub 查询当前可访问的节点 Chrome 列表。
+    ListChrome {
+        /// 共享令牌。
+        token: String,
+        /// 发起节点 id。
+        source_node: String,
+        /// 按 hub 派生的发起节点身份密钥。
+        #[serde(default)]
+        node_key: String,
+    },
+    /// 可访问节点 Chrome 状态列表。
+    ListChromeOk {
+        /// 各节点状态。
+        nodes: Vec<ChromeNodeInfo>,
+    },
+    /// hub 向目标节点转发 Chrome 可用性探测。
+    AccessProbe {
+        /// hub 生成的请求 id。
+        request_id: String,
+        /// 发起节点 id。
+        source_node: String,
+    },
+    /// 目标节点返回 Chrome 可用性探测结果。
+    AccessProbeResult {
+        /// 对应 [`NodeMessage::AccessProbe`] 的请求 id。
+        request_id: String,
+        /// 当前发起节点是否被允许。
+        allowed: bool,
+        /// 目标 Chrome 端口。
+        chrome_port: u16,
+        /// 本机 Chrome 端口是否正在监听。
+        chrome_listening: bool,
+        /// 拒绝原因。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     /// 控制连接心跳请求。
     Ping,
@@ -199,6 +319,7 @@ mod tests {
             token: "t".to_string(),
             target_node: "mac-1".to_string(),
             target_port: 9222,
+            grant: Some("g".to_string()),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"relay_open\""), "{json}");
@@ -236,12 +357,12 @@ mod tests {
         })
         .with_req_id("req-1");
         let json = serde_json::to_string(&envelope).unwrap();
-        assert!(json.contains("\"version\":1"), "{json}");
+        assert!(json.contains(&format!("\"version\":{NODE_PROTOCOL_VERSION}")), "{json}");
         assert!(json.contains("\"req_id\":\"req-1\""), "{json}");
         assert!(json.contains("\"type\":\"lookup\""), "{json}");
         assert_eq!(serde_json::from_str::<NodeEnvelope>(&json).unwrap(), envelope);
 
-        // 旧消息缺少 version/req_id 时按 v1 解析。
+        // 旧消息缺少 version/req_id 时按当前版本解析。
         let legacy: NodeEnvelope = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
         assert_eq!(legacy.version, NODE_PROTOCOL_VERSION);
         assert_eq!(legacy.req_id, None);

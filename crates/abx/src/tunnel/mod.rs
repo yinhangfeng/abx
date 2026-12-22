@@ -13,17 +13,23 @@ mod tests;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use abx_core::{ErrorCode, NODE_PROTOCOL_VERSION, NodeEnvelope, NodeMessage};
+use abx_core::config::{COOKIE_SINK_PORT, ChromeAccessMode, Config, NodePeer};
+use abx_core::{ErrorCode, GRANT_TTL_SECS, NODE_PROTOCOL_VERSION, NodeEnvelope, NodeMessage};
 use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub use client::{open_tunnel, serve_local_forwarder, spawn_forwarder_thread};
+pub use client::{
+    list_chrome_nodes, open_tunnel, open_tunnel_with_identity, serve_local_forwarder,
+    serve_local_forwarder_with_identity, spawn_forwarder_thread,
+    spawn_forwarder_thread_with_identity,
+};
 pub use hub::run_hub;
 pub use node::{NodeHubRuntime, run_node};
 
@@ -297,6 +303,155 @@ where
     write_reply(writer, req_id, &NodeMessage::error_with_code(code, message)).await.is_ok()
 }
 
+/// 目标节点的 Chrome / 远程端口访问策略（从配置快照构建）。
+#[derive(Debug, Clone)]
+pub(crate) struct ChromePolicy {
+    pub access: ChromeAccessMode,
+    pub peers: Vec<NodePeer>,
+    pub chrome_port: u16,
+}
+
+impl ChromePolicy {
+    pub(crate) fn from_config(config: &Config) -> Self {
+        Self {
+            access: config.node.chrome_access,
+            peers: config.node.peers.clone(),
+            chrome_port: config.remote_port_or_default(),
+        }
+    }
+
+    pub(crate) fn default_allow() -> Self {
+        Self { access: ChromeAccessMode::All, peers: Vec::new(), chrome_port: 9222 }
+    }
+
+    /// 判定 `source_node` 是否可以访问目标端口。
+    ///
+    /// `hub_name` 是本地配置中的 hub 别名（同一 hub 下的入站访问）；hub 自身作为目标时传 `None`。
+    pub(crate) fn decide(
+        &self,
+        hub_name: Option<&str>,
+        source_node: &str,
+        target_port: u16,
+        allowed_ports: &[u16],
+    ) -> Result<(), String> {
+        if !port_allowed(allowed_ports, target_port) {
+            return Err(format!("目标端口 {target_port} 不在允许转发列表（[node].allowed_ports）"));
+        }
+        if target_port == COOKIE_SINK_PORT {
+            // cookie sink 由源节点的 send_cookie 决定是否推送；接收端不设来源白名单。
+            return Ok(());
+        }
+        if self.access == ChromeAccessMode::All {
+            return Ok(());
+        }
+        let matched = self.peers.iter().any(|peer| {
+            peer.enabled
+                && peer.allow_chrome
+                && peer.node_id == source_node
+                && hub_name.is_none_or(|h| peer.hub == h)
+        });
+        if matched {
+            Ok(())
+        } else {
+            Err(format!(
+                "目标节点未允许节点 `{source_node}` 访问 Chrome（chrome_access=allowlist，且 peers 中未开启 allow_chrome）"
+            ))
+        }
+    }
+}
+
+/// 实时读取配置文件里的 Chrome 策略；读取/解析失败时回退到启动时策略。
+pub(crate) fn current_chrome_policy(
+    config_path: Option<&Path>,
+    fallback: &ChromePolicy,
+) -> ChromePolicy {
+    let Some(path) = config_path else {
+        return fallback.clone();
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => match Config::parse(&text) {
+            Ok(config) => ChromePolicy::from_config(&config),
+            Err(err) => {
+                log("policy", &format!("解析配置中的 chrome 策略失败，沿用启动时策略: {err}"));
+                fallback.clone()
+            }
+        },
+        Err(err) => {
+            log("policy", &format!("读取配置中的 chrome 策略失败，沿用启动时策略: {err}"));
+            fallback.clone()
+        }
+    }
+}
+
+/// 一次性 Chrome 访问 grant 的挂起记录。
+#[derive(Debug, Clone)]
+pub(crate) struct PendingGrant {
+    pub hub_name: Option<String>,
+    pub source_node: String,
+    pub target_port: u16,
+    pub expires_at: Instant,
+}
+
+/// 目标节点/ hub 自身维护的一次性 grant 表。
+#[derive(Default)]
+pub(crate) struct GrantStore {
+    inner: std::sync::Mutex<HashMap<String, PendingGrant>>,
+}
+
+/// 单节点最多同时挂起的 grant 数量，防止通过 Authorize 请求耗尽内存。
+const MAX_PENDING_GRANTS: usize = 1024;
+
+impl GrantStore {
+    fn prune_locked(map: &mut HashMap<String, PendingGrant>, now: Instant) {
+        map.retain(|_, grant| grant.expires_at > now);
+    }
+
+    /// 签发一个绑定 `(hub, source, port)` 的一次性 grant（16 字节 CSPRNG，30s TTL）。
+    pub(crate) fn issue(
+        &self,
+        hub_name: Option<String>,
+        source_node: &str,
+        target_port: u16,
+    ) -> Result<(String, u64), String> {
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::prune_locked(&mut map, now);
+        if map.len() >= MAX_PENDING_GRANTS {
+            return Err("挂起的 Chrome 授权过多，请稍后重试".to_string());
+        }
+        let grant = random_stream_id().map_err(|err| format!("生成 grant 失败: {err:#}"))?;
+        map.insert(
+            grant.clone(),
+            PendingGrant {
+                hub_name,
+                source_node: source_node.to_string(),
+                target_port,
+                expires_at: now + Duration::from_secs(GRANT_TTL_SECS),
+            },
+        );
+        Ok((grant, GRANT_TTL_SECS))
+    }
+
+    /// 校验并消费 grant；过期、端口/ hub 不匹配或重放均拒绝。
+    pub(crate) fn consume(
+        &self,
+        grant: &str,
+        hub_name: Option<&str>,
+        target_port: u16,
+    ) -> Result<PendingGrant, String> {
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::prune_locked(&mut map, now);
+        let Some(entry) = map.get(grant) else {
+            return Err("Chrome 访问 grant 无效或已过期，请重新发起连接".to_string());
+        };
+        if entry.target_port != target_port || entry.hub_name.as_deref() != hub_name {
+            return Err("Chrome 访问 grant 与当前目标端口/hub 不匹配".to_string());
+        }
+        map.remove(grant).ok_or_else(|| "Chrome 访问 grant 已被使用".to_string())
+    }
+}
+
 pub(crate) fn log(scope: &str, message: &str) {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     eprintln!("[{scope} {secs}] {message}");
@@ -427,5 +582,80 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use abx_core::config::NodePeer;
+
+    fn peer(node_id: &str, allow_chrome: bool) -> NodePeer {
+        NodePeer {
+            name: format!("peer-{node_id}"),
+            hub: "hub".to_string(),
+            node_id: node_id.to_string(),
+            enabled: true,
+            send_cookie: false,
+            allow_chrome,
+        }
+    }
+
+    #[test]
+    fn chrome_policy_allows_all_when_port_is_allowed() {
+        let policy = ChromePolicy::default_allow();
+        assert!(policy.decide(None, "anyone", 9222, &[9222]).is_ok());
+        assert!(policy.decide(None, "anyone", 9333, &[9222]).is_err());
+    }
+
+    #[test]
+    fn chrome_policy_allowlist_matches_enabled_peer_and_exempts_cookie_sink() {
+        let mut config = Config::default();
+        config.node.chrome_access = ChromeAccessMode::Allowlist;
+        config.node.peers.push(peer("source", true));
+        config.node.peers.push(NodePeer { enabled: false, ..peer("paused", true) });
+        config.node.peers.push(peer("denied", false));
+        let policy = ChromePolicy::from_config(&config);
+        assert!(policy.decide(Some("hub"), "source", 9222, &[9222, 9998]).is_ok());
+        assert!(policy.decide(Some("other"), "source", 9222, &[9222, 9998]).is_err());
+        assert!(policy.decide(Some("hub"), "denied", 9222, &[9222, 9998]).is_err());
+        assert!(policy.decide(Some("hub"), "paused", 9222, &[9222, 9998]).is_err());
+        assert!(policy.decide(Some("hub"), "source", 9333, &[9222]).is_err());
+        // cookie sink 不受 allowlist 限制（由发送端 send_cookie 决定）。
+        assert!(policy.decide(Some("hub"), "stranger", 9998, &[9998]).is_ok());
+    }
+
+    #[test]
+    fn grant_store_is_single_use_and_bound_to_hub_and_port() {
+        let store = GrantStore::default();
+        let (grant, ttl) = store.issue(Some("hub".into()), "source", 9222).unwrap();
+        assert_eq!(ttl, GRANT_TTL_SECS);
+        assert!(store.consume(&grant, Some("other"), 9222).is_err());
+        assert!(store.consume(&grant, Some("hub"), 9333).is_err());
+        let pending = store.consume(&grant, Some("hub"), 9222).unwrap();
+        assert_eq!(pending.source_node, "source");
+        assert_eq!(pending.target_port, 9222);
+        assert!(store.consume(&grant, Some("hub"), 9222).is_err());
+    }
+
+    #[test]
+    fn grant_store_rejects_expired_and_enforces_pending_limit() {
+        let store = GrantStore::default();
+        let expired = "a".repeat(32);
+        store.inner.lock().unwrap().insert(
+            expired.clone(),
+            PendingGrant {
+                hub_name: None,
+                source_node: "source".into(),
+                target_port: 9222,
+                expires_at: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+            },
+        );
+        assert!(store.consume(&expired, None, 9222).is_err());
+
+        for index in 0..MAX_PENDING_GRANTS {
+            store.issue(None, &format!("source-{index}"), 9222).unwrap();
+        }
+        assert!(store.issue(None, "overflow", 9222).is_err());
     }
 }

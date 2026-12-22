@@ -707,12 +707,32 @@ fn abw_cookie_source_selects_non_default_source_state_and_registry() {
         .args(["--cookie-source", "missing", "--session", "sx", "open"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("尚无快照"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("未知的 cookie source `missing`"), "{stderr}");
+    assert!(stderr.contains("可用 source: mac-1（默认）, mac-2"), "{stderr}");
+    assert!(stderr.contains("默认 source: mac-1"), "{stderr}");
+
+    // abw --list-cookie-sources 展示可用 source 与默认 source（人读 + JSON）。
+    let out = abw(home.path()).args(["--list-cookie-sources"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("mac-1") && stdout.contains("mac-2"), "{stdout}");
+    assert!(stdout.contains("默认 source: mac-1"), "{stdout}");
+    let out = abw(home.path()).args(["--list-cookie-sources", "--json"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["data"]["default"], "mac-1");
+    let sources = json["data"]["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0]["id"], "mac-1");
+    assert_eq!(sources[0]["default"], true);
+    assert_eq!(sources[1]["id"], "mac-2");
+    assert_eq!(sources[1]["default"], false);
+    let out = abw(home.path()).args(["--list-cookie-sources", "--all"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("仅支持 --json"));
 
     // abx sync --source 可直接重建指定 source 的 state。
     fs::remove_file(home.path().join(".cache/abx/states/mac-2.json")).unwrap();
@@ -795,33 +815,52 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     assert_eq!(json["data"]["hubs"][0]["hasToken"], false);
     assert!(json["data"]["hubs"][0].get("cookieSync").is_none());
 
-    // hub add 默认创建一个指向 hub 自身的 cookie 目标，可按目标关闭/开启/增删。
-    let cookie_list = abx(home.path()).args(["node", "cookie", "list", "--json"]).output().unwrap();
-    assert!(cookie_list.status.success());
-    let cookie_json: serde_json::Value = serde_json::from_slice(&cookie_list.stdout).unwrap();
-    assert_eq!(cookie_json["ok"], true);
-    assert_eq!(cookie_json["data"]["targets"][0]["name"], "win11");
-    assert_eq!(cookie_json["data"]["targets"][0]["hub"], "win11");
-    assert_eq!(cookie_json["data"]["targets"][0]["nodeId"], "hub");
-    assert_eq!(cookie_json["data"]["targets"][0]["enabled"], true);
-    assert!(cookie_json["data"]["targets"][0].get("listenPort").is_none());
+    // hub add 默认创建一个指向 hub 自身的 peer（send_cookie=on, allow_chrome=off）。
+    let peer_list = abx(home.path()).args(["node", "peer", "list", "--json"]).output().unwrap();
+    assert!(peer_list.status.success(), "{}", String::from_utf8_lossy(&peer_list.stderr));
+    let peer_json: serde_json::Value = serde_json::from_slice(&peer_list.stdout).unwrap();
+    assert_eq!(peer_json["ok"], true);
+    assert_eq!(peer_json["data"]["chromeAccess"], "all");
+    assert_eq!(peer_json["data"]["peers"][0]["name"], "win11");
+    assert_eq!(peer_json["data"]["peers"][0]["hub"], "win11");
+    assert_eq!(peer_json["data"]["peers"][0]["nodeId"], "hub");
+    assert_eq!(peer_json["data"]["peers"][0]["enabled"], true);
+    assert_eq!(peer_json["data"]["peers"][0]["sendCookie"], true);
+    assert_eq!(peer_json["data"]["peers"][0]["allowChrome"], false);
 
-    let add_target = abx(home.path())
+    let add_peer = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["node", "cookie", "add", "peer", "win11/n37"])
+        .args([
+            "node",
+            "peer",
+            "add",
+            "peer",
+            "win11/n37",
+            "--send-cookie",
+            "on",
+            "--allow-chrome",
+            "on",
+        ])
         .output()
         .unwrap();
-    assert!(add_target.status.success(), "stderr: {}", String::from_utf8_lossy(&add_target.stderr));
+    assert!(add_peer.status.success(), "stderr: {}", String::from_utf8_lossy(&add_peer.stderr));
     let list_after_add =
-        abx(home.path()).args(["node", "cookie", "list", "--json"]).output().unwrap();
-    let cookie_json: serde_json::Value = serde_json::from_slice(&list_after_add.stdout).unwrap();
-    assert_eq!(cookie_json["data"]["targets"].as_array().unwrap().len(), 2);
-    assert_eq!(cookie_json["data"]["targets"][1]["name"], "peer");
-    assert_eq!(cookie_json["data"]["targets"][1]["nodeId"], "n37");
+        abx(home.path()).args(["node", "peer", "list", "--json"]).output().unwrap();
+    let peer_json: serde_json::Value = serde_json::from_slice(&list_after_add.stdout).unwrap();
+    assert_eq!(peer_json["data"]["peers"].as_array().unwrap().len(), 2);
+    assert_eq!(peer_json["data"]["peers"][1]["name"], "peer");
+    assert_eq!(peer_json["data"]["peers"][1]["nodeId"], "n37");
+    assert_eq!(peer_json["data"]["peers"][1]["sendCookie"], true);
+    assert_eq!(peer_json["data"]["peers"][1]["allowChrome"], true);
 
+    // 旧 `abx node cookie` 命令族已移除。
+    let old = abx(home.path()).args(["node", "cookie", "list"]).output().unwrap();
+    assert!(!old.status.success());
+
+    // enabled 由 peer on/off 控制；权限由 peer set 控制。
     let off_default = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["node", "hub", "cookie", "win11", "off"])
+        .args(["node", "peer", "off", "win11"])
         .output()
         .unwrap();
     assert!(
@@ -830,32 +869,44 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
         String::from_utf8_lossy(&off_default.stderr)
     );
     let list_after_off =
-        abx(home.path()).args(["node", "cookie", "list", "--json"]).output().unwrap();
-    let cookie_json: serde_json::Value = serde_json::from_slice(&list_after_off.stdout).unwrap();
-    assert_eq!(cookie_json["data"]["targets"][0]["enabled"], false);
+        abx(home.path()).args(["node", "peer", "list", "--json"]).output().unwrap();
+    let peer_json: serde_json::Value = serde_json::from_slice(&list_after_off.stdout).unwrap();
+    assert_eq!(peer_json["data"]["peers"][0]["enabled"], false);
 
     let on_default = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["node", "hub", "cookie", "win11", "on"])
+        .args(["node", "peer", "on", "win11"])
         .output()
         .unwrap();
     assert!(on_default.status.success(), "stderr: {}", String::from_utf8_lossy(&on_default.stderr));
 
+    let set_peer = abx(home.path())
+        .env("ABX_AGENTCOOKIE", &fake_agentcookie)
+        .args(["node", "peer", "set", "peer", "--send-cookie", "off", "--allow-chrome", "off"])
+        .output()
+        .unwrap();
+    assert!(set_peer.status.success(), "stderr: {}", String::from_utf8_lossy(&set_peer.stderr));
+    let list_after_set =
+        abx(home.path()).args(["node", "peer", "list", "--json"]).output().unwrap();
+    let peer_json: serde_json::Value = serde_json::from_slice(&list_after_set.stdout).unwrap();
+    assert_eq!(peer_json["data"]["peers"][1]["sendCookie"], false);
+    assert_eq!(peer_json["data"]["peers"][1]["allowChrome"], false);
+
     let off_peer = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["node", "cookie", "off", "peer"])
+        .args(["node", "peer", "off", "peer"])
         .output()
         .unwrap();
     assert!(off_peer.status.success(), "stderr: {}", String::from_utf8_lossy(&off_peer.stderr));
     let on_peer = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["node", "cookie", "on", "peer"])
+        .args(["node", "peer", "on", "peer"])
         .output()
         .unwrap();
     assert!(on_peer.status.success(), "stderr: {}", String::from_utf8_lossy(&on_peer.stderr));
     let remove_peer = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["node", "cookie", "remove", "peer"])
+        .args(["node", "peer", "remove", "peer"])
         .output()
         .unwrap();
     assert!(
@@ -864,11 +915,23 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
         String::from_utf8_lossy(&remove_peer.stderr)
     );
     let list_after_remove =
-        abx(home.path()).args(["node", "cookie", "list", "--json"]).output().unwrap();
-    let cookie_json: serde_json::Value = serde_json::from_slice(&list_after_remove.stdout).unwrap();
-    assert_eq!(cookie_json["data"]["targets"].as_array().unwrap().len(), 1);
+        abx(home.path()).args(["node", "peer", "list", "--json"]).output().unwrap();
+    let peer_json: serde_json::Value = serde_json::from_slice(&list_after_remove.stdout).unwrap();
+    assert_eq!(peer_json["data"]["peers"].as_array().unwrap().len(), 1);
 
-    // 可同时连接多个 hub：每个 hub 各自默认生成一个指向自身的 cookie 目标。
+    // chrome_access 默认 all，可切换为 allowlist 并查看。
+    let chrome_show = abx(home.path()).args(["node", "chrome-access"]).output().unwrap();
+    assert!(chrome_show.status.success());
+    assert!(String::from_utf8_lossy(&chrome_show.stdout).contains("chrome_access = all"));
+    let chrome_set =
+        abx(home.path()).args(["node", "chrome-access", "allowlist"]).output().unwrap();
+    assert!(chrome_set.status.success(), "{}", String::from_utf8_lossy(&chrome_set.stderr));
+    let peer_after_chrome =
+        abx(home.path()).args(["node", "peer", "list", "--json"]).output().unwrap();
+    let peer_json: serde_json::Value = serde_json::from_slice(&peer_after_chrome.stdout).unwrap();
+    assert_eq!(peer_json["data"]["chromeAccess"], "allowlist");
+
+    // 可同时连接多个 hub：每个 hub 各自默认生成一个指向自身的 peer。
     let add_second_hub = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
         .args(["node", "hub", "add", "lan", "10.66.0.6:7940"])
@@ -883,14 +946,15 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     let hubs_value: serde_json::Value = serde_json::from_slice(&hubs_json.stdout).unwrap();
     assert_eq!(hubs_value["data"]["hubs"].as_array().unwrap().len(), 2);
     assert_eq!(hubs_value["data"]["hubs"][1]["name"], "lan");
-    let targets_json =
-        abx(home.path()).args(["node", "cookie", "list", "--json"]).output().unwrap();
-    let targets_value: serde_json::Value = serde_json::from_slice(&targets_json.stdout).unwrap();
-    assert_eq!(targets_value["data"]["targets"].as_array().unwrap().len(), 2);
-    assert_eq!(targets_value["data"]["targets"][1]["hub"], "lan");
-    assert_eq!(targets_value["data"]["targets"][1]["enabled"], true);
+    let listed_after_second_hub =
+        abx(home.path()).args(["node", "peer", "list", "--json"]).output().unwrap();
+    let listed_after_second_hub_json: serde_json::Value =
+        serde_json::from_slice(&listed_after_second_hub.stdout).unwrap();
+    assert_eq!(listed_after_second_hub_json["data"]["peers"].as_array().unwrap().len(), 2);
+    assert_eq!(listed_after_second_hub_json["data"]["peers"][1]["hub"], "lan");
+    assert_eq!(listed_after_second_hub_json["data"]["peers"][1]["enabled"], true);
 
-    // 移除 hub 时级联清理经由它的 cookie 目标。
+    // 移除 hub 时级联清理经由它的 peer。
     let remove_second_hub = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
         .args(["node", "hub", "remove", "lan"])
@@ -904,10 +968,11 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     let hubs_json = abx(home.path()).args(["node", "hub", "list", "--json"]).output().unwrap();
     let hubs_value: serde_json::Value = serde_json::from_slice(&hubs_json.stdout).unwrap();
     assert_eq!(hubs_value["data"]["hubs"].as_array().unwrap().len(), 1);
-    let targets_json =
-        abx(home.path()).args(["node", "cookie", "list", "--json"]).output().unwrap();
-    let targets_value: serde_json::Value = serde_json::from_slice(&targets_json.stdout).unwrap();
-    assert_eq!(targets_value["data"]["targets"].as_array().unwrap().len(), 1);
+    let listed_after_removal =
+        abx(home.path()).args(["node", "peer", "list", "--json"]).output().unwrap();
+    let listed_after_removal_json: serde_json::Value =
+        serde_json::from_slice(&listed_after_removal.stdout).unwrap();
+    assert_eq!(listed_after_removal_json["data"]["peers"].as_array().unwrap().len(), 1);
 
     if cfg!(target_os = "macos") {
         assert!(!home.path().join(".config/agentcookie/source.yaml").exists());
@@ -1321,6 +1386,10 @@ fn start_echo_server() -> (u16, std::thread::JoinHandle<()>) {
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "端到端 CLI 测试串联 hub 注册、审批、cookie 同步与远程 Chrome 查询"
+)]
 fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     let home = tempfile::tempdir().unwrap();
     let (echo_port, echo_thread) = start_echo_server();
@@ -1331,9 +1400,10 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
 
     let cfg_dir = home.path().join(".config/abx");
     fs::create_dir_all(&cfg_dir).unwrap();
+    let root_key = "a".repeat(64);
+    let derived_key = abx::tunnel::enroll::derive_hub_node_key(&root_key, "win11");
     let cfg = format!(
-        "[remote]\nport = {echo_port}\n\n[node]\nlisten = \"127.0.0.1:0\"\nnetwork_token = \"secret\"\nallowed_ports = [{echo_port}]\nnode_key = \"{}\"\n\n[[node.hubs]]\nname = \"win11\"\naddress = \"{hub_addr}\"\nnetwork_token = \"secret\"\n",
-        "a".repeat(64)
+        "[remote]\nport = {echo_port}\n\n[node]\nid = \"mac-1\"\nlisten = \"127.0.0.1:0\"\nnetwork_token = \"secret\"\nallowed_ports = [{echo_port}]\nnode_key = \"{root_key}\"\n\n[[node.hubs]]\nname = \"win11\"\naddress = \"{hub_addr}\"\nnetwork_token = \"secret\"\n"
     );
     fs::write(cfg_dir.join("config.toml"), cfg).unwrap();
     let nodes_path = home.path().join(".local/share/abx/hub-nodes.json");
@@ -1342,15 +1412,26 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
         &nodes_path,
         serde_json::json!({
             "version": 1,
-            "nodes": [{
-                "node_id": "mac-1",
-                "key_hash": "0".repeat(64),
-                "status": "approved",
-                "listen_port": 7940,
-                "last_addr": null,
-                "created_at": 1,
-                "updated_at": 1
-            }]
+            "nodes": [
+                {
+                    "node_id": "mac-1",
+                    "key_hash": abx::tunnel::enroll::key_hash(&derived_key),
+                    "status": "approved",
+                    "listen_port": 7940,
+                    "last_addr": null,
+                    "created_at": 1,
+                    "updated_at": 1
+                },
+                {
+                    "node_id": "mac-2",
+                    "key_hash": "offline-node-hash",
+                    "status": "approved",
+                    "listen_port": 7940,
+                    "last_addr": null,
+                    "created_at": 1,
+                    "updated_at": 1
+                }
+            ]
         })
         .to_string(),
     )
@@ -1377,6 +1458,49 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     wait_port_open(node_addr.parse().unwrap(), Duration::from_secs(3), "node 监听");
     // node 在监听后立即向 hub 注册；留出注册往返时间。
     std::thread::sleep(Duration::from_millis(500));
+
+    // abw --list-nodes 查询 hub 上可连接的节点 Chrome（只用 abw 自身的 node_key 派生身份）。
+    let out = abw(home.path()).args(["--list-nodes", "--json"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], true, "{json}");
+    assert!(json["errors"].as_array().unwrap().is_empty(), "{json}");
+    let nodes = json["data"]["nodes"].as_array().unwrap();
+    // 查询者 mac-1 自身不会出现在可连接列表里；在线的 hub 节点应可见并可访问。
+    assert!(nodes.iter().all(|node| node["nodeId"] != "mac-1"), "列表不应包含查询者自身: {json}");
+    let hub_node = nodes
+        .iter()
+        .find(|node| node["nodeId"] == "hub")
+        .unwrap_or_else(|| panic!("应包含 hub 节点: {json}"));
+    assert_eq!(hub_node["hub"], "win11");
+    assert_eq!(hub_node["online"], true, "{hub_node}");
+    assert_eq!(hub_node["allowed"], true, "{hub_node}");
+    assert_eq!(hub_node["chromePort"], echo_port);
+    assert_eq!(hub_node["chromeListening"], true, "{hub_node}");
+    // 默认隐藏离线节点；--all 时显示离线节点及原因。
+    assert!(nodes.iter().all(|node| node["nodeId"] != "mac-2"), "默认应隐藏离线节点: {json}");
+    let out = abw(home.path()).args(["--list-nodes", "--all", "--json"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let all: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let all_nodes = all["data"]["nodes"].as_array().unwrap();
+    let offline = all_nodes
+        .iter()
+        .find(|node| node["nodeId"] == "mac-2")
+        .unwrap_or_else(|| panic!("--all 应包含离线节点 mac-2: {all}"));
+    assert_eq!(offline["online"], false, "{offline}");
+    assert_eq!(offline["allowed"], false, "{offline}");
+    assert!(offline["message"].as_str().is_some_and(|m| !m.is_empty()), "{offline}");
+    let out = abw(home.path()).args(["--list-nodes"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("win11") && stdout.contains("hub"), "{stdout}");
+    assert!(!stdout.contains("mac-2"), "默认不应显示离线节点: {stdout}");
+    let out = abw(home.path()).args(["--list-nodes", "--hub", "missing"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("未找到 hub `missing`"));
+    let out = abw(home.path()).args(["--list-nodes", "extra"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("不接受额外参数"));
 
     let fake = home.path().join("fake-browser.sh");
     write_fake_browser(&fake);
