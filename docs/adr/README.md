@@ -28,4 +28,4 @@
 | [0022](0022-chrome-devtools-active-port.md) | 适配 Chrome 144+ 的 DevToolsActivePort 远程调试端点 | 已接受 |
 | [0023](0023-session-persistent-abw-forwarder.md) | `abw --node` 使用 session 级常驻本地转发器 | 已接受 |
 | [0024](0024-remove-abw-local-cookie-export.md) | 移除 `abw` 本机 Chrome Cookie 导出/注入，保留跨节点快照同步 | 已接受（参数/默认行为部分由 0025 修订） |
-| [0025](0025-abw-profile-node-namespace.md) | `abw` 用 `--profile node:<source-uid>` 显式选择远端 Cookie，取消隐式默认 source | 已接受 |
+| [0025](0025-abw-profile-node-namespace.md) | `abw` 用 `node:<source-uid>` 区分远端 `--state` 快照与托管 `--profile`，取消隐式默认 source | 已接受 |

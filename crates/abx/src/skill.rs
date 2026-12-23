@@ -155,23 +155,27 @@ fn rewrite_frontmatter_name(text: &str, skill_name: &str) -> String {
 pub fn extension_section() -> &'static str {
     r#"## abx 扩展（跨节点 cookie 同步）
 
-本节由 `abx` 追加。`abw` 是 agent-browser 的 wrapper：显式传入 `--profile node:<source-uid>` 时为新建受管 session 按该远端
-source 快照刷新 storageState 并注入 `--state <statePath>`；省略时不注入任何远端 Cookie。同机使用本机 Chrome 登录态请直接用
-agent-browser 原生 `--profile <name|path>`，不要通过 abx 复制本机 Cookie。
+本节由 `abx` 追加。`abw` 是 agent-browser 的 wrapper：`--state node:<source-uid>` 为新建受管 session 刷新该远端 source
+快照并一次性注入 `--state <statePath>`；`--profile node:<source-uid>` 自动创建并持久化托管 Chrome profile（默认目录
+`~/.local/share/abx/profiles/node/<source-uid>`），启动前用最新快照静默 bootstrap、实际向 agent-browser 传 `--profile <路径>`，
+运行中由 watcher 增量注入；省略时不注入任何远端 Cookie。同机使用本机 Chrome 登录态请直接用 agent-browser 原生
+`--profile <name|path>`，不要通过 abx 复制本机 Cookie。
 
 ### Cookie 来源、同步与关闭
 
-- 跨节点来源用命名空间 `--profile node:<source-uid>`（`node:` 前缀由 abw 消费并注入 `--state`，不透传给 agent-browser）：
-  - `<source-uid>`（source 节点稳定 uid）：sink 上该 source 的快照（sidecar）；省略节点 profile 时不注入任何远端 Cookie（session 记为 disabled），不再默认使用首个/默认 source。
-  - 其他 `--profile <name|path>` 原样透传给 agent-browser 作为本机 Chrome profile；与 `--profile node:<source-uid>` 互斥。`default`、`@local` 与本机 `[node].id` 会被拒绝；旧 `--cookie-source` 选项与 `ABX_COOKIE_SOURCE` 环境变量已移除并提示迁移（退出码 2）。
-- 刷新时机与安全：仅显式 `--profile node:<source-uid>`、新建受管 session 且最终注入 `--state` 时先刷新对应 source 快照；刷新失败默认告警并继续启动（state 不存在时本次不注入），`--strict-cookie-sync` 退出 1。state 权限 `0600`（目录 `0700`），错误/日志不打印 Cookie 值。默认 source 使用 `~/.cache/abx/state.json`，其他 source 使用 `~/.cache/abx/states/<source-uid>.json`，注册表记录非默认 `cookieSource=<source-uid>`（默认 source 不记录）；`abx watch` 只注入归属匹配的 managed session。
+- 跨节点来源用 `node:` 命名空间显式选择（`node:` 前缀由 abw 消费，不透传给 agent-browser）：
+  - `--state node:<source-uid>`：一次性使用 sink 上该 source 的快照（sidecar），刷新后注入原生 `--state ~/.cache/abx/states/<source-uid>.json`（显式 uid 始终用稳定路径），不创建持久 profile。无快照退出 1；刷新失败默认告警并剥离 `--state` 继续，`--strict-cookie-sync` 退出 1。
+  - `--profile node:<source-uid>`：使用自动创建（0700）并持久化的托管 Chrome profile `<data_dir>/profiles/node/<source-uid>`（默认 `~/.local/share/abx/profiles/node/<source-uid>`，`ABX_DATA_DIR` 可覆盖，拒绝符号链接/非目录）。实际向 agent-browser 传 `--profile <绝对路径>`；启动前用最新 state 静默执行 `state load` bootstrap，运行中由 `abx watch` 通过 CDP 增量注入；远端同名 Cookie 覆盖本地，本地独有 Cookie 与非 Cookie 数据保留，远端删除不自动传播。活跃 session 必须保持同一 profile；另一活跃 session 占用同 profile、切换 profile 或改用 `--state` 接管会被拒绝（退出码 2）；同一 session 复用同一 profile 时不重复 bootstrap。无快照/刷新失败非 strict 告警后用本地/空 profile 继续，bootstrap 失败非 strict 告警继续，strict 均退出 1。
+  - 两者互斥；省略节点选择器时不注入任何远端 Cookie（session 记为 disabled），不再默认使用首个/默认 source。
+  - 其他 `--profile <name|path>` 原样透传给 agent-browser 作为本机 Chrome profile；与 `--state node:` / `--profile node:` 互斥。`default`、`@local` 与本机 `[node].id` 会被拒绝；旧 `--cookie-source` 选项与 `ABX_COOKIE_SOURCE` 环境变量已移除并提示迁移（退出码 2）。
+- 刷新时机与安全：显式 `--state node:` / `--profile node:` 会刷新对应 source 快照；state 权限 `0600`（目录 `0700`），托管 profile 目录 `0700`，错误/日志不打印 Cookie 值。默认 source 的兼容 state 为 `~/.cache/abx/state.json`；显式节点选择器与其他 source 的 state 为 `~/.cache/abx/states/<source-uid>.json`。两种显式节点模式的注册表均记录稳定 uid `cookieSource=<source-uid>`；profile 模式另记 `profile="node:<source-uid>"`。默认 `abx watch` / `abx inject --all-managed` 扫描全部 source 并按每条 managed session 的 `cookieSource` 精确注入（已知失败记 `source-unavailable`，未知来源记 `other-source`）；`--source <source-uid>` 保持单 source 模式。
 - 跨节点链路：source 节点（默认 macOS）的常驻 source worker 在 `send_cookie=on` 授权后调用本机 `agentcookie export`，经节点网络加密推送快照到 sink 的 sidecar；`abw` 自身不调用 `agentcookie`、不读取本机 Chrome。`send_cookie=off` 仍是出站边界。
 - 同机使用 Chrome 登录态：使用 agent-browser 原生 `--profile <name|path>`（复制本机 Chrome profile 为临时只读快照，可用于独立 session；`abw` 原样透传），或 `--remote`/`--auto-connect` 连接运行中的 Chrome。原生 profile 不触发远端 Cookie 注入。
 - 关闭同步：`abw --no-cookie-sync open ...` 或设置 `ABX_NO_COOKIE_SYNC=1`；不读取/刷新/不注入 `--state`，该 session 记为
-  `disabled`（`abx watch` 不会碰它）；与 `--profile node:<source-uid>`/`--strict-cookie-sync` 互斥（显式节点 profile 优先于该环境变量）。
+  `disabled`（`abx watch` 不会碰它）；与 `--state node:<source-uid>` / `--profile node:<source-uid>` / `--strict-cookie-sync` 互斥（显式节点选择器优先于该环境变量）。
 - 自己管理 state：显式传 `--state <file>` 或设置 `AGENT_BROWSER_STATE` 时 abw 不覆盖、不刷新（也不会被 watcher 注入）；不能与 CLI Cookie 参数同时使用。
 - `--strict-cookie-sync`：state 快照同步失败时直接退出 1（默认只告警并继续启动）；仅 managed Cookie 模式有效。
-- 查询：`abw cookie-sources [--json]` 查看 sink 上可用 source（供 `--profile node:<source-uid>` 选择）与默认 source（仅影响未指定 `--source` 的 `abx sync/watch`）；`abw nodes [--hub <HUB>] [--all] [--json]` 查询可连接节点 Chrome。
+- 查询：`abw cookie-sources [--json]` 查看 sink 上可用 source（供 `--state node:<source-uid>` / `--profile node:<source-uid>` 选择）与默认 source（仅影响未指定 `--source` 的 `abx sync/watch/inject` 及旧 session）；`abw nodes [--hub <HUB>] [--all] [--json]` 查询可连接节点 Chrome。
 
 ### session 规范
 
@@ -193,7 +197,7 @@ agent-browser 原生 `--profile <name|path>`，不要通过 abx 复制本机 Coo
 
 ### 运行中刷新 cookie
 
-- 跨节点快照在 sink 上由 `abx watch` 增量刷新：常驻监听默认 source 的 sidecar 变化，只给活跃且属于当前 source 的 `managed` session 注入；非默认 source 用 `abx watch --source <source-id>`。同机 `--profile` 是 agent-browser 的 profile 快照，不会因 Chrome 后续变化自动同步。
+- 跨节点快照在 sink 上由 `abx watch` 增量刷新：默认 watcher 监听默认/旧 sidecar 与全部 source sidecar，给活跃且 `cookieSource` 匹配的 `managed` session 注入（含 `--state node:` 与 `--profile node:` 创建的 session）；`abx watch --source <source-id>` 只监听并匹配单个 source。同机原生 `--profile` 是 agent-browser 的 profile 快照，不会因 Chrome 后续变化自动同步；托管 `--profile node:` 则会随远端快照在启动时 bootstrap 并由 watcher 增量更新。
 - 手动注入一次：`abx inject --session <name>`、`abx inject --cdp <url>`、`abx inject --all-managed`；
   加 `--dry-run`（`abx watch --dry-run`）只列出将注入的 session 与跳过原因，不发 CDP。
 
@@ -211,7 +215,7 @@ agent-browser 原生 `--profile <name|path>`，不要通过 abx 复制本机 Coo
   用 `abx node peer set <目标名> --send-cookie on|off --allow-chrome on|off` 调整出站 cookie / 入站 Chrome 权限，
   `abx node peer on|off|remove <目标名>` 启停或删除。本机 Chrome 入站策略用 `abx node chrome-access [all|allowlist]` 查看/设置（默认 `all`）；
   `allowlist` 时仅放行已启用 `--allow-chrome on` 的来源节点。多个 source 推同一 sink 时各 source 快照独立保存；首个成功推送者仍记录为
-  `~/.agentcookie/sources/default`（只影响未指定 `--source` 的 `abx sync/watch/inject`），`abw` 则用 `--profile node:<source-uid>` 显式选择
+  `~/.agentcookie/sources/default`（只影响未指定 `--source` 的 `abx sync/watch/inject` 及旧 session），`abw` 则用 `--state node:<source-uid>` 或 `--profile node:<source-uid>` 显式选择（省略不注入）
   （source 以稳定 uid 上报；旧版显示名默认 source 会在升级后首次认证推送时自动迁移为 uid），`abx sync|watch|inject` 支持 `--source`。
 - 查看状态与排错：`abx hub nodes`、`abx status`、`abx doctor`（均支持 `--json`）。
 - 连接另一台机器的 Chrome：`abw --node <节点id[:port]> open https://example.com`，展开为本地转发 +
@@ -226,11 +230,11 @@ agent-browser 原生 `--profile <name|path>`，不要通过 abx 复制本机 Coo
 - `abx doctor`：检查 agent-browser、agentcookie（仅 source 节点跨节点推送需要）、默认 source sidecar / state 新鲜度、systemd/LaunchAgent、注册表、节点网络与 skill。
 - `abx status`：查看 state / sidecar 摘要、managed session 数与最后注入时间。
 - `abx agentcookie version`：确认托管的 agentcookie 可用（source 节点找不到时运行 `abx init`，或设置 `ABX_AGENTCOOKIE`）；sink 不需要 agentcookie。
-- 同机 Chrome 登录态没进新浏览器：确认使用 agent-browser 原生 `--profile <name|path>`（如 `abw --profile Default --session <name> open <url>`；不要误用 `--profile node:<source-uid>`），用 `abw profiles` 查看可用 profile；`--remote`/`--auto-connect` 连接已有 Chrome，不注入 Cookie，不能验证新浏览器登录态。跨节点登录态缺失先运行 `abx doctor` / `abx status --json` 检查 source worker、sidecar 与 state，并确认启动时显式指定 `abw --profile node:<source-uid>`（省略不会注入）。
+- 同机 Chrome 登录态没进新浏览器：确认使用 agent-browser 原生 `--profile <name|path>`（如 `abw --profile Default --session <name> open <url>`；不要误写成 `--profile node:<source-uid>`，后者是托管远端 profile），用 `abw profiles` 查看可用 profile；`--remote`/`--auto-connect` 连接已有 Chrome，不注入 Cookie，不能验证新浏览器登录态。跨节点登录态缺失先运行 `abx doctor` / `abx status --json` 检查 source worker、sidecar 与 state，并确认启动时显式指定 `abw --state node:<source-uid>` 或 `abw --profile node:<source-uid>`（省略不会注入）。
 
 ### 局限
 
-- 只同步 cookie：不包含 localStorage / IndexedDB / 缓存；`--state` 只在浏览器首次启动时加载。跨节点 sink 的 state 作为缓存保留在 `~/.cache/abx`，下一次 sync 覆盖，不随浏览器退出删除（`abx uninstall` 保留数据与缓存）。同机 `--profile` 使用 agent-browser 自己复制的 profile 只读快照，不会持续同步 Chrome 后续变化，也不能跨机器使用。
+- 只同步 cookie：不包含 localStorage / IndexedDB / 缓存；`--state node:` 只在浏览器首次启动时加载。跨节点 sink 的 state 作为缓存保留在 `~/.cache/abx`，下一次 sync 覆盖，不随浏览器退出删除（`abx uninstall` 保留数据与缓存）。`--profile node:` 的托管 profile 持久化在 data 目录，启动前 bootstrap 最新快照且 watcher 通过 CDP 合并更新，远端同名 Cookie 覆盖本地、本地独有 Cookie 与非 Cookie 数据保留，远端删除不会自动传播；`abx uninstall` 不删除 profile。同机原生 `--profile` 使用 agent-browser 自己复制的 profile 只读快照，不会持续同步 Chrome 后续变化，也不能跨机器使用。
 - DBSC（设备绑定会话凭据）站点（如 Google）无法通过复制 cookie 获得登录态（新起浏览器即使带 Cookie 也可能需要重新登录）。
 - cookie source / sink 与节点网络由管理员通过 `abx init` 统一部署：Linux / hub 默认 cookie sink，macOS node 默认 cookie source；快照经节点网络加密推送，无 agentcookie 远程同步或 `shared_secret`。不同 node 的稳定 uid 不同，显示名重复不会共用 sink 的 source 目录；旧版按显示名目录保留，默认指针随首次新 uid 推送迁移。
 
@@ -536,6 +540,7 @@ mod tests {
         let ext = extension_section();
         for kw in [
             "不再默认使用首个/默认 source",
+            "--state node:<source-uid>",
             "--profile node:<source-uid>",
             "--profile <name|path>",
             "abw cookie-sources",

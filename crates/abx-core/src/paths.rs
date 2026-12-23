@@ -59,6 +59,18 @@ impl Paths {
     pub fn hub_nodes_path(&self) -> PathBuf {
         self.data_dir.join("hub-nodes.json")
     }
+
+    /// 节点托管 Chrome profile 根目录：`<data_dir>/profiles/node`。
+    #[must_use]
+    pub fn node_profiles_dir(&self) -> PathBuf {
+        self.data_dir.join("profiles").join("node")
+    }
+
+    /// 指定节点的托管 Chrome profile 目录：`<data_dir>/profiles/node/<uid>`。
+    #[must_use]
+    pub fn node_profile_dir(&self, uid: &str) -> PathBuf {
+        self.node_profiles_dir().join(uid)
+    }
 }
 
 /// 展开路径开头的 `~` 为给定主目录。
@@ -93,6 +105,14 @@ mod tests {
         assert_eq!(
             paths.hub_nodes_path(),
             PathBuf::from("/home/tester/.local/share/abx/hub-nodes.json")
+        );
+        assert_eq!(
+            paths.node_profiles_dir(),
+            PathBuf::from("/home/tester/.local/share/abx/profiles/node")
+        );
+        assert_eq!(
+            paths.node_profile_dir("mac-1"),
+            PathBuf::from("/home/tester/.local/share/abx/profiles/node/mac-1")
         );
     }
 

@@ -437,28 +437,27 @@ pub fn resolve_sidecar_path(loaded: &LoadedConfig, source: Option<&str>) -> Resu
     Ok(loaded.sidecar_db().to_path_buf())
 }
 
-/// 用于注册表归属比较的规范化 source key：默认 source 统一为 None。
+/// 用于注册表归属比较的 source key：显式 source 永远返回其稳定 uid，不再受默认 source 指针影响；
+/// 只有未显式指定 source 时才返回 `None`（旧默认 source / 手工 sidecar）。
 ///
 /// # Errors
 ///
 /// `source` 非法时返回错误。
 pub fn normalized_source_key(
-    loaded: &LoadedConfig,
+    _loaded: &LoadedConfig,
     source: Option<&str>,
 ) -> Result<Option<String>> {
-    let Some(id) = effective_explicit_source(source)? else {
-        return Ok(None);
-    };
-    if default_source(loaded).as_deref() == Some(id.as_str()) { Ok(None) } else { Ok(Some(id)) }
+    effective_explicit_source(source)
 }
 
-/// 计算某次操作使用的 state 路径：默认 source 用配置的 `state_path`，其他 source 用 `<cache>/states/<id>.json`。
+/// 计算某次操作使用的 state 路径：未指定 source 用配置的 `state_path`；显式 source 永远用
+/// `<cache>/states/<id>.json`（即使该 uid 当前恰好是默认 source，也不与默认路径混用）。
 ///
 /// # Errors
 ///
 /// `source` 非法时返回错误。
 pub fn resolve_state_path(loaded: &LoadedConfig, source: Option<&str>) -> Result<PathBuf> {
-    match normalized_source_key(loaded, source)? {
+    match effective_explicit_source(source)? {
         None => Ok(loaded.state_path().to_path_buf()),
         Some(id) => Ok(loaded.paths.cache_dir.join("states").join(format!("{id}.json"))),
     }
@@ -1752,18 +1751,22 @@ mod tests {
         assert_eq!(resolve_state_path(&loaded, None).unwrap(), loaded.state_path());
         assert_eq!(
             resolve_state_path(&loaded, Some("mac-1")).unwrap(),
-            loaded.state_path(),
-            "显式指定默认 source 仍复用默认 state"
+            home.path().join(".cache/abx/states/mac-1.json"),
+            "显式 source 必须使用稳定 uid 路径，不能受默认指针影响"
         );
         assert_eq!(
             resolve_state_path(&loaded, Some("mac-2")).unwrap(),
             home.path().join(".cache/abx/states/mac-2.json")
         );
-        assert_eq!(normalized_source_key(&loaded, Some("mac-1")).unwrap(), None);
+        assert_eq!(
+            normalized_source_key(&loaded, Some("mac-1")).unwrap(),
+            Some("mac-1".to_string())
+        );
         assert_eq!(
             normalized_source_key(&loaded, Some("mac-2")).unwrap(),
             Some("mac-2".to_string())
         );
+        assert_eq!(normalized_source_key(&loaded, None).unwrap(), None);
     }
 
     #[tokio::test]

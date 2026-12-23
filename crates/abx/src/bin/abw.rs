@@ -1,10 +1,12 @@
-//! `abw`：agent-browser 的 wrapper。显式 `--profile node:<source-uid>` 时同步对应远端
-//! cookie 快照并注入 `--state`；省略时不注入远端 Cookie。
+//! `abw`：agent-browser 的 wrapper。`--state node:<source-uid>` 使用一次性远端 Cookie
+//! 快照；`--profile node:<source-uid>` 使用自动创建并随远端快照更新的托管 Chrome profile；
+//! 省略时不注入远端 Cookie。
 //!
 //! 纯逻辑（参数解析、拼装与 session 归类）在 `abx_core::wrapper`；这里只做配置加载、
 //! 刷新 state、写注册表与 spawn agent-browser。
 
 use std::net::ToSocketAddrs;
+use std::path::PathBuf;
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 use abx::agent_browser::{AgentBrowser, SessionQuerier};
@@ -12,16 +14,17 @@ use abx::config::LoadedConfig;
 use abx::registry::RegistryStore;
 use abx_core::paths::Paths;
 use abx_core::wrapper::{
-    CookieSource, FLAG_AUTO_CONNECT, FLAG_CDP, FLAG_STATE, LaunchMode, Plan, PlanInput, RemoteSpec,
-    SessionScope, WrapperArgs, build_plan, has_flag, has_session_flag, is_close_all_command,
-    is_close_command, is_info_command, is_truthy, is_valid_hub_selector, parse_args,
-    resolve_session_name, strip_state_injection, validate_env_state_conflicts,
+    FLAG_AUTO_CONNECT, FLAG_CDP, FLAG_STATE, LaunchMode, Plan, PlanInput, RemoteSpec, SessionScope,
+    WrapperArgs, build_plan, build_profile_bootstrap_argv, has_flag, has_session_flag,
+    is_close_all_command, is_close_command, is_info_command, is_truthy, is_valid_hub_selector,
+    is_valid_source_uid, parse_args, resolve_session_name, strip_state_injection,
+    validate_env_state_conflicts,
 };
 
 const HELP: &str = "\
 --- abw 扩展 ---
 
-abw — agent-browser wrapper（按需准备远端 Cookie state 并注入 --state）
+abw — agent-browser wrapper（按需准备远端 Cookie state / 托管 profile）
 
 用法:
   abw [选项] [--] <agent-browser 参数...>
@@ -31,17 +34,24 @@ abw — agent-browser wrapper（按需准备远端 Cookie state 并注入 --stat
   abw skill uninstall [--dry-run]
 
 Cookie 来源（跨节点快照）:
+  --state node:<SOURCE_UID>
+                            一次性使用指定远端 source 节点在 sink 上的 Cookie 快照：
+                            abw 刷新 state 后替换为原生 `--state <state 缓存路径>`。
+                            不创建持久 profile，适合一次性自动化命令。
   --profile node:<SOURCE_UID>
-                            使用指定远端 source 节点在 sink 上的 Cookie 快照：abw 消费该
-                            参数并注入对应 --state（不向 agent-browser 透传）。
-                            省略时不注入任何远端 Cookie（不再默认使用首个 source）。
-                            本机 Chrome 登录态请使用 agent-browser 原生 --profile
-                            <name|path>（如 `abw --profile Default --session s ...`，
-                            原样透传），或用 --remote/--auto-connect 连接运行中的 Chrome；
+                            使用指定远端 source 节点的托管 Chrome profile：
+                            自动创建于 <data_dir>/profiles/node/<SOURCE_UID>，
+                            启动前加载最新 Cookie 快照，运行中由 `abx watch` 增量更新；
+                            远端同名 Cookie 覆盖本地，本地独有的 Cookie 与非 Cookie 数据保留。
+                            不向 agent-browser 透传 `node:` 参数，实际传入 `--profile <路径>`。
+                            以上两个参数二选一，省略时不注入任何远端 Cookie（不再默认使用
+                            首个 source）。本机 Chrome profile 请使用原生 --profile <name|path>
+                            （如 `abw --profile Default --session s ...`，原样透传）或原生
+                            --state <path>，也可用 --remote/--auto-connect 连接运行中 Chrome；
                             不再支持 --cookie-source、ABX_COOKIE_SOURCE、@local 或本机节点 id
   --no-cookie-sync          关闭 Cookie 快照刷新/注入，并把 session 标记为 disabled；
-                            也可用环境变量 ABX_NO_COOKIE_SYNC=1（显式节点 profile 优先）
-  --strict-cookie-sync      刷新 Cookie 快照失败时中止（默认只告警并继续启动）
+                            也可用环境变量 ABX_NO_COOKIE_SYNC=1（显式节点选择优先）
+  --strict-cookie-sync      刷新 Cookie 快照或 profile 初始化失败时中止（默认告警并继续）
 
 外部 Chrome 目标（连接原浏览器，不导出/不注入 Cookie，也不新起浏览器）:
   --remote [PORT|HOST:PORT] 连接本机正在运行的 Chrome：默认展开为 --cdp <PORT> --pin-tab；
@@ -72,19 +82,21 @@ Session:
                             查询当前可连接的节点 Chrome（默认只显示 online 且允许访问的节点；
                             --all 同时显示离线/被拒绝节点及原因）
   abw cookie-sources [--json]
-                            查询 sink 上可用的 cookie source（供 --profile node:<source-uid>
-                            选择；DEFAULT 仅影响未指定 --source 的 abx sync/watch）
+                            查询 sink 上可用的 cookie source（供 --state node:<source-uid> /
+                            --profile node:<source-uid> 选择；DEFAULT 仅影响未指定 --source
+                            的 abx sync/watch/inject）
 
 其他子命令:
   skill install|uninstall   管理改版 agent-browser skill（见 abw skill --help）
 
-默认行为: 未指定 `--profile node:<source-uid>` 时不读取/刷新/注入任何远端 Cookie；
-显式指定时刷新对应 source 快照并给新建受管 session 注入 `--state`；已运行 session 的
-后续命令不重复注入。原生 `--profile <name|path>` 原样透传给 agent-browser，不触发
-远端 Cookie 注入。显式 --state / AGENT_BROWSER_STATE 不会被覆盖。其余参数（包括
---session、--state、`<子命令> --help` 等）原样透传给 agent-browser；`--` 之后的内容
-一律透传。信息命令 `abw skills get core` / `abw session id --scope worktree` 不刷新
-state、不注入 --state。
+默认行为: 未指定 `--state node:<source-uid>` / `--profile node:<source-uid>` 时不读取、
+刷新或注入任何远端 Cookie。`--state node:` 刷新对应 source 快照并给新建受管 session
+一次性注入 `--state`；`--profile node:` 使用托管 profile，启动前用最新快照 bootstrap，
+已运行 session 的后续命令不重复注入/初始化。原生 `--profile <name|path>` 原样透传给
+agent-browser，不触发远端 Cookie 注入。显式 --state / AGENT_BROWSER_STATE 不会被覆盖。
+其余参数（包括 --session、--state、`<子命令> --help` 等）原样透传给 agent-browser；
+`--` 之后的内容一律透传。信息命令 `abw skills get core` /
+`abw session id --scope worktree` 不刷新 state、不注入 --state。
 
 常驻转发器在无活跃本地连接 1 小时后自动退出（ABX_FORWARD_IDLE_SECS 可调整秒数，
 0 表示禁用空闲回收）；通过 abw 执行 close / close --all 时会立即停止。同一 session
@@ -152,10 +164,21 @@ fn print_help(exit: ExitCode) -> ExitCode {
 /// 当前受管 session 使用的远端 Cookie 来源。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CookieChoice {
-    /// 显式 `--profile node:<source-uid>` 指定的远端 source 快照。
-    Snapshot(String),
-    /// 未指定节点 profile、显式 `--no-cookie-sync` 或环境变量禁用：不注入。
+    /// 显式 `--state node:<source-uid>` 指定的一次性远端 source 快照。
+    State(String),
+    /// 显式 `--profile node:<source-uid>` 指定的持久托管 profile。
+    Profile(String),
+    /// 未指定节点选择器、显式 `--no-cookie-sync` 或环境变量禁用：不注入。
     Off,
+}
+
+impl CookieChoice {
+    fn source(&self) -> Option<&str> {
+        match self {
+            Self::State(source) | Self::Profile(source) => Some(source),
+            Self::Off => None,
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -237,7 +260,7 @@ fn main() -> ExitCode {
         && std::env::var("ABX_COOKIE_SOURCE").is_ok_and(|value| !value.trim().is_empty())
     {
         eprintln!(
-            "abw: ABX_COOKIE_SOURCE 已移除；请改用 `--profile node:<source-uid>`（本机 Chrome profile 直接使用 `--profile <name|path>`）"
+            "abw: ABX_COOKIE_SOURCE 已移除；请改用 `--state node:<source-uid>` 或 `--profile node:<source-uid>`（本机 Chrome profile 直接使用原生 --profile <name|path>）"
         );
         return ExitCode::from(2);
     }
@@ -260,7 +283,7 @@ fn main() -> ExitCode {
     let mut snapshot_options: Option<abx::sync::SyncOptions> = None;
     let mut registry_cookie_source: Option<String> = None;
     match &choice {
-        Some(CookieChoice::Snapshot(source)) => {
+        Some(CookieChoice::State(source) | CookieChoice::Profile(source)) => {
             let options = match abx::cookie_sync::sync_options_for_source(
                 &loaded,
                 Some(source.as_str()),
@@ -273,10 +296,7 @@ fn main() -> ExitCode {
                 }
             };
             state_path.clone_from(&options.state_path);
-            registry_cookie_source =
-                abx::cookie_sync::normalized_source_key(&loaded, Some(source.as_str()))
-                    .ok()
-                    .flatten();
+            registry_cookie_source = Some(source.clone());
             snapshot_options = Some(options);
         }
         Some(CookieChoice::Off) | None => {}
@@ -341,66 +361,171 @@ fn main() -> ExitCode {
             }
         }
     }
+    let profile_tag = match &choice {
+        Some(CookieChoice::Profile(source)) => Some(format!("node:{source}")),
+        _ => None,
+    };
+    let profile_path = if let Some(uid) = match &choice {
+        Some(CookieChoice::Profile(source)) => Some(source.as_str()),
+        _ => None,
+    } && !info_only
+        && !close_command
+    {
+        match ensure_node_profile_dir(&loaded.paths, uid) {
+            Ok(path) => Some(path.to_string_lossy().into_owned()),
+            Err(err) => {
+                eprintln!("abw: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
     let disable_cookie_default = matches!(choice, Some(CookieChoice::Off));
     let mut plan = make_plan(
         &loaded,
         &parsed,
         &state_path_text,
+        profile_path.as_deref(),
         auto_session.as_deref(),
         disable_cookie_default,
     );
-    // 同一 session 已在运行时不要重复传 --state：agent-browser 会重置当前页面。
-    if plan.inject_state
-        && let Some(session) = plan.session.as_deref()
-        && browser.list_sessions().is_ok_and(|sessions| sessions.iter().any(|s| s == session))
-    {
-        plan.argv = strip_state_injection(&plan.argv, &state_path_text);
-        plan.inject_state = false;
-    }
-    if plan.refresh_state {
-        match &choice {
-            Some(CookieChoice::Snapshot(source)) => {
-                if let Some(options) = &snapshot_options {
-                    match abx::sync::sync(options) {
-                        Ok(outcome) => {
-                            if !outcome.sidecar_exists {
-                                eprintln!(
-                                    "abw: cookie source `{source}` 尚无快照（{} 不存在）",
-                                    options.sidecar_db.display()
-                                );
-                                return ExitCode::from(1);
-                            }
-                        }
-                        Err(err) => {
-                            if parsed.strict_cookie_sync {
-                                eprintln!("abw: 刷新 cookie state 失败: {err:#}");
-                                return ExitCode::from(1);
-                            }
-                            eprintln!("abw: 警告：刷新 cookie state 失败（继续启动）: {err:#}");
-                        }
-                    }
+    let registry_store = RegistryStore::new(loaded.paths.registry_path());
+    // state/profile 托管模式，以及已记录为托管 profile 的 session 都需要探测活跃状态：
+    // 后者用于避免活跃 profile session 的普通后续命令把 profile 归属元数据清掉。
+    let has_recorded_profile = plan.session.as_deref().is_some_and(|session| {
+        registry_store
+            .load()
+            .ok()
+            .and_then(|registry| registry.get(session).cloned())
+            .is_some_and(|entry| entry.profile.is_some())
+    });
+    let needs_active_probe = plan.inject_state || plan.bootstrap_profile || has_recorded_profile;
+    let active_sessions = if needs_active_probe { browser.list_sessions().ok() } else { None };
+    let session_active = |session: &str| {
+        active_sessions.as_ref().is_some_and(|sessions| sessions.iter().any(|s| s == session))
+    };
+    if let Some(session) = plan.session.as_deref() {
+        let existing =
+            registry_store.load().ok().and_then(|registry| registry.get(session).cloned());
+        if session_active(session) {
+            if let Some(expected_profile) = profile_tag.as_deref() {
+                if existing.as_ref().and_then(|entry| entry.profile.as_deref())
+                    != Some(expected_profile)
+                {
+                    eprintln!(
+                        "abw: session `{session}` 已在运行，但不是以托管 profile `{expected_profile}` 启动；请先 close 或使用新的 --session"
+                    );
+                    return ExitCode::from(2);
+                }
+                plan.bootstrap_profile = false;
+            } else if plan.inject_state
+                && existing.as_ref().and_then(|entry| entry.profile.as_deref()).is_some()
+            {
+                let owner = existing
+                    .as_ref()
+                    .and_then(|entry| entry.profile.as_deref())
+                    .unwrap_or_default();
+                eprintln!(
+                    "abw: session `{session}` 已在运行且使用托管 profile `{owner}`；请继续使用 --profile 或先 close"
+                );
+                return ExitCode::from(2);
+            } else if plan.inject_state {
+                // 同一 session 已在运行时不要重复传 --state：agent-browser 会重置当前页面。
+                plan.argv = strip_state_injection(&plan.argv, &state_path_text);
+                plan.inject_state = false;
+            }
+        } else if let Some(expected_profile) = profile_tag.as_deref()
+            && let Some(active) = &active_sessions
+            && let Ok(registry) = registry_store.load()
+        {
+            for (name, entry) in registry.entries() {
+                if name != session
+                    && entry.profile.as_deref() == Some(expected_profile)
+                    && active.iter().any(|active_name| active_name == name)
+                {
+                    eprintln!(
+                        "abw: profile `{expected_profile}` 已被活跃 session `{name}` 占用；请复用该 session 或改用 --state node:<source-uid>"
+                    );
+                    return ExitCode::from(2);
                 }
             }
-            Some(CookieChoice::Off) | None => {}
+        }
+    }
+    let mut snapshot_ready = true;
+    if plan.refresh_state
+        && let Some(options) = &snapshot_options
+    {
+        let source = choice.as_ref().and_then(CookieChoice::source).unwrap_or_default();
+        match abx::sync::sync(options) {
+            Ok(outcome) => {
+                if !outcome.sidecar_exists {
+                    snapshot_ready = false;
+                    let message = format!(
+                        "cookie source `{source}` 尚无快照（{} 不存在）",
+                        options.sidecar_db.display()
+                    );
+                    if matches!(choice, Some(CookieChoice::State(_))) || parsed.strict_cookie_sync {
+                        eprintln!("abw: {message}");
+                        return ExitCode::from(1);
+                    }
+                    eprintln!("abw: 警告：{message}；使用本地 profile 继续");
+                }
+            }
+            Err(err) => {
+                snapshot_ready = false;
+                if parsed.strict_cookie_sync {
+                    eprintln!("abw: 刷新 cookie state 失败: {err:#}");
+                    return ExitCode::from(1);
+                }
+                eprintln!("abw: 警告：刷新 cookie state 失败（继续启动）: {err:#}");
+            }
         }
     }
     if plan.inject_state && !state_path.exists() {
         plan.argv = strip_state_injection(&plan.argv, &state_path_text);
         plan.inject_state = false;
         eprintln!(
-            "abw: 警告：state 文件不存在（{}），本次不注入 --state；请检查 --profile node:<source-uid> 或先运行 `abx sync`",
+            "abw: 警告：state 文件不存在（{}），本次不注入 --state；请检查 --state node:<source-uid> 或先运行 `abx sync`",
             state_path.display()
         );
+    }
+    if plan.bootstrap_profile
+        && let Some(profile_path) = plan.profile_path.as_deref()
+    {
+        let state_ready = snapshot_ready && state_path.exists();
+        if state_ready {
+            let bootstrap_argv = build_profile_bootstrap_argv(&plan.argv, &state_path_text);
+            if let Err(err) = browser.run_quiet(&bootstrap_argv) {
+                if parsed.strict_cookie_sync {
+                    eprintln!("abw: profile `{profile_path}` Cookie 初始化失败: {err:#}");
+                    return ExitCode::from(1);
+                }
+                eprintln!(
+                    "abw: 警告：profile `{profile_path}` Cookie 初始化失败（继续执行原命令）: {err:#}"
+                );
+            }
+        } else if snapshot_ready {
+            eprintln!(
+                "abw: 警告：state 文件不存在（{}），跳过 profile Cookie 初始化",
+                state_path.display()
+            );
+        }
     }
     if !plan.info_only && !close_command {
         if plan.register
             && let Some(session) = &plan.session
         {
+            // 活跃托管 profile session 的归属元数据不因后续普通命令、显式 state
+            // 或 --no-cookie-sync 被清掉；否则会丢失该 session 的 profile 占用记录。
+            let preserve_profile_metadata = session_active(session);
             update_registry(
                 &loaded,
                 session,
                 plan.mode,
                 registry_cookie_source.as_deref(),
+                profile_tag.as_deref(),
+                preserve_profile_metadata,
                 session_scope_fallback,
             );
         } else if session_scope_fallback {
@@ -544,7 +669,7 @@ fn run_skill_uninstall(args: &[String]) -> ExitCode {
 fn fallback_loaded_config() -> LoadedConfig {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
-        .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
     LoadedConfig {
         config: abx_core::config::Config::default(),
         paths: Paths::resolve(&home, |_| None),
@@ -766,9 +891,49 @@ fn validate_available_cookie_source(loaded: &LoadedConfig, source: &str) -> Resu
             .collect();
     let default = abx::cookie_sync::default_source(loaded).unwrap_or_else(|| "（无）".to_string());
     Err(format!(
-        "未知的 cookie source `{source}`（`--profile node:<source-uid>`）；可用 source: {}；默认 source: {default} 仅影响未指定 --source 的 abx sync/watch（可用 `abw cookie-sources` 查看）",
+        "未知的 cookie source `{source}`（`--state node:<source-uid>` / `--profile node:<source-uid>`）；可用 source: {}；默认 source: {default} 仅影响未指定 --source 的 abx sync/watch/inject（可用 `abw cookie-sources` 查看）",
         if available.is_empty() { "（无）".to_string() } else { available.join(", ") }
     ))
+}
+
+fn ensure_node_profile_dir(paths: &Paths, uid: &str) -> Result<PathBuf, String> {
+    if !is_valid_source_uid(uid) {
+        return Err(format!("无效的 source uid `{uid}`，不能创建托管 profile"));
+    }
+    let root = paths.node_profiles_dir();
+    let dir = root.join(uid);
+    for path in [&root, &dir] {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "托管 profile 路径 `{}` 是符号链接，拒绝使用",
+                        path.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("托管 profile 路径 `{}` 不是目录", path.display()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(path).map_err(|err| {
+                    format!("创建托管 profile 目录 `{}` 失败: {err}", path.display())
+                })?;
+            }
+            Err(err) => {
+                return Err(format!("检查托管 profile 目录 `{}` 失败: {err}", path.display()));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
+                |err| format!("设置托管 profile 目录 `{}` 权限失败: {err}", path.display()),
+            )?;
+        }
+    }
+    std::fs::canonicalize(&dir)
+        .map_err(|err| format!("解析托管 profile 路径 `{}` 失败: {err}", dir.display()))
 }
 
 /// `abw nodes` 的解析结果。
@@ -1093,16 +1258,20 @@ fn resolve_cookie_choice(
     if parsed.no_cookie_sync {
         return Ok(CookieChoice::Off);
     }
-    let Some(CookieSource::Node(id)) = &parsed.cookie_source else {
+    let (id, is_profile) = if let Some(id) = &parsed.state_node {
+        (id, false)
+    } else if let Some(id) = &parsed.profile_node {
+        (id, true)
+    } else {
         return Ok(CookieChoice::Off);
     };
     if local_node_id(loaded) == Some(id.as_str()) {
         return Err(format!(
-            "本机节点 `{id}` 不能作为 --profile node:<source-uid>；本机 Chrome 登录态请使用原生 --profile <name|path> 或 --remote/--auto-connect"
+            "本机节点 `{id}` 不能作为 --state node:<source-uid> / --profile node:<source-uid>；本机 Chrome 登录态请使用原生 --profile <name|path> 或 --remote/--auto-connect"
         ));
     }
     validate_available_cookie_source(loaded, id)?;
-    Ok(CookieChoice::Snapshot(id.clone()))
+    Ok(if is_profile { CookieChoice::Profile(id.clone()) } else { CookieChoice::State(id.clone()) })
 }
 
 fn resolve_session_scope(parsed: &WrapperArgs) -> Result<Option<SessionScope>, String> {
@@ -1174,6 +1343,7 @@ fn make_plan(
     loaded: &LoadedConfig,
     parsed: &WrapperArgs,
     state_path: &str,
+    profile_path: Option<&str>,
     auto_session: Option<&str>,
     disable_cookie_default: bool,
 ) -> Plan {
@@ -1186,6 +1356,7 @@ fn make_plan(
         env_session: env_session.as_deref(),
         auto_session,
         state_path,
+        profile_path,
         remote_port: loaded.config.remote.port,
     };
     build_plan(&input)
@@ -1196,20 +1367,38 @@ fn update_registry(
     session: &str,
     mode: LaunchMode,
     cookie_source: Option<&str>,
+    profile: Option<&str>,
+    preserve_profile_metadata: bool,
     session_scope_fallback: bool,
 ) {
     let store = RegistryStore::new(loaded.paths.registry_path());
     let (kind, cookie_sync) = mode.registry_entry();
     let now = u64::try_from(abx::sync::unix_now()).unwrap_or(0);
     if let Err(err) = store.update(|registry| {
-        registry.set_with_source_meta(
-            session,
-            kind,
-            cookie_sync,
-            cookie_source,
-            session_scope_fallback,
-            now,
-        );
+        if preserve_profile_metadata
+            && let Some(existing) = registry.get(session).cloned()
+            && existing.profile.is_some()
+        {
+            registry.set_with_source_profile_meta(
+                session,
+                existing.kind,
+                existing.cookie_sync,
+                existing.cookie_source.as_deref(),
+                existing.profile.as_deref(),
+                session_scope_fallback || existing.session_scope_fallback,
+                now,
+            );
+        } else {
+            registry.set_with_source_profile_meta(
+                session,
+                kind,
+                cookie_sync,
+                cookie_source,
+                profile,
+                session_scope_fallback,
+                now,
+            );
+        }
         if !session_scope_fallback {
             registry.clear_scope_fallback();
         }

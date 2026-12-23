@@ -4,7 +4,7 @@
 - 日期：2026-12-23
 
 > 注：本 ADR 记录移除本机 Chrome Cookie 导出注入本身；其中 `--cookie-source` / `ABX_COOKIE_SOURCE`
-> 与 sink 默认 source 注入的描述已由 ADR 0025 取代（改为 `--profile node:<source-uid>` 且省略不注入）。
+> 与 sink 默认 source 注入的描述已由 ADR 0025 取代（改为 `--state node:<source-uid>` / `--profile node:<source-uid>` 且省略不注入）。
 
 ## 背景
 

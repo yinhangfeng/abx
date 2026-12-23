@@ -39,14 +39,14 @@ pub enum WrapperError {
     InvalidNode(String),
     /// 旧的 `--cookie-source` 选项已移除。
     #[error(
-        "`--cookie-source` 已移除；请改用 `--profile node:<source-uid>`（本机 Chrome profile 直接使用 `--profile <name|path>`）"
+        "`--cookie-source` 已移除；请改用 `--state node:<source-uid>`（一次性快照）或 `--profile node:<source-uid>`（持久托管 profile）；本机 Chrome profile 直接使用 `--profile <name|path>`"
     )]
     RemovedCookieSource,
-    /// `--profile node:<source-uid>` 的取值非法。
+    /// `--state node:<source-uid>` / `--profile node:<source-uid>` 的取值非法。
     #[error(
-        "无效的节点 Cookie profile `{0}`（需要 `--profile node:<source-uid>`；source uid 仅允许字母、数字、-、_、.，且不能为 default；本机 Chrome profile 请使用 `--profile <name|path>`）"
+        "无效的节点 Cookie 参数 `{0}`（需要 `--state node:<source-uid>` 或 `--profile node:<source-uid>`；source uid 仅允许字母、数字、-、_、.，不能以 . 或 - 开头，长度不超过 64，且不能为 default；本机 Chrome profile 请使用原生 --profile <name|path> 或原生 --state <path>）"
     )]
-    InvalidCookieSource(String),
+    InvalidNodeSelection(String),
     /// `--session-scope` 缺少取值。
     #[error("--session-scope 缺少取值（可选 worktree、cwd、git-root、off）")]
     MissingSessionScope,
@@ -58,38 +58,45 @@ pub enum WrapperError {
     ConflictingFlags(String),
 }
 
-/// 解析后的 Cookie 来源选择：仅支持 sink 上来自远端 source 节点的快照。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CookieSource {
-    /// sink 上某个远端 source 节点快照。
-    Node(String),
-}
+/// `abw` 的节点 Cookie 命名空间：`--state node:<uid>` 与 `--profile node:<uid>`。
+pub struct NodeNamespace;
 
-impl CookieSource {
-    /// `abw --profile` 的远端节点命名空间前缀。
-    pub const PROFILE_PREFIX: &'static str = "node:";
+impl NodeNamespace {
+    /// 远端节点命名空间前缀。
+    pub const PREFIX: &'static str = "node:";
 
-    /// 判断一个 `--profile` 取值是否属于 abw 的远端节点命名空间。
+    /// 判断一个取值是否属于 abw 的远端节点命名空间。
     #[must_use]
     pub fn is_namespaced(raw: &str) -> bool {
-        raw.trim().starts_with(Self::PROFILE_PREFIX)
+        raw.trim().starts_with(Self::PREFIX)
     }
 
-    /// 解析 `--profile node:<source-uid>` 的完整取值。
+    /// 解析 `node:<source-uid>` 中的 source uid。
     ///
     /// # Errors
     ///
-    /// 缺少 `node:` 前缀、uid 为空、为保留值 `default` 或不是合法节点 id 时返回错误。
-    pub fn parse(raw: &str) -> Result<Self, WrapperError> {
+    /// 缺少 `node:` 前缀或 uid 不符合 [`is_valid_source_uid`] 时返回错误。
+    pub fn parse_uid(raw: &str) -> Result<String, WrapperError> {
         let value = raw.trim();
-        let Some(uid) = value.strip_prefix(Self::PROFILE_PREFIX) else {
-            return Err(WrapperError::InvalidCookieSource(raw.to_string()));
+        let Some(uid) = value.strip_prefix(Self::PREFIX) else {
+            return Err(WrapperError::InvalidNodeSelection(raw.to_string()));
         };
-        if uid.is_empty() || uid == "default" || !is_valid_node_id(uid) {
-            return Err(WrapperError::InvalidCookieSource(raw.to_string()));
+        if !is_valid_source_uid(uid) {
+            return Err(WrapperError::InvalidNodeSelection(raw.to_string()));
         }
-        Ok(Self::Node(uid.to_string()))
+        Ok(uid.to_string())
     }
+}
+
+/// 校验 source uid 可作为稳定的 source key 与路径片段。
+#[must_use]
+pub fn is_valid_source_uid(uid: &str) -> bool {
+    !uid.is_empty()
+        && uid.len() <= 64
+        && uid != "default"
+        && !uid.starts_with('.')
+        && !uid.starts_with('-')
+        && uid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// `--node` 的取值：节点 id + 可选远端 Chrome 端口。
@@ -267,18 +274,35 @@ pub struct WrapperArgs {
     pub remote: Option<RemoteSpec>,
     /// `--node` 的取值（未出现为 `None`）。
     pub node: Option<NodeSpec>,
+    /// `--state node:<source-uid>` 的取值（未出现为 `None`）。
+    pub state_node: Option<String>,
     /// `--profile node:<source-uid>` 的取值（未出现为 `None`）。
-    pub cookie_source: Option<CookieSource>,
+    pub profile_node: Option<String>,
     /// 透传给 agent-browser 的参数（已去掉 `--` 分隔符）。
     pub pass: Vec<String>,
+}
+
+impl WrapperArgs {
+    /// 是否显式指定了任一节点 Cookie 选择器。
+    #[must_use]
+    pub fn has_node_selector(&self) -> bool {
+        self.state_node.is_some() || self.profile_node.is_some()
+    }
+
+    /// 显式指定的节点 source uid。
+    #[must_use]
+    pub fn node_source(&self) -> Option<&str> {
+        self.state_node.as_deref().or(self.profile_node.as_deref())
+    }
 }
 
 /// 手工解析 `abw` 参数（不用 clap，因为 `--remote` 的取值可选且需区分 `open` 这类子命令）。
 ///
 /// 规则：
 /// - `--` 之后的所有参数原样透传；
-/// - `--no-cookie-sync`、`--strict-cookie-sync`、`--session-scope <scope>`、`--profile node:<source-uid>`、
-///   `--remote[=value]`、`--node <spec>` 被 abw 消费；其他 `--profile <name|path>` 原样透传；
+/// - `--no-cookie-sync`、`--strict-cookie-sync`、`--session-scope <scope>`、
+///   `--state node:<source-uid>`、`--profile node:<source-uid>`、`--remote[=value]`、`--node <spec>`
+///   被 abw 消费；其他 `--state <path>` / `--profile <name|path>` 原样透传；
 /// - `--remote` 后紧跟的 token 只有看起来像端口（纯数字）或 `host:port` 时才作为取值，
 ///   否则视为裸 `--remote` 并把该 token 留给 agent-browser；
 /// - 其余参数保持顺序透传；
@@ -287,6 +311,10 @@ pub struct WrapperArgs {
 /// # Errors
 ///
 /// 参数取值非法或组合冲突时返回 [`WrapperError`]。
+#[allow(
+    clippy::too_many_lines,
+    reason = "参数解析集中处理完整 CLI 契约与互斥组合，拆散反而增加跨函数状态"
+)]
 pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
     let mut parsed = WrapperArgs::default();
     let mut i = 0;
@@ -326,17 +354,52 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
                 SessionScope::parse(value)
                     .ok_or_else(|| WrapperError::InvalidSessionScope(value.to_string()))?,
             );
+        } else if arg == FLAG_STATE
+            && let Some(next) = argv.get(i + 1)
+            && NodeNamespace::is_namespaced(next)
+        {
+            let uid = NodeNamespace::parse_uid(next)?;
+            if parsed.state_node.as_deref().is_some_and(|prev| prev != uid) {
+                return Err(WrapperError::ConflictingFlags(
+                    "不能重复指定不同的 --state node:<source-uid>".to_string(),
+                ));
+            }
+            parsed.state_node = Some(uid);
+            i += 2;
+            continue;
+        } else if let Some(value) = arg.strip_prefix("--state=")
+            && NodeNamespace::is_namespaced(value)
+        {
+            let uid = NodeNamespace::parse_uid(value)?;
+            if parsed.state_node.as_deref().is_some_and(|prev| prev != uid) {
+                return Err(WrapperError::ConflictingFlags(
+                    "不能重复指定不同的 --state node:<source-uid>".to_string(),
+                ));
+            }
+            parsed.state_node = Some(uid);
         } else if arg == FLAG_PROFILE
             && let Some(next) = argv.get(i + 1)
-            && CookieSource::is_namespaced(next)
+            && NodeNamespace::is_namespaced(next)
         {
-            parsed.cookie_source = Some(CookieSource::parse(next)?);
+            let uid = NodeNamespace::parse_uid(next)?;
+            if parsed.profile_node.as_deref().is_some_and(|prev| prev != uid) {
+                return Err(WrapperError::ConflictingFlags(
+                    "不能重复指定不同的 --profile node:<source-uid>".to_string(),
+                ));
+            }
+            parsed.profile_node = Some(uid);
             i += 2;
             continue;
         } else if let Some(value) = arg.strip_prefix("--profile=")
-            && CookieSource::is_namespaced(value)
+            && NodeNamespace::is_namespaced(value)
         {
-            parsed.cookie_source = Some(CookieSource::parse(value)?);
+            let uid = NodeNamespace::parse_uid(value)?;
+            if parsed.profile_node.as_deref().is_some_and(|prev| prev != uid) {
+                return Err(WrapperError::ConflictingFlags(
+                    "不能重复指定不同的 --profile node:<source-uid>".to_string(),
+                ));
+            }
+            parsed.profile_node = Some(uid);
         } else if arg == FLAG_NODE {
             let Some(next) = argv.get(i + 1) else {
                 return Err(WrapperError::InvalidNode(String::new()));
@@ -424,27 +487,40 @@ fn validate_cli_conflicts(parsed: &WrapperArgs) -> Result<(), WrapperError> {
             "--no-cookie-sync 与 --strict-cookie-sync 不能同时使用".to_string(),
         ));
     }
-    if parsed.no_cookie_sync && parsed.cookie_source.is_some() {
+    if parsed.state_node.is_some() && parsed.profile_node.is_some() {
         return Err(WrapperError::ConflictingFlags(
-            "--no-cookie-sync 与 --profile node:<source-uid> 不能同时使用".to_string(),
+            "--state node:<source-uid> 与 --profile node:<source-uid> 不能同时使用".to_string(),
         ));
     }
-    if parsed.cookie_source.is_some() && has_flag(&parsed.pass, FLAG_PROFILE) {
+    let has_node_selector = parsed.has_node_selector();
+    if parsed.no_cookie_sync && has_node_selector {
         return Err(WrapperError::ConflictingFlags(
-            "--profile node:<source-uid> 不能与原生 --profile <name|path> 同时使用".to_string(),
+            "--no-cookie-sync 与 --state node:<source-uid> / --profile node:<source-uid> 不能同时使用"
+                .to_string(),
+        ));
+    }
+    if has_node_selector && has_flag(&parsed.pass, FLAG_PROFILE) {
+        return Err(WrapperError::ConflictingFlags(
+            "节点 Cookie 参数（--state node:<source-uid> / --profile node:<source-uid>）不能与原生 --profile <name|path> 同时使用"
+                .to_string(),
+        ));
+    }
+    if has_node_selector && has_flag(&parsed.pass, FLAG_STATE) {
+        return Err(WrapperError::ConflictingFlags(
+            "节点 Cookie 参数（--state node:<source-uid> / --profile node:<source-uid>）不能与显式原生 --state <path> 同时使用"
+                .to_string(),
         ));
     }
     let external = parsed.remote.is_some() || parsed.node.is_some() || has_cdp || has_auto;
-    let has_cookie_flags =
-        parsed.no_cookie_sync || parsed.strict_cookie_sync || parsed.cookie_source.is_some();
+    let has_cookie_flags = parsed.no_cookie_sync || parsed.strict_cookie_sync || has_node_selector;
     if external && has_cookie_flags {
         return Err(WrapperError::ConflictingFlags(
-            "外部浏览器目标（--remote/--node/--cdp/--auto-connect）不能与 Cookie 参数（--profile node:<source-uid>/--no-cookie-sync/--strict-cookie-sync）同时使用".to_string(),
+            "外部浏览器目标（--remote/--node/--cdp/--auto-connect）不能与 Cookie 参数（--state node:<source-uid>/--profile node:<source-uid>/--no-cookie-sync/--strict-cookie-sync）同时使用".to_string(),
         ));
     }
     if has_flag(&parsed.pass, FLAG_STATE) && has_cookie_flags {
         return Err(WrapperError::ConflictingFlags(
-            "显式 --state 不能与 Cookie 参数（--profile node:<source-uid>/--no-cookie-sync/--strict-cookie-sync）同时使用".to_string(),
+            "显式 --state 不能与 Cookie 参数（--state node:<source-uid>/--profile node:<source-uid>/--no-cookie-sync/--strict-cookie-sync）同时使用".to_string(),
         ));
     }
     Ok(())
@@ -460,10 +536,11 @@ pub fn validate_env_state_conflicts(
     env_state_set: bool,
 ) -> Result<(), WrapperError> {
     if env_state_set
-        && (parsed.no_cookie_sync || parsed.strict_cookie_sync || parsed.cookie_source.is_some())
+        && (parsed.no_cookie_sync || parsed.strict_cookie_sync || parsed.has_node_selector())
     {
         return Err(WrapperError::ConflictingFlags(
-            "设置 AGENT_BROWSER_STATE 时不能同时使用 --profile node:<source-uid>/--no-cookie-sync/--strict-cookie-sync".to_string(),
+            "设置 AGENT_BROWSER_STATE 时不能同时使用 --state node:<source-uid>/--profile node:<source-uid>/--no-cookie-sync/--strict-cookie-sync"
+                .to_string(),
         ));
     }
     Ok(())
@@ -703,6 +780,10 @@ pub struct Plan {
     pub refresh_state: bool,
     /// 是否插入了 `--state <statePath>`。
     pub inject_state: bool,
+    /// `--profile node:<uid>` 模式对应的绝对 profile 路径。
+    pub profile_path: Option<String>,
+    /// 是否需要在执行用户命令前用 state load 预启动 profile session。
+    pub bootstrap_profile: bool,
     /// 该 session 的归类。
     pub mode: LaunchMode,
     /// 是否应写注册表（纯信息命令或无法确定 session 名时为 false）。
@@ -726,8 +807,10 @@ pub struct PlanInput<'a> {
     pub env_session: Option<&'a str>,
     /// 由调用方按 `--session-scope` / `ABX_SESSION_SCOPE` 自动推导的 session id（优先级低于显式 `--session` / 环境变量）。
     pub auto_session: Option<&'a str>,
-    /// 生效的 storageState 路径（用于 `--state`）。
+    /// 生效的 storageState 路径（用于 `--state` 或 profile bootstrap）。
     pub state_path: &'a str,
+    /// `--profile node:<uid>` 对应的本地托管 profile 路径。
+    pub profile_path: Option<&'a str>,
     /// 裸 `--remote` 使用的默认端口（配置 `remote.port` / `ABX_REMOTE_PORT` / 9222）。
     pub remote_port: u16,
 }
@@ -741,6 +824,8 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
             argv: pass.clone(),
             refresh_state: false,
             inject_state: false,
+            profile_path: None,
+            bootstrap_profile: false,
             mode: LaunchMode::Managed,
             register: false,
             info_only: true,
@@ -758,18 +843,18 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
     let build =
         |mut argv: Vec<String>, refresh_state: bool, inject_state: bool, mode: LaunchMode| {
             if let Some(auto) = auto_session {
-                let insert_at =
-                    if argv.first().map(String::as_str) == Some(FLAG_STATE) && argv.len() >= 2 {
-                        2
-                    } else {
-                        0
-                    };
+                let starts_with_value_flag =
+                    matches!(argv.first().map(String::as_str), Some(FLAG_STATE | FLAG_PROFILE))
+                        && argv.len() >= 2;
+                let insert_at = if starts_with_value_flag { 2 } else { 0 };
                 argv.splice(insert_at..insert_at, [FLAG_SESSION.to_string(), auto.to_string()]);
             }
             Plan {
                 argv,
                 refresh_state,
                 inject_state,
+                profile_path: None,
+                bootstrap_profile: false,
                 mode,
                 register,
                 info_only: false,
@@ -803,16 +888,97 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
     if input.env_state_set || has_flag(pass, FLAG_STATE) {
         return build(pass.clone(), false, false, LaunchMode::Disabled);
     }
-    // 4) 未显式指定 --profile node:<source-uid>：不读取/刷新/注入远端 Cookie
-    if input.args.cookie_source.is_none() {
+    // 4) 未显式指定 --state node / --profile node：不读取/刷新/注入远端 Cookie
+    if !input.args.has_node_selector() {
         return build(pass.clone(), false, false, LaunchMode::Disabled);
     }
-    // 5) 显式节点 profile：刷新 state 并在最前面插入 --state <path>
-    let mut argv = Vec::with_capacity(pass.len() + 2);
-    argv.push(FLAG_STATE.to_string());
-    argv.push(input.state_path.to_string());
-    argv.extend(pass.iter().cloned());
-    build(argv, true, true, LaunchMode::Managed)
+    // 5) --state node:<uid>：刷新 state 并在最前面插入 --state <path>
+    if input.args.state_node.is_some() {
+        let mut argv = Vec::with_capacity(pass.len() + 2);
+        argv.push(FLAG_STATE.to_string());
+        argv.push(input.state_path.to_string());
+        argv.extend(pass.iter().cloned());
+        return build(argv, true, true, LaunchMode::Managed);
+    }
+    // 6) --profile node:<uid>：插入托管 profile 路径，新建 session 前用 state load bootstrap
+    if let Some(profile_path) = input.profile_path {
+        let mut argv = Vec::with_capacity(pass.len() + 2);
+        argv.push(FLAG_PROFILE.to_string());
+        argv.push(profile_path.to_string());
+        argv.extend(pass.iter().cloned());
+        let mut plan = build(argv, true, false, LaunchMode::Managed);
+        plan.profile_path = Some(profile_path.to_string());
+        plan.bootstrap_profile = true;
+        return plan;
+    }
+    build(pass.clone(), false, false, LaunchMode::Disabled)
+}
+
+/// 不消费取值、但会影响 agent-browser 会话/启动配置的全局布尔选项。
+const BOOLEAN_GLOBAL_FLAGS: &[&str] = &[
+    "--headed",
+    "--webgpu",
+    "--no-webmcp",
+    "--no-auto-connect",
+    "--ignore-https-errors",
+    "--no-ca-cert",
+    "--use-system-ca",
+    "--allow-file-access",
+    "--pin-tab",
+    "--no-pin-tab",
+    "--content-boundaries",
+    "--observe",
+    "--confirm-interactive",
+    "--no-auto-dialog",
+    "--relaunch",
+    "--json",
+    "--debug",
+    "--verbose",
+    "-v",
+    "--quiet",
+    "-q",
+];
+
+/// 由 profile 模式的实际 argv 构造 `state load` 预启动 argv：
+/// 保留命令前后出现的全部全局选项（保证 session/launch 配置与用户命令一致），
+/// 把子命令及命令专属参数替换为 `state load <state_path>`。
+///
+/// agent-browser 允许全局选项出现在子命令之后（如 `open <url> --headed`），
+/// 因此这里扫描 `--` 之前的整段参数，只收集已知的全局选项及其取值/布尔开关；
+/// 命令专属选项和位置参数不会进入预启动命令。
+#[must_use]
+pub fn build_profile_bootstrap_argv(argv: &[String], state_path: &str) -> Vec<String> {
+    let mut options = Vec::new();
+    let mut iter = before_double_dash(argv).peekable();
+    while let Some(arg) = iter.next() {
+        let text = arg.as_str();
+        if text == "--" {
+            break;
+        }
+        if !text.starts_with('-') {
+            continue;
+        }
+        if VALUE_TAKING_GLOBAL_FLAGS.contains(&text) {
+            options.push(arg.clone());
+            if let Some(value) = iter.next() {
+                options.push(value.clone());
+            }
+            continue;
+        }
+        if let Some((name, _)) = text.split_once('=')
+            && VALUE_TAKING_GLOBAL_FLAGS.contains(&name)
+        {
+            options.push(arg.clone());
+            continue;
+        }
+        if BOOLEAN_GLOBAL_FLAGS.contains(&text) {
+            options.push(arg.clone());
+        }
+    }
+    options.push("state".to_string());
+    options.push("load".to_string());
+    options.push(state_path.to_string());
+    options
 }
 
 /// 去掉 `build_plan` 在最前面插入的 `--state <path>`（已运行 session 的后续命令不应重复注入）。
@@ -849,6 +1015,7 @@ mod tests {
             env_session: None,
             auto_session: None,
             state_path,
+            profile_path: None,
             remote_port: 9222,
         }
     }
@@ -874,7 +1041,45 @@ mod tests {
     }
 
     #[test]
-    fn explicit_profile_node_injects_state_first_and_registers_managed() {
+    fn explicit_state_node_injects_state_first_and_registers_managed() {
+        let parsed = parse_args(&args(&[
+            "--state",
+            "node:mac-2",
+            "--session",
+            "s1",
+            "open",
+            "https://example.com",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.state_node.as_deref(), Some("mac-2"));
+        assert!(parsed.profile_node.is_none());
+        assert_eq!(parsed.pass, args(&["--session", "s1", "open", "https://example.com"]));
+        let plan = build_plan(&input(&parsed, "/tmp/state.json"));
+        assert_eq!(
+            plan.argv,
+            args(&["--state", "/tmp/state.json", "--session", "s1", "open", "https://example.com"])
+        );
+        assert!(plan.refresh_state);
+        assert!(plan.inject_state);
+        assert!(plan.profile_path.is_none());
+        assert!(!plan.bootstrap_profile);
+        assert_eq!(plan.mode, LaunchMode::Managed);
+        assert!(plan.register);
+        assert!(!plan.info_only);
+        assert_eq!(plan.session.as_deref(), Some("s1"));
+        assert_eq!(LaunchMode::Managed.registry_entry(), (SessionKind::Managed, true));
+
+        let parsed =
+            parse_args(&args(&["--state=node:mac-2", "open", "https://example.com"])).unwrap();
+        let plan = build_plan(&input(&parsed, "/s.json"));
+        assert_eq!(plan.argv, args(&["--state", "/s.json", "open", "https://example.com"]));
+        assert!(plan.inject_state);
+        assert!(!plan.register);
+        assert!(plan.session.is_none());
+    }
+
+    #[test]
+    fn explicit_profile_node_uses_managed_profile_and_bootstrap() {
         let parsed = parse_args(&args(&[
             "--profile",
             "node:mac-2",
@@ -884,34 +1089,118 @@ mod tests {
             "https://example.com",
         ]))
         .unwrap();
-        assert_eq!(parsed.cookie_source, Some(CookieSource::Node("mac-2".into())));
+        assert_eq!(parsed.profile_node.as_deref(), Some("mac-2"));
+        assert!(parsed.state_node.is_none());
         assert_eq!(parsed.pass, args(&["--session", "s1", "open", "https://example.com"]));
-        let plan = build_plan(&input(&parsed, "/tmp/state.json"));
+        let mut inp = input(&parsed, "/tmp/state.json");
+        inp.profile_path = Some("/data/profiles/node/mac-2");
+        let plan = build_plan(&inp);
         assert_eq!(
             plan.argv,
-            args(&["--state", "/tmp/state.json", "--session", "s1", "open", "https://example.com"])
+            args(&[
+                "--profile",
+                "/data/profiles/node/mac-2",
+                "--session",
+                "s1",
+                "open",
+                "https://example.com"
+            ])
         );
         assert!(plan.refresh_state);
-        assert!(plan.inject_state);
+        assert!(!plan.inject_state);
+        assert_eq!(plan.profile_path.as_deref(), Some("/data/profiles/node/mac-2"));
+        assert!(plan.bootstrap_profile);
         assert_eq!(plan.mode, LaunchMode::Managed);
         assert!(plan.register);
-        assert!(!plan.info_only);
         assert_eq!(plan.session.as_deref(), Some("s1"));
-        assert_eq!(LaunchMode::Managed.registry_entry(), (SessionKind::Managed, true));
 
         let parsed =
             parse_args(&args(&["--profile=node:mac-2", "open", "https://example.com"])).unwrap();
-        let plan = build_plan(&input(&parsed, "/s.json"));
-        assert_eq!(plan.argv, args(&["--state", "/s.json", "open", "https://example.com"]));
-        assert!(plan.inject_state);
+        let mut inp = input(&parsed, "/s.json");
+        inp.profile_path = Some("/data/profiles/node/mac-2");
+        let plan = build_plan(&inp);
+        assert_eq!(
+            plan.argv,
+            args(&["--profile", "/data/profiles/node/mac-2", "open", "https://example.com"])
+        );
+        assert!(!plan.inject_state);
+        assert!(plan.bootstrap_profile);
         assert!(!plan.register);
         assert!(plan.session.is_none());
     }
 
     #[test]
+    fn profile_bootstrap_argv_reuses_global_flags_and_replaces_command() {
+        let argv = args(&[
+            "--profile",
+            "/data/profiles/node/mac-2",
+            "--session",
+            "s1",
+            "--headed",
+            "open",
+            "https://example.com",
+        ]);
+        assert_eq!(
+            build_profile_bootstrap_argv(&argv, "/tmp/states/mac-2.json"),
+            args(&[
+                "--profile",
+                "/data/profiles/node/mac-2",
+                "--session",
+                "s1",
+                "--headed",
+                "state",
+                "load",
+                "/tmp/states/mac-2.json"
+            ])
+        );
+        let with_equals =
+            args(&["--session=s1", "--proxy=http://127.0.0.1:8080", "snapshot", "--json"]);
+        assert_eq!(
+            build_profile_bootstrap_argv(&with_equals, "/tmp/s.json"),
+            args(&[
+                "--session=s1",
+                "--proxy=http://127.0.0.1:8080",
+                "--json",
+                "state",
+                "load",
+                "/tmp/s.json"
+            ])
+        );
+
+        // 全局选项允许出现在子命令之后：必须同样带入 bootstrap，否则会以不同
+        // launch 配置预启动 session。命令专属选项与位置参数不应混入。
+        let trailing = args(&[
+            "--profile",
+            "/p",
+            "--session=s1",
+            "open",
+            "https://x",
+            "--headed",
+            "--user-agent",
+            "UA/1",
+            "--full",
+            "extra",
+        ]);
+        assert_eq!(
+            build_profile_bootstrap_argv(&trailing, "/state.json"),
+            args(&[
+                "--profile",
+                "/p",
+                "--session=s1",
+                "--headed",
+                "--user-agent",
+                "UA/1",
+                "state",
+                "load",
+                "/state.json"
+            ])
+        );
+    }
+
+    #[test]
     fn session_scope_auto_session_is_injected_but_explicit_session_wins() {
         let parsed = parse_args(&args(&[
-            "--profile",
+            "--state",
             "node:mac-2",
             "--session-scope",
             "worktree",
@@ -934,7 +1223,7 @@ mod tests {
         assert_eq!(plan.session.as_deref(), Some("abw-worktree-abc123"));
 
         let parsed = parse_args(&args(&[
-            "--profile",
+            "--state",
             "node:mac-2",
             "--session-scope=worktree",
             "--session",
@@ -950,7 +1239,7 @@ mod tests {
         assert_eq!(plan.session.as_deref(), Some("explicit"));
 
         let parsed =
-            parse_args(&args(&["--profile", "node:mac-2", "--session-scope", "cwd", "open"]))
+            parse_args(&args(&["--state", "node:mac-2", "--session-scope", "cwd", "open"]))
                 .unwrap();
         assert_eq!(parsed.session_scope, Some(SessionScope::Cwd));
         let mut inp = input(&parsed, "/s.json");
@@ -1063,7 +1352,7 @@ mod tests {
     #[test]
     fn session_scope_does_not_duplicate_dangling_session_flag() {
         let parsed = parse_args(&args(&[
-            "--profile",
+            "--state",
             "node:mac-2",
             "--session-scope",
             "worktree",
@@ -1081,7 +1370,7 @@ mod tests {
         assert!(!plan.register);
 
         let parsed = parse_args(&args(&[
-            "--profile",
+            "--state",
             "node:mac-2",
             "--session-scope",
             "worktree",
@@ -1374,26 +1663,39 @@ mod tests {
     }
 
     #[test]
-    fn profile_node_namespace_is_consumed_and_native_profile_is_passthrough() {
+    fn node_namespace_is_consumed_and_native_options_are_passthrough() {
         let parsed =
             parse_args(&args(&["--profile", "node:mac-2", "--session", "s", "open"])).unwrap();
-        assert_eq!(parsed.cookie_source, Some(CookieSource::Node("mac-2".into())));
+        assert_eq!(parsed.profile_node.as_deref(), Some("mac-2"));
+        assert!(parsed.state_node.is_none());
         assert_eq!(parsed.pass, args(&["--session", "s", "open"]));
         let parsed = parse_args(&args(&["--profile=node:mac-3", "open"])).unwrap();
-        assert_eq!(parsed.cookie_source, Some(CookieSource::Node("mac-3".into())));
+        assert_eq!(parsed.profile_node.as_deref(), Some("mac-3"));
         assert_eq!(parsed.pass, args(&["open"]));
         let parsed = parse_args(&args(&["--profile", "node:open", "https://x"])).unwrap();
-        assert_eq!(parsed.cookie_source, Some(CookieSource::Node("open".into())));
+        assert_eq!(parsed.profile_node.as_deref(), Some("open"));
         assert_eq!(parsed.pass, args(&["https://x"]));
 
-        // 原生 agent-browser profile 取值原样透传（含等号写法）。
+        let parsed =
+            parse_args(&args(&["--state", "node:mac-2", "--session", "s", "open"])).unwrap();
+        assert_eq!(parsed.state_node.as_deref(), Some("mac-2"));
+        assert!(parsed.profile_node.is_none());
+        assert_eq!(parsed.pass, args(&["--session", "s", "open"]));
+        let parsed = parse_args(&args(&["--state=node:mac-3", "open"])).unwrap();
+        assert_eq!(parsed.state_node.as_deref(), Some("mac-3"));
+        assert_eq!(parsed.pass, args(&["open"]));
+
+        // 原生 agent-browser profile/state 取值原样透传（含等号写法）。
         for raw in [
             vec!["--profile", "Default", "--session", "s", "open"],
             vec!["--profile=Default", "open"],
             vec!["--profile", "/tmp/Chrome Profile", "open"],
+            vec!["--state", "/tmp/custom-state.json", "open"],
+            vec!["--state=/tmp/custom-state.json", "open"],
         ] {
             let parsed = parse_args(&args(&raw)).unwrap();
-            assert!(parsed.cookie_source.is_none(), "{raw:?}");
+            assert!(parsed.profile_node.is_none(), "{raw:?}");
+            assert!(parsed.state_node.is_none(), "{raw:?}");
             assert_eq!(parsed.pass, args(&raw), "{raw:?}");
         }
         assert_eq!(
@@ -1405,30 +1707,36 @@ mod tests {
             "--profile=node:../evil",
             "--profile=node:default",
             "--profile=node:",
-            "--profile=node:",
             "--profile=node:@local",
             "--profile=node:@other",
             "--profile=node:-h",
             "--profile=node:a b",
+            "--state=node:../evil",
+            "--state=node:default",
+            "--state=node:",
+            "--state=node:@local",
+            "--state=node:-h",
+            "--state=node:a b",
         ] {
             assert!(parse_args(&args(&[bad, "open"])).is_err(), "应拒绝 {bad}");
         }
         for raw in ["node:../evil", "node:default", "node:", "node:@local", "node:a b"] {
-            let err = CookieSource::parse(raw).unwrap_err().to_string();
+            let err = NodeNamespace::parse_uid(raw).unwrap_err().to_string();
+            assert!(err.contains("--state node:<source-uid>"), "{raw}: {err}");
             assert!(err.contains("--profile node:<source-uid>"), "{raw}: {err}");
         }
-        assert_eq!(
-            CookieSource::parse(" node:mac-2 ").unwrap(),
-            CookieSource::Node("mac-2".into())
-        );
-        // 旧选项明确报错并提示迁移到节点命名空间
+        assert_eq!(NodeNamespace::parse_uid(" node:mac-2 ").unwrap(), "mac-2");
+        // 旧选项明确报错并提示迁移
         for raw in ["--cookie-source", "--cookie-source=mac-2"] {
             assert_eq!(parse_args(&args(&[raw, "open"])), Err(WrapperError::RemovedCookieSource));
         }
         // `--` 之后原样透传，不消费 node: 命名空间
         let parsed = parse_args(&args(&["--", "--profile", "node:mac-2", "open"])).unwrap();
-        assert!(parsed.cookie_source.is_none());
+        assert!(parsed.profile_node.is_none());
         assert_eq!(parsed.pass, args(&["--", "--profile", "node:mac-2", "open"]));
+        let parsed = parse_args(&args(&["--", "--state", "node:mac-2", "open"])).unwrap();
+        assert!(parsed.state_node.is_none());
+        assert_eq!(parsed.pass, args(&["--", "--state", "node:mac-2", "open"]));
     }
 
     #[test]
@@ -1437,14 +1745,26 @@ mod tests {
             vec!["--profile", "node:mac-2", "--profile", "Default", "open"],
             vec!["--profile=node:mac-2", "--profile=Default", "open"],
             vec!["--profile", "Default", "--profile", "node:mac-2", "open"],
+            vec!["--state", "node:mac-2", "--profile", "Default", "open"],
         ] {
             let err = parse_args(&args(&raw)).unwrap_err().to_string();
             assert!(err.contains("不能与原生 --profile"), "{raw:?}: {err}");
         }
+        for raw in [
+            vec!["--state", "node:mac-2", "--state", "/tmp/state.json", "open"],
+            vec!["--profile=node:mac-2", "--state=/tmp/state.json", "open"],
+            vec!["--state", "node:mac-2", "--profile", "node:mac-3", "open"],
+        ] {
+            let err = parse_args(&args(&raw)).unwrap_err().to_string();
+            assert!(
+                err.contains("不能与显式原生 --state") || err.contains("不能同时使用"),
+                "{raw:?}: {err}"
+            );
+        }
         // `--` 之后的原生 --profile 不作数
         let parsed =
             parse_args(&args(&["--profile", "node:mac-2", "--", "--profile", "Default"])).unwrap();
-        assert_eq!(parsed.cookie_source, Some(CookieSource::Node("mac-2".into())));
+        assert_eq!(parsed.profile_node.as_deref(), Some("mac-2"));
         assert_eq!(parsed.pass, args(&["--", "--profile", "Default"]));
     }
 

@@ -164,6 +164,31 @@ impl AgentBrowser {
         Ok(String::from_utf8_lossy(&stdout).into_owned())
     }
 
+    /// 执行子进程但不向 stdout 输出任何内容（用于 profile bootstrap，避免污染用户命令输出）。
+    ///
+    /// # Errors
+    ///
+    /// 进程无法启动或退出码非 0 时返回错误（附 stderr 摘要）。
+    pub fn run_quiet(&self, args: &[String]) -> Result<()> {
+        let output = Command::new(&self.path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .with_context(|| format!("执行 agent-browser 失败: {}", self.path.display()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow!(
+                "agent-browser {} 退出码 {:?}: {}",
+                args.join(" "),
+                output.status.code(),
+                truncate(stderr.trim(), 300)
+            ));
+        }
+        Ok(())
+    }
+
     /// 取 `agent-browser --version` 输出（用于 doctor）。
     ///
     /// # Errors

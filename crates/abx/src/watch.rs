@@ -9,7 +9,8 @@ use crate::agent_browser::SessionQuerier;
 use crate::cdp::CookieInjector;
 use crate::config::LoadedConfig;
 use crate::inject::{
-    ErrorEntry, InjectReport, ManagedInjectOpts, inject_managed_sessions, read_state_cookies,
+    ErrorEntry, InjectReport, ManagedInjectAllOpts, ManagedInjectOpts, inject_managed_sessions,
+    inject_managed_sessions_all, load_all_source_cookies, read_state_cookies,
 };
 use crate::registry::RegistryStore;
 use crate::sync::{sync, unix_now};
@@ -34,21 +35,63 @@ pub struct TickReport {
     pub report: InjectReport,
 }
 
-/// 执行一轮：刷新 state（按 mtime）→ 读注册表 → 取活跃 session → 只注入活跃 managed。
+/// 执行一轮：刷新默认/各个 source 的 state → 读注册表 → 取活跃 session → 按 source 精确注入。
 ///
 /// # Errors
 ///
-/// 同步 state 失败或读取注册表失败时返回错误；单 session 失败只记入 `report.errors`。
+/// 读取注册表或列出 session 失败时返回错误；单个 source 或 session 失败只记入 `report.errors`。
 pub async fn tick(
     loaded: &LoadedConfig,
     dry_run: bool,
     querier: &dyn SessionQuerier,
     injector: &dyn CookieInjector,
 ) -> Result<TickReport> {
-    tick_for_source(loaded, None, dry_run, querier, injector).await
+    tick_all(loaded, dry_run, querier, injector).await
 }
 
-/// 带 source 选择的一轮 tick（`source=None` 使用默认 source）。
+async fn tick_all(
+    loaded: &LoadedConfig,
+    dry_run: bool,
+    querier: &dyn SessionQuerier,
+    injector: &dyn CookieInjector,
+) -> Result<TickReport> {
+    let loaded_sources = load_all_source_cookies(loaded, false)?;
+    let mut tick_report = TickReport {
+        dry_run,
+        state_rebuilt: loaded_sources.rebuilt,
+        would_inject: Vec::new(),
+        pruned: Vec::new(),
+        report: InjectReport::default(),
+    };
+    tick_report.report.errors.extend(loaded_sources.errors.iter().cloned());
+    let store = RegistryStore::new(loaded.paths.registry_path());
+    let mut registry = store.load()?;
+    let active = match querier.list_sessions() {
+        Ok(active) => active,
+        Err(err) => {
+            tick_report.report.errors.push(ErrorEntry {
+                target: "agent-browser".to_string(),
+                error: format!("{err:#}"),
+            });
+            return Ok(tick_report);
+        }
+    };
+    let opts = ManagedInjectAllOpts {
+        active_sessions: &active,
+        groups: &loaded_sources.groups,
+        known_sources: &loaded_sources.known_sources,
+        querier,
+        injector,
+        dry_run,
+    };
+    let result = inject_managed_sessions_all(&mut registry, &opts, &mut tick_report.report).await;
+    tick_report.would_inject = result.would_inject;
+    tick_report.pruned = result.pruned;
+    persist_and_record(loaded, &store, &active, &mut tick_report, dry_run)?;
+    Ok(tick_report)
+}
+
+/// 带显式 source 选择的一轮 tick；`source=None` 走全部 source。
 ///
 /// # Errors
 ///
@@ -60,8 +103,11 @@ pub async fn tick_for_source(
     querier: &dyn SessionQuerier,
     injector: &dyn CookieInjector,
 ) -> Result<TickReport> {
-    let options = crate::cookie_sync::sync_options_for_source(loaded, source, false)?;
-    let cookie_source = crate::cookie_sync::normalized_source_key(loaded, source)?;
+    let Some(source) = source else {
+        return tick_all(loaded, dry_run, querier, injector).await;
+    };
+    let options = crate::cookie_sync::sync_options_for_source(loaded, Some(source), false)?;
+    let cookie_source = crate::cookie_sync::normalized_source_key(loaded, Some(source))?;
     let sync_outcome = sync(&options)?;
     let mut tick_report = TickReport {
         dry_run,
@@ -103,9 +149,20 @@ pub async fn tick_for_source(
     let result = inject_managed_sessions(&mut registry, &opts, &mut tick_report.report).await;
     tick_report.would_inject = result.would_inject;
     tick_report.pruned = result.pruned;
+    persist_and_record(loaded, &store, &active, &mut tick_report, dry_run)?;
+    Ok(tick_report)
+}
+
+fn persist_and_record(
+    loaded: &LoadedConfig,
+    store: &RegistryStore,
+    active: &[String],
+    tick_report: &mut TickReport,
+    dry_run: bool,
+) -> Result<()> {
     if !dry_run && !tick_report.pruned.is_empty() {
         store.update(|registry| {
-            registry.prune_inactive(&active);
+            registry.prune_inactive(active);
             Ok(())
         })?;
     }
@@ -114,7 +171,7 @@ pub async fn tick_for_source(
         let cookies: usize = tick_report.report.injected.iter().map(|e| e.cookies).sum();
         let _ = crate::status::write_watch_state(&loaded.paths.cache_dir, sessions, cookies);
     }
-    Ok(tick_report)
+    Ok(())
 }
 
 /// 常驻循环：首轮无条件 tick；之后仅在 sidecar mtime 变化时 tick。
@@ -133,13 +190,32 @@ pub async fn run(
 ) -> Result<()> {
     let interval = Duration::from_millis(interval_ms.max(MIN_INTERVAL_MS));
     let mut first = true;
-    let mut last_mtime: Option<Option<SystemTime>> = None;
+    let mut last_mtimes: Option<Vec<(std::path::PathBuf, Option<SystemTime>)>> = None;
     loop {
-        let sidecar_db = crate::cookie_sync::resolve_sidecar_path(loaded, source)?;
-        let current_mtime = std::fs::metadata(&sidecar_db).and_then(|m| m.modified()).ok();
-        if first || last_mtime != Some(current_mtime) {
+        let mut watched: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(source) = source {
+            watched.push(crate::cookie_sync::resolve_sidecar_path(loaded, Some(source))?);
+        } else {
+            watched.push(crate::cookie_sync::resolve_sidecar_path(loaded, None)?);
+            for status in
+                crate::cookie_sync::collect_source_statuses(loaded, &crate::system::RealSystem)
+            {
+                watched
+                    .push(crate::cookie_sync::source_sidecar_path(&loaded.paths.home, &status.id));
+            }
+        }
+        watched.sort();
+        watched.dedup();
+        let current_mtimes: Vec<(std::path::PathBuf, Option<SystemTime>)> = watched
+            .into_iter()
+            .map(|path| {
+                let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                (path, mtime)
+            })
+            .collect();
+        if first || last_mtimes.as_deref() != Some(current_mtimes.as_slice()) {
             first = false;
-            last_mtime = Some(current_mtime);
+            last_mtimes = Some(current_mtimes);
             match tick_for_source(loaded, source, dry_run, querier, injector).await {
                 Ok(report) => emit_report(&report, json),
                 Err(err) => emit_error(&err, json),
@@ -428,24 +504,14 @@ mod tests {
         querier.urls.insert("s3".to_string(), "ws://s3".to_string());
         querier.urls.insert("mac-session".to_string(), "ws://mac-session".to_string());
 
-        // 默认 watcher 只注入默认 source 的 session，跳过 mac-2 的 session。
+        // 默认 watcher 监听所有 source：默认/旧 session 与各显式 uid session 都按所属分组注入。
         let injector = FakeInjector::default();
         let report = tick(&loaded, false, &querier, &injector).await.unwrap();
-        let sessions: Vec<&str> =
+        let mut sessions: Vec<&str> =
             report.report.injected.iter().filter_map(|e| e.session.as_deref()).collect();
-        assert_eq!(sessions, vec!["s1", "s2"]);
-        assert!(
-            report
-                .report
-                .skipped
-                .iter()
-                .any(|s| s.session == "mac-session" && s.reason == "other-source"),
-            "{:?}",
-            report.report.skipped
-        );
-        assert!(
-            report.report.skipped.iter().any(|s| s.session == "s3" && s.reason == "other-source")
-        );
+        sessions.sort_unstable();
+        assert_eq!(sessions, vec!["mac-session", "s1", "s2", "s3"]);
+        assert!(report.report.skipped.iter().all(|s| s.reason != "other-source"));
 
         // --source mac-2 的 watcher 只注入归属 mac-2 的 session。
         let injector = FakeInjector::default();
@@ -456,6 +522,43 @@ mod tests {
         assert_eq!(sessions, vec!["mac-session", "s3"]);
         assert!(
             report.report.skipped.iter().any(|s| s.session == "s1" && s.reason == "other-source")
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_source_sessions_are_not_affected_by_default_source_pointer_change() {
+        let (_dir, mut loaded, store) = setup();
+        let home = loaded.paths.home.clone();
+        // 默认 source 是 mac-1；mac-2 单独存在。
+        create_sidecar(&crate::cookie_sync::source_sidecar_path(&home, "mac-1"));
+        create_sidecar(&crate::cookie_sync::source_sidecar_path(&home, "mac-2"));
+        crate::cookie_sync::set_default_source_if_absent(&home, "mac-1").unwrap();
+        loaded.rules = DomainRules::default();
+        let mut registry = store.load().unwrap();
+        // legacy 未指定 source 的 session 归属 None；显式 mac-1 必须保留稳定 uid。
+        registry.set_with_source("mac-session", SessionKind::Managed, true, Some("mac-1"), 1);
+        store.save(&registry).unwrap();
+
+        let mut querier = make_querier();
+        querier.active.push("mac-session".into());
+        querier.urls.insert("mac-session".to_string(), "ws://mac-session".to_string());
+
+        let injector = FakeInjector::default();
+        tick(&loaded, false, &querier, &injector).await.unwrap();
+        let calls = injector.calls.lock().unwrap().clone();
+        assert_eq!(calls.iter().find(|(t, _)| t == "ws://mac-session").unwrap().1, 2);
+
+        // 改变默认 source 指针后，显式 mac-1 session 仍只拿 mac-1 的 state。
+        std::fs::write(crate::cookie_sync::default_source_path(&home), "mac-2\n").unwrap();
+        let injector = FakeInjector::default();
+        tick(&loaded, false, &querier, &injector).await.unwrap();
+        let calls = injector.calls.lock().unwrap().clone();
+        assert_eq!(calls.iter().find(|(t, _)| t == "ws://mac-session").unwrap().1, 2);
+        // mac-1 的 state 路径始终是稳定 uid 路径，而不是默认 state.json。
+        assert!(home.join(".cache/abx/states/mac-1.json").exists());
+        assert_eq!(
+            crate::cookie_sync::resolve_state_path(&loaded, Some("mac-1")).unwrap(),
+            home.join(".cache/abx/states/mac-1.json")
         );
     }
 

@@ -212,7 +212,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 
 **M3.1 参数解析与目标解析**
 
-- `abw [--profile node:<source-uid>] [--no-cookie-sync] [--strict-cookie-sync] [--session-scope <worktree|cwd|git-root|off>] [--remote [port|host:port]] <agent-browser 参数...>`，`--` 强制后续透传；省略节点 profile 不注入远端 Cookie，原生 `--profile <name|path>` 透传。
+- `abw [--state node:<source-uid> | --profile node:<source-uid>] [--no-cookie-sync] [--strict-cookie-sync] [--session-scope <worktree|cwd|git-root|off>] [--remote [port|host:port]] <agent-browser 参数...>`，`--` 强制后续透传；`--state node:<uid>` 注入一次性远端快照，`--profile node:<uid>` 使用自动创建并随快照更新的托管 profile，省略节点选择器不注入远端 Cookie；原生 `--profile <name|path>` 透传。
 - 真实 `agent-browser` 解析顺序：`ABX_AGENT_BROWSER` → 配置 `agent_browser_path` → PATH 中 `agent-browser` → 报错（退出码 127，提示 `npm i -g agent-browser` 或设置 `ABX_AGENT_BROWSER`），并且必须跳过自己的 shim（若解析到的路径指向 abw 自身）。
 - 纯逻辑放 `abx-core::wrapper`（解析/参数拼装），单测覆盖所有参数组合。
 
@@ -220,7 +220,9 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 
 | 条件 | 行为 |
 | --- | --- |
-| 默认 | 先刷新 state（`ensure_state_fresh`，失败只告警不阻断，除非 `--strict-cookie-sync`）；在最前面插入 `--state <statePath>` |
+| 默认（未指定 `--state/--profile node:<uid>`） | 不刷新 state、不注入 Cookie、不创建 profile；session 记为 disabled（`--no-cookie-sync` 同） |
+| `--state node:<source-uid>` | 刷新对应 source 快照并在最前面注入 `--state <cache>/states/<uid>.json`；无快照退出 1，刷新失败默认告警并剥离 `--state` 继续、strict 退出 1 |
+| `--profile node:<source-uid>` | 自动创建 `<data_dir>/profiles/node/<uid>`（0700），替换为 `--profile <绝对路径>`；启动前静默 `state load` bootstrap 最新快照，运行中由 watcher 增量注入；活跃 session 复用/占用校验，失败按 strict 策略处理 |
 | `--no-cookie-sync` 或 `ABX_NO_COOKIE_SYNC=1` | 不刷新 state、不注入 `--state`；记录该 session 为 disabled |
 | 用户已显式传 `--state` / 设置 `AGENT_BROWSER_STATE` | 不覆盖、不刷新 state |
 | 透传参数含 `--cdp <v>` / `--auto-connect` | 跳过 state 注入与刷新；记录为 external |

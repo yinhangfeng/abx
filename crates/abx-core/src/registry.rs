@@ -28,9 +28,12 @@ pub struct SessionEntry {
     pub kind: SessionKind,
     /// 最近一次更新时间（Unix 秒）。
     pub updated_at: u64,
-    /// 使用的非默认 cookie source；`None` 表示默认 source。
+    /// 使用的显式 cookie source uid；`None` 表示未指定 / 旧默认 source。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookie_source: Option<String>,
+    /// 托管节点 profile 归属（`node:<source-uid>`）；仅 `--profile node:<uid>` 启动时记录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// 是否因 `--session-scope` 推导失败而回退到未隔离的默认 session。
     #[serde(default, skip_serializing_if = "is_false")]
     pub session_scope_fallback: bool,
@@ -158,6 +161,32 @@ impl Registry {
         session_scope_fallback: bool,
         now: u64,
     ) {
+        self.set_with_source_profile_meta(
+            name,
+            kind,
+            cookie_sync,
+            cookie_source,
+            None,
+            session_scope_fallback,
+            now,
+        );
+    }
+
+    /// 写入一条完整 session 记录，包含托管 profile 归属。
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "注册表写入参数较多，集中一次构造以避免调用点遗漏字段"
+    )]
+    pub fn set_with_source_profile_meta(
+        &mut self,
+        name: &str,
+        kind: SessionKind,
+        cookie_sync: bool,
+        cookie_source: Option<&str>,
+        profile: Option<&str>,
+        session_scope_fallback: bool,
+        now: u64,
+    ) {
         self.sessions.insert(
             name.to_string(),
             SessionEntry {
@@ -165,6 +194,7 @@ impl Registry {
                 kind,
                 updated_at: now,
                 cookie_source: cookie_source.map(str::to_string),
+                profile: profile.map(str::to_string),
                 session_scope_fallback,
             },
         );
@@ -248,6 +278,20 @@ mod tests {
         registry.set_with_source("worktree-2", SessionKind::Managed, true, Some("mac-2"), 1);
         let json: serde_json::Value = serde_json::from_str(&registry.to_json().unwrap()).unwrap();
         assert_eq!(json["sessions"]["worktree-2"]["cookieSource"], "mac-2");
+        registry.set_with_source_profile_meta(
+            "worktree-3",
+            SessionKind::Managed,
+            true,
+            Some("mac-2"),
+            Some("node:mac-2"),
+            false,
+            1,
+        );
+        let json: serde_json::Value = serde_json::from_str(&registry.to_json().unwrap()).unwrap();
+        assert_eq!(json["sessions"]["worktree-3"]["profile"], "node:mac-2");
+        let parsed = Registry::parse(&registry.to_json().unwrap()).unwrap();
+        assert_eq!(parsed.get("worktree-3").unwrap().profile.as_deref(), Some("node:mac-2"));
+        assert!(parsed.get("worktree-2").unwrap().profile.is_none());
     }
 
     #[test]

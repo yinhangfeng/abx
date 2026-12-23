@@ -196,6 +196,146 @@ pub struct ManagedInjectResult {
     pub would_inject: Vec<String>,
 }
 
+/// 某个 source key 对应的 Cookie 快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceCookieGroup {
+    /// 注册表中的 source key；`None` 仅表示未指定 source 的默认/旧 session。
+    pub cookie_source: Option<String>,
+    /// 该 source 的 state cookie。
+    pub cookies: Vec<StateCookie>,
+}
+
+/// 一次加载全部 source 的结果。
+#[derive(Debug, Clone, Default)]
+pub struct AllSourceCookies {
+    /// 成功读取的 source 分组。
+    pub groups: Vec<SourceCookieGroup>,
+    /// 是否有任一 group 重建了 state。
+    pub rebuilt: bool,
+    /// 单个 source 加载失败的错误（不阻断其他 source）。
+    pub errors: Vec<ErrorEntry>,
+    /// 所有已知 source key（包括加载失败的），用于区分 `source-unavailable` 与 `other-source`。
+    pub known_sources: Vec<Option<String>>,
+}
+
+/// 加载所有 source（默认/旧 `None` 组 + 每个显式 source uid）的 cookie。
+///
+/// # Errors
+///
+/// 只有底层路径解析之外的不可恢复错误才返回；单个 source 失败会记入 `errors`。
+pub fn load_all_source_cookies(loaded: &LoadedConfig, no_sync: bool) -> Result<AllSourceCookies> {
+    let mut out = AllSourceCookies::default();
+    out.known_sources.push(None);
+    let load_group = |source: Option<&str>,
+                      target: String|
+     -> Result<(Option<SourceCookieGroup>, bool, Option<ErrorEntry>)> {
+        let options = crate::cookie_sync::sync_options_for_source(loaded, source, false)?;
+        let rebuilt = if no_sync {
+            false
+        } else {
+            match sync(&options) {
+                Ok(outcome) => outcome.rebuilt,
+                Err(err) => {
+                    return Ok((
+                        None,
+                        false,
+                        Some(ErrorEntry { target, error: format!("{err:#}") }),
+                    ));
+                }
+            }
+        };
+        match read_state_cookies(&options.state_path) {
+            Ok(cookies) => Ok((
+                Some(SourceCookieGroup { cookie_source: source.map(str::to_string), cookies }),
+                rebuilt,
+                None,
+            )),
+            Err(err) => Ok((None, false, Some(ErrorEntry { target, error: format!("{err:#}") }))),
+        }
+    };
+    let (legacy, rebuilt, error) = load_group(None, "state".to_string())?;
+    out.rebuilt |= rebuilt;
+    if let Some(group) = legacy {
+        out.groups.push(group);
+    }
+    if let Some(error) = error {
+        out.errors.push(error);
+    }
+    let statuses = crate::cookie_sync::collect_source_statuses(loaded, &crate::system::RealSystem);
+    for status in statuses {
+        out.known_sources.push(Some(status.id.clone()));
+        let (group, rebuilt, error) = load_group(Some(&status.id), format!("state:{}", status.id))?;
+        out.rebuilt |= rebuilt;
+        if let Some(group) = group {
+            out.groups.push(group);
+        }
+        if let Some(error) = error {
+            out.errors.push(error);
+        }
+    }
+    Ok(out)
+}
+
+/// `inject_managed_sessions_all` 的输入参数。
+pub struct ManagedInjectAllOpts<'a> {
+    /// 当前活跃 session 列表。
+    pub active_sessions: &'a [String],
+    /// 各 source 的 Cookie 分组。
+    pub groups: &'a [SourceCookieGroup],
+    /// 所有已知 source key（含加载失败的）。
+    pub known_sources: &'a [Option<String>],
+    /// 查询 session 的 cdp-url。
+    pub querier: &'a dyn SessionQuerier,
+    /// 实际执行注入的注入器。
+    pub injector: &'a dyn CookieInjector,
+    /// 为 `true` 时只列出将注入的 session，不发 CDP。
+    pub dry_run: bool,
+}
+
+/// 按每条 managed session 记录的 source key 选择对应 Cookie 分组注入。
+pub async fn inject_managed_sessions_all(
+    registry: &mut Registry,
+    opts: &ManagedInjectAllOpts<'_>,
+    report: &mut InjectReport,
+) -> ManagedInjectResult {
+    let pruned = registry.prune_inactive(opts.active_sessions);
+    let names: Vec<String> = registry.entries().map(|(name, _)| name.clone()).collect();
+    let mut result = ManagedInjectResult { pruned, would_inject: Vec::new() };
+    for active in opts.active_sessions {
+        if registry.get(active).is_none() {
+            report
+                .skipped
+                .push(SkippedEntry { session: active.clone(), reason: "unregistered".to_string() });
+        }
+    }
+    for name in names {
+        let Some(entry) = registry.get(&name).cloned() else {
+            continue;
+        };
+        if let Some(reason) = entry.skip_reason() {
+            report.skipped.push(SkippedEntry { session: name, reason: reason.to_string() });
+            continue;
+        }
+        let Some(group) =
+            opts.groups.iter().find(|group| group.cookie_source == entry.cookie_source)
+        else {
+            let reason = if opts.known_sources.contains(&entry.cookie_source) {
+                "source-unavailable"
+            } else {
+                "other-source"
+            };
+            report.skipped.push(SkippedEntry { session: name, reason: reason.to_string() });
+            continue;
+        };
+        if opts.dry_run {
+            result.would_inject.push(name);
+            continue;
+        }
+        inject_session(opts.querier, &name, &group.cookies, opts.injector, report).await;
+    }
+    result
+}
+
 /// 对注册表中所有 managed session 注入一次：清理不活跃项，跳过 disabled / external。
 ///
 /// 调用方负责持久化注册表（仅当 `pruned` 非空且不是 dry-run 时）。
@@ -248,22 +388,35 @@ pub async fn inject_all_managed(
     querier: &dyn SessionQuerier,
     injector: &dyn CookieInjector,
 ) -> Result<InjectReport> {
-    let cookies = load_state_cookies_for_source(loaded, no_sync, source)?;
-    let cookie_source = crate::cookie_sync::normalized_source_key(loaded, source)?;
-    let cookie_source_ref = cookie_source.as_deref();
     let store = RegistryStore::new(loaded.paths.registry_path());
     let mut registry = store.load()?;
     let active = querier.list_sessions().context("列出 agent-browser 活跃 session 失败")?;
     let mut report = InjectReport::default();
-    let opts = ManagedInjectOpts {
-        active_sessions: &active,
-        cookies: &cookies,
-        cookie_source: cookie_source_ref,
-        querier,
-        injector,
-        dry_run,
+    let result = if let Some(source) = source {
+        let cookies = load_state_cookies_for_source(loaded, no_sync, Some(source))?;
+        let cookie_source = crate::cookie_sync::normalized_source_key(loaded, Some(source))?;
+        let opts = ManagedInjectOpts {
+            active_sessions: &active,
+            cookies: &cookies,
+            cookie_source: cookie_source.as_deref(),
+            querier,
+            injector,
+            dry_run,
+        };
+        inject_managed_sessions(&mut registry, &opts, &mut report).await
+    } else {
+        let loaded_sources = load_all_source_cookies(loaded, no_sync)?;
+        report.errors.extend(loaded_sources.errors.iter().cloned());
+        let opts = ManagedInjectAllOpts {
+            active_sessions: &active,
+            groups: &loaded_sources.groups,
+            known_sources: &loaded_sources.known_sources,
+            querier,
+            injector,
+            dry_run,
+        };
+        inject_managed_sessions_all(&mut registry, &opts, &mut report).await
     };
-    let result = inject_managed_sessions(&mut registry, &opts, &mut report).await;
     report.would_inject = result.would_inject;
     if !dry_run && !result.pruned.is_empty() {
         store.update(|registry| {
