@@ -380,11 +380,26 @@ pub fn migrate_default_source(
 /// 列出 sink 已收到快照的 source（按名字排序）。
 #[must_use]
 pub fn list_sources(home: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(sources_dir(home)) else {
-        return out;
+    try_list_sources(home).unwrap_or_default()
+}
+
+/// 与 [`list_sources`] 相同，但把目录读取错误暴露给调用方（`abw cookie-sources` 需要区分
+/// “还没有 source”和“读不到 source 目录”）。
+///
+/// # Errors
+///
+/// source 目录存在但无法读取时返回错误。
+pub fn try_list_sources(home: &Path) -> Result<Vec<String>, String> {
+    let dir = sources_dir(home);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("读取 cookie source 目录 {} 失败: {err}", dir.display())),
     };
-    for entry in entries.flatten() {
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| format!("读取 cookie source 目录 {} 失败: {err}", dir.display()))?;
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -399,7 +414,7 @@ pub fn list_sources(home: &Path) -> Vec<String> {
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 /// 读取默认 source；用于 `abx sync`/`watch`/`status`。
@@ -615,9 +630,21 @@ pub struct CookieSourceStatus {
 /// 列出所有 source（默认 source 排在最前）。
 #[must_use]
 pub fn collect_source_statuses(loaded: &LoadedConfig, sys: &dyn System) -> Vec<CookieSourceStatus> {
+    try_collect_source_statuses(loaded, sys).unwrap_or_default()
+}
+
+/// 与 [`collect_source_statuses`] 相同，但把 source 目录读取错误暴露给调用方。
+///
+/// # Errors
+///
+/// source 目录存在但无法读取时返回错误。
+pub fn try_collect_source_statuses(
+    loaded: &LoadedConfig,
+    sys: &dyn System,
+) -> Result<Vec<CookieSourceStatus>, String> {
     let home = &loaded.paths.home;
     let default = default_source(loaded);
-    let mut ids = list_sources(home);
+    let mut ids = try_list_sources(home)?;
     if let Some(default_id) = &default
         && !ids.contains(default_id)
     {
@@ -628,7 +655,8 @@ pub fn collect_source_statuses(loaded: &LoadedConfig, sys: &dyn System) -> Vec<C
         let b_def = default.as_deref() == Some(b.as_str());
         b_def.cmp(&a_def).then_with(|| a.cmp(b))
     });
-    ids.into_iter()
+    Ok(ids
+        .into_iter()
         .map(|id| {
             let sidecar = source_sidecar_path(home, &id);
             CookieSourceStatus {
@@ -638,7 +666,7 @@ pub fn collect_source_statuses(loaded: &LoadedConfig, sys: &dyn System) -> Vec<C
                 id,
             }
         })
-        .collect()
+        .collect())
 }
 
 fn restrict_dir(dir: &Path) {

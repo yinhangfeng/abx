@@ -792,11 +792,12 @@ pub struct Plan {
     pub bootstrap_profile: bool,
     /// 该 session 的归类。
     pub mode: LaunchMode,
-    /// 是否应写注册表（纯信息命令或无法确定 session 名时为 false）。
-    pub register: bool,
     /// 是否为纯信息命令（`--help` / `--version` 等）。
     pub info_only: bool,
-    /// 解析出的 session 名。
+    /// 解析出的 session 名（显式 `--session` / `AGENT_BROWSER_SESSION` / 自动推导）。
+    ///
+    /// 仅作诊断与测试用途：注册表写入由 `abw` 依据 Cookie 意图与“实际挂载 session”
+    /// （缺省为 `default`）决定，不读取本字段。
     pub session: Option<String>,
 }
 
@@ -805,8 +806,8 @@ pub struct Plan {
 pub struct PlanInput<'a> {
     /// 解析后的 abw 参数。
     pub args: &'a WrapperArgs,
-    /// `ABX_NO_COOKIE_SYNC` 是否为真值。
-    pub env_no_cookie_sync: bool,
+    /// 本次是否禁用 Cookie 注入（`--no-cookie-sync`，或调用方判定为未选择来源）。
+    pub disable_cookie_sync: bool,
     /// `AGENT_BROWSER_STATE` 是否已设置为非空值。
     pub env_state_set: bool,
     /// `AGENT_BROWSER_SESSION` 的值。
@@ -833,7 +834,6 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
             profile_path: None,
             bootstrap_profile: false,
             mode: LaunchMode::Managed,
-            register: false,
             info_only: true,
             session: None,
         };
@@ -845,7 +845,6 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
         None
     };
     let session = explicit_session.or_else(|| auto_session.map(str::to_string));
-    let register = session.is_some();
     let build =
         |mut argv: Vec<String>, refresh_state: bool, inject_state: bool, mode: LaunchMode| {
             if let Some(auto) = auto_session {
@@ -862,16 +861,13 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
                 profile_path: None,
                 bootstrap_profile: false,
                 mode,
-                register,
                 info_only: false,
                 session: session.clone(),
             }
         };
     // 0) close：控制命令，不注入 state、不刷新 Cookie、不写注册表归类。
     if is_close_command(pass) {
-        let mut plan = build(pass.clone(), false, false, LaunchMode::Disabled);
-        plan.register = false;
-        return plan;
+        return build(pass.clone(), false, false, LaunchMode::Disabled);
     }
     // 1) --node：由 abw 主入口先建立本地转发并把 --node 解析成 --cdp；这里保底为 external
     if input.args.node.is_some() {
@@ -886,8 +882,8 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
     if has_flag(pass, FLAG_CDP) || has_flag(pass, FLAG_AUTO_CONNECT) {
         return build(pass.clone(), false, false, LaunchMode::External);
     }
-    // 2) --no-cookie-sync / ABX_NO_COOKIE_SYNC=1：disabled，不注入、不刷新
-    if input.args.no_cookie_sync || input.env_no_cookie_sync {
+    // 2) --no-cookie-sync / 调用方判定禁用：disabled，不注入、不刷新
+    if input.args.no_cookie_sync || input.disable_cookie_sync {
         return build(pass.clone(), false, false, LaunchMode::Disabled);
     }
     // 3) 用户显式 state：不覆盖、不刷新，也不让 watcher 注入
@@ -1031,7 +1027,7 @@ mod tests {
     fn input<'a>(wrapper: &'a WrapperArgs, state_path: &'a str) -> PlanInput<'a> {
         PlanInput {
             args: wrapper,
-            env_no_cookie_sync: false,
+            disable_cookie_sync: false,
             env_state_set: false,
             env_session: None,
             auto_session: None,
@@ -1042,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn omitted_profile_disables_cookie_injection_and_registers_managed_only_with_session() {
+    fn omitted_profile_disables_cookie_injection() {
         let parsed =
             parse_args(&args(&["--session", "s1", "open", "https://example.com"])).unwrap();
         let plan = build_plan(&input(&parsed, "/tmp/state.json"));
@@ -1050,19 +1046,17 @@ mod tests {
         assert!(!plan.refresh_state);
         assert!(!plan.inject_state);
         assert_eq!(plan.mode, LaunchMode::Disabled);
-        assert!(plan.register);
         assert_eq!(plan.session.as_deref(), Some("s1"));
         assert_eq!(LaunchMode::Disabled.registry_entry(), (SessionKind::Managed, false));
 
         let parsed = parse_args(&args(&["open", "https://example.com"])).unwrap();
         let plan = build_plan(&input(&parsed, "/s.json"));
         assert!(!plan.inject_state);
-        assert!(!plan.register);
         assert!(plan.session.is_none());
     }
 
     #[test]
-    fn explicit_state_node_injects_state_first_and_registers_managed() {
+    fn explicit_state_node_injects_state_first() {
         let parsed = parse_args(&args(&[
             "--state",
             "node:mac-2",
@@ -1085,7 +1079,6 @@ mod tests {
         assert!(plan.profile_path.is_none());
         assert!(!plan.bootstrap_profile);
         assert_eq!(plan.mode, LaunchMode::Managed);
-        assert!(plan.register);
         assert!(!plan.info_only);
         assert_eq!(plan.session.as_deref(), Some("s1"));
         assert_eq!(LaunchMode::Managed.registry_entry(), (SessionKind::Managed, true));
@@ -1095,7 +1088,6 @@ mod tests {
         let plan = build_plan(&input(&parsed, "/s.json"));
         assert_eq!(plan.argv, args(&["--state", "/s.json", "open", "https://example.com"]));
         assert!(plan.inject_state);
-        assert!(!plan.register);
         assert!(plan.session.is_none());
     }
 
@@ -1132,7 +1124,6 @@ mod tests {
         assert_eq!(plan.profile_path.as_deref(), Some("/data/profiles/node/mac-2"));
         assert!(plan.bootstrap_profile);
         assert_eq!(plan.mode, LaunchMode::Managed);
-        assert!(plan.register);
         assert_eq!(plan.session.as_deref(), Some("s1"));
 
         let parsed =
@@ -1146,7 +1137,6 @@ mod tests {
         );
         assert!(!plan.inject_state);
         assert!(plan.bootstrap_profile);
-        assert!(!plan.register);
         assert!(plan.session.is_none());
     }
 
@@ -1330,7 +1320,6 @@ mod tests {
         );
         assert!(plan.inject_state);
         assert!(plan.refresh_state);
-        assert!(plan.register);
         assert_eq!(plan.session.as_deref(), Some("abw-worktree-abc123"));
 
         let parsed = parse_args(&args(&[
@@ -1434,7 +1423,6 @@ mod tests {
             assert_eq!(plan.argv, args(&["--session", "s", "close"]), "raw={raw:?}");
             assert!(!plan.inject_state, "raw={raw:?}");
             assert!(!plan.refresh_state, "raw={raw:?}");
-            assert!(!plan.register, "raw={raw:?}");
         }
     }
 
@@ -1482,7 +1470,6 @@ mod tests {
         let plan = build_plan(&inp);
         assert_eq!(plan.argv, args(&["--state", "/s.json", "--session", "--", "open"]));
         assert_eq!(plan.session, None);
-        assert!(!plan.register);
 
         let parsed = parse_args(&args(&[
             "--state",
@@ -1498,7 +1485,6 @@ mod tests {
         let plan = build_plan(&inp);
         assert_eq!(plan.argv, args(&["--state", "/s.json", "--session=", "open"]));
         assert_eq!(plan.session, None);
-        assert!(!plan.register);
     }
 
     #[test]
@@ -1509,13 +1495,12 @@ mod tests {
         assert!(!plan.refresh_state);
         assert!(!plan.inject_state);
         assert_eq!(plan.mode, LaunchMode::Disabled);
-        assert!(plan.register);
         assert_eq!(LaunchMode::Disabled.registry_entry(), (SessionKind::Managed, false));
 
         let parsed =
             parse_args(&args(&["--profile", "node:mac-2", "--session", "s", "open"])).unwrap();
         let mut inp = input(&parsed, "/s.json");
-        inp.env_no_cookie_sync = true;
+        inp.disable_cookie_sync = true;
         let plan = build_plan(&inp);
         assert_eq!(plan.mode, LaunchMode::Disabled);
         assert!(!plan.inject_state);
@@ -1564,7 +1549,6 @@ mod tests {
             assert!(!plan.refresh_state);
             assert!(!plan.inject_state);
             assert_eq!(plan.mode, LaunchMode::External);
-            assert!(plan.register);
             assert_eq!(plan.session.as_deref(), Some("s"));
             assert_eq!(LaunchMode::External.registry_entry(), (SessionKind::External, false));
         }
@@ -1670,7 +1654,6 @@ mod tests {
             assert_eq!(plan.argv, args(&raw));
             assert!(!plan.refresh_state);
             assert!(!plan.inject_state);
-            assert!(!plan.register);
             assert!(plan.session.is_none());
         }
         // `--` 之后的 --help 不算信息命令
@@ -1692,7 +1675,6 @@ mod tests {
             assert!(plan.argv == args(&raw), "{raw:?} -> {:?}", plan.argv);
             assert!(!plan.refresh_state, "{raw:?}");
             assert!(!plan.inject_state, "{raw:?}");
-            assert!(!plan.register, "{raw:?}");
             assert!(plan.session.is_none(), "{raw:?}");
         }
         // 普通 session 操作仍然走正常路径

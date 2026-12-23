@@ -15,11 +15,11 @@ use abx::registry::RegistryStore;
 use abx_core::paths::Paths;
 use abx_core::registry::{Registry, SessionEntry, SessionKind};
 use abx_core::wrapper::{
-    FLAG_AUTO_CONNECT, FLAG_CDP, FLAG_STATE, Plan, PlanInput, RemoteSpec, SessionScope,
-    WrapperArgs, build_plan, build_profile_bootstrap_argv, has_flag, has_session_flag,
-    is_close_all_command, is_close_command, is_info_command, is_truthy, is_valid_hub_selector,
-    is_valid_source_uid, parse_args, resolve_session_name, strip_state_injection,
-    validate_env_state_conflicts,
+    FLAG_AUTO_CONNECT, FLAG_CDP, FLAG_PROFILE, FLAG_STATE, Plan, PlanInput, RemoteSpec,
+    SessionScope, WrapperArgs, build_plan, build_profile_bootstrap_argv, has_flag,
+    has_session_flag, is_close_all_command, is_close_command, is_info_command, is_truthy,
+    is_valid_hub_selector, is_valid_source_uid, parse_args, resolve_session_name,
+    strip_state_injection, validate_env_state_conflicts,
 };
 
 const HELP: &str = "\
@@ -34,11 +34,19 @@ abw — agent-browser wrapper（按需准备远端 Cookie state / 托管 profile
   abw skill install [--force] [--dry-run]
   abw skill uninstall [--dry-run]
 
-Cookie 来源（跨节点快照）:
+术语:
+  source / node:<uid>  某个节点的 Cookie 来源（稳定 uid，见 `abw cookie-sources`）
+  --node …             连接该节点上运行的 Chrome（外部目标，不注入 Cookie）
+  default              agent-browser 的缺省 session 名（未传 --session 时使用）
+
+Cookie 来源（二选一；省略时不注入任何远端 Cookie）:
   --state node:<SOURCE_UID>
                             一次性使用指定远端 source 节点在 sink 上的 Cookie 快照：
                             abw 刷新 state 后替换为原生 `--state <state 缓存路径>`。
                             不创建持久 profile，适合一次性自动化命令。
+                            同一 session 的后续命令不重复传 --state（避免重置页面），
+                            仍按该来源由 `abx watch` 续注；活跃 session 不能换成别的
+                            source（会被拒绝，退出码 2）。
   --profile node:<SOURCE_UID>
                             使用指定远端 source 节点的托管 Chrome profile：
                             自动创建于 <data_dir>/profiles/node/<SOURCE_UID>，
@@ -51,14 +59,17 @@ Cookie 来源（跨节点快照）:
                             未指定 --session 时按 agent-browser 默认 session 记录归属。
                             注意：`--profile node:` 曾表示一次性 --state，旧脚本请改用
                             `--state node:<SOURCE_UID>`。
-                            以上两个参数二选一，省略时不注入任何远端 Cookie（不再默认使用
-                            首个 source）。本机 Chrome profile 请使用原生 --profile <name|path>
-                            （如 `abw --profile Default --session s ...`，原样透传）或原生
-                            --state <path>，也可用 --remote/--auto-connect 连接运行中 Chrome；
-                            不再支持 --cookie-source、ABX_COOKIE_SOURCE、@local 或本机节点 id
-  --no-cookie-sync          关闭 Cookie 快照刷新/注入，并把 session 标记为 disabled；
-                            也可用环境变量 ABX_NO_COOKIE_SYNC=1（显式节点选择优先）
-  --strict-cookie-sync      刷新 Cookie 快照或 profile 初始化失败时中止（默认告警并继续）
+  省略时不注入任何远端 Cookie，也不再默认使用首个 source。本机 Chrome profile 请使用原生
+  --profile <name|path>（如 `abw --profile Default --session s ...`，原样透传）或原生
+  --state <path>，也可用 --remote/--auto-connect 连接运行中 Chrome；不再支持 --cookie-source、
+  ABX_COOKIE_SOURCE、@local 或本机节点 id。
+
+Cookie 同步开关（session 级）:
+  --no-cookie-sync          关闭该 session 的 Cookie 快照刷新/注入，并记为 disabled；
+                            之后在同一 session 上再用 --state/--profile node:<uid> 即可恢复。
+                            与节点选择器、--strict-cookie-sync、外部目标互斥（退出码 2）
+  --strict-cookie-sync      快照刷新或 profile 初始化失败时中止（默认告警并继续）；
+                            未指定 --state/--profile node:<uid> 时没有可校验步骤，会提示已忽略
 
 外部 Chrome 目标（连接原浏览器，不导出/不注入 Cookie，也不新起浏览器）:
   --remote [PORT|HOST:PORT] 连接本机正在运行的 Chrome：默认展开为 --cdp <PORT> --pin-tab；
@@ -72,7 +83,8 @@ Cookie 来源（跨节点快照）:
                             Chrome 144+ 的远程调试授权按 CDP 连接确认一次：新 session、
                             close 后重开或连接重建时会再次弹窗，请手动点击“允许”
   --cdp / --auto-connect    透传给 agent-browser 连接已有 Chrome（同样属于外部目标）
-  以上外部目标只能选一种，且不能与任何 Cookie 参数或显式 --state 同时使用。
+  以上外部目标只能选一种，且不能与任何 Cookie 参数或显式 --state 同时使用
+  （远端 Chrome 里的 Cookie 只能由目标节点本机产生，abw 无法跨机注入 state）。
 
 Session:
   --session-scope <worktree|cwd|git-root|off>
@@ -90,25 +102,38 @@ Session:
                             --all 同时显示离线/被拒绝节点及原因）
   abw cookie-sources [--json]
                             查询 sink 上可用的 cookie source（供 --state node:<source-uid> /
-                            --profile node:<source-uid> 选择；DEFAULT 仅影响未指定 --source
-                            的 abx sync/watch/inject）
+                            --profile node:<source-uid> 选择；ABX_DEFAULT 仅影响未指定
+                            --source 的 abx sync/watch/inject）
 
 其他子命令:
   skill install|uninstall   管理改版 agent-browser skill（见 abw skill --help）
 
 默认行为: 未指定 `--state node:<source-uid>` / `--profile node:<source-uid>` 时不读取、
 刷新或注入任何远端 Cookie。`--state node:` 刷新对应 source 快照并给新建受管 session
-一次性注入 `--state`；`--profile node:` 使用托管 profile，启动前用最新快照 bootstrap，
-已运行 session 的后续命令不重复注入/初始化。原生 `--profile <name|path>` 原样透传给
-agent-browser，不触发远端 Cookie 注入。显式 --state / AGENT_BROWSER_STATE 不会被覆盖。
+一次性注入 `--state`（之后由 `abx watch` 按 cookieSource 续注）；`--profile node:` 使用
+托管 profile，启动前用最新快照 bootstrap，已运行 session 的后续命令不重复注入/初始化。
+原生 `--profile <name|path>` 原样透传给 agent-browser，不触发远端 Cookie 注入。
+显式 --state / AGENT_BROWSER_STATE 不会被覆盖。
 其余参数（包括 --session、--state、`<子命令> --help` 等）原样透传给 agent-browser；
 `--` 之后的内容一律透传。信息命令 `abw skills get core` /
 `abw session id --scope worktree` 不刷新 state、不注入 --state。
+
+退出码: 0 成功；1 运行期失败（无快照、strict 下刷新/初始化失败、查询部分失败）；
+2 用法/配置/冲突/未知 source；127 找不到 agent-browser。
 
 常驻转发器在无活跃本地连接 1 小时后自动退出（ABX_FORWARD_IDLE_SECS 可调整秒数，
 0 表示禁用空闲回收）；通过 abw 执行 close / close --all 时会立即停止。同一 session
 切到本机/--remote/--cdp 目标时也会回收旧转发器；ws 路径或节点 uid 迟到解析只原地
 更新元数据，不更换本地端口；元数据被删除或替换时转发器会自清理退出。
+";
+
+const USAGE: &str = "\
+用法:
+  abw [选项] [--] <agent-browser 参数...>
+  abw nodes [--hub <HUB>] [--all] [--json]
+  abw cookie-sources [--json]
+  abw skill install|uninstall [--dry-run]
+运行 `abw --help` 查看完整帮助（含 agent-browser 帮助）。
 ";
 
 const NODES_HELP: &str = "\
@@ -118,10 +143,13 @@ abw nodes — 查询当前可连接的节点 Chrome
   abw nodes [--hub <HUB>] [--all] [--json]
 
 选项:
-  --hub <HUB>  只查询指定 hub（名称或地址；默认查询所有已配置 hub）
+  --hub <HUB>  只查询指定 hub（稳定 uid、当前显示名或地址；默认查询所有已配置 hub）
   --all        同时显示离线/被拒绝节点及原因（默认只显示 online 且允许访问的节点）
   --json       输出 JSON envelope（ok/data/errors）
   -h, --help   显示本帮助
+
+COOKIE 列显示该节点在 sink 上是否有 Cookie 快照（yes (<age>) / -），
+可直接对应 `abw cookie-sources` 的 ID（即节点稳定 uid）。
 ";
 
 const COOKIE_SOURCES_HELP: &str = "\
@@ -131,8 +159,12 @@ abw cookie-sources — 查询 sink 上可用的 cookie source
   abw cookie-sources [--json]
 
 选项:
-  --json       输出 JSON envelope（ok/data/default/sources）
+  --json       输出 JSON envelope（ok/data/errors）
   -h, --help   显示本帮助
+
+SOURCE_UID 列即节点稳定 uid（与 `abw nodes` 的 nodeUid 一致）；ABX_DEFAULT 只影响
+未指定 --source 的 `abx sync/watch/inject` 与旧 session；abw 从不隐式使用默认 source。
+UPDATED_AT 为快照文件的 mtime（Unix 秒）。
 ";
 
 const SKILL_HELP: &str = "\
@@ -183,7 +215,8 @@ enum CookieChoice {
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
-        return print_help(ExitCode::from(2));
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
     }
     if argv.first().map(String::as_str) == Some(abx::forwarder::INTERNAL_FORWARDER_CMD) {
         if argv.len() != 2 {
@@ -224,7 +257,7 @@ fn main() -> ExitCode {
         }
     };
     if parsed.pass.is_empty() {
-        eprint!("{HELP}");
+        eprint!("{USAGE}");
         return ExitCode::from(2);
     }
     let env_state_set = std::env::var_os("AGENT_BROWSER_STATE").is_some_and(|v| !v.is_empty());
@@ -232,11 +265,12 @@ fn main() -> ExitCode {
         eprintln!("abw: {err}");
         return ExitCode::from(2);
     }
-    let env_no_cookie_sync =
-        std::env::var("ABX_NO_COOKIE_SYNC").is_ok_and(|value| is_truthy(&value));
-    if env_no_cookie_sync && parsed.strict_cookie_sync {
-        eprintln!("abw: ABX_NO_COOKIE_SYNC=1 与 --strict-cookie-sync 不能同时使用");
-        return ExitCode::from(2);
+    // ABX_NO_COOKIE_SYNC 已失去作用：未指定节点选择器时本就不注入，指定时又以显式
+    // 选择器为准。保留一次提示，避免旧配置让人误以为仍在生效。
+    if std::env::var("ABX_NO_COOKIE_SYNC").is_ok_and(|value| is_truthy(&value)) {
+        eprintln!(
+            "abw: 提示：ABX_NO_COOKIE_SYNC 已不再影响行为（未指定 --state/--profile node:<uid> 时本来就不注入 Cookie）；如需关闭某个 session 的同步请用 --no-cookie-sync"
+        );
     }
     let info_only = is_info_command(&parsed.pass);
     let close_command = !info_only && is_close_command(&parsed.pass);
@@ -250,10 +284,17 @@ fn main() -> ExitCode {
         || has_flag(&parsed.pass, FLAG_CDP)
         || has_flag(&parsed.pass, FLAG_AUTO_CONNECT);
     let explicit_state = env_state_set || has_flag(&parsed.pass, FLAG_STATE);
-    // 信息命令、外部目标、显式 state 与 --no-cookie-sync 不解析 Cookie 来源；
+    // 原生 `--profile <name|path>` 属于本机 profile：既不解析节点来源，也要把
+    // “本次不再由 abw 托管 Cookie”反映到注册表（Detach）。
+    let native_profile = has_flag(&parsed.pass, FLAG_PROFILE);
+    // 信息命令、外部目标、原生 state/profile 与 --no-cookie-sync 不解析 Cookie 来源；
     // 环境变量里的历史偏好不应破坏这些命令。
-    let skip_cookie_selection =
-        info_only || close_command || external_mode || explicit_state || parsed.no_cookie_sync;
+    let skip_cookie_selection = info_only
+        || close_command
+        || external_mode
+        || explicit_state
+        || native_profile
+        || parsed.no_cookie_sync;
     if !skip_cookie_selection
         && std::env::var("ABX_COOKIE_SOURCE").is_ok_and(|value| !value.trim().is_empty())
     {
@@ -263,7 +304,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let choice = if skip_cookie_selection {
-        if info_only || close_command || external_mode || explicit_state {
+        if info_only || close_command || external_mode || explicit_state || native_profile {
             None
         } else {
             Some(CookieChoice::Off)
@@ -277,9 +318,37 @@ fn main() -> ExitCode {
             }
         }
     };
+    // 本次命令对 Cookie 归属的意图：注册表写入完全由它决定，而不是“argv 里有没有
+    // --session”。普通命令（None）只在“已有条目且 session 已不活跃”时清理归属。
+    let intent = if info_only || close_command {
+        CookieIntent::None
+    } else {
+        match &choice {
+            Some(CookieChoice::State(uid)) => {
+                CookieIntent::Select { profile: false, uid: uid.clone() }
+            }
+            Some(CookieChoice::Profile(uid)) => {
+                CookieIntent::Select { profile: true, uid: uid.clone() }
+            }
+            // 只有显式 `--no-cookie-sync` 才是 Disable；没有选择器时 `Off` 只是
+            // “本次不注入”，不能把已有 session 的同步状态写成 false。
+            Some(CookieChoice::Off) if parsed.no_cookie_sync => CookieIntent::Disable,
+            None if external_mode => CookieIntent::Detach { external: true },
+            None if explicit_state || native_profile => CookieIntent::Detach { external: false },
+            Some(CookieChoice::Off) | None => CookieIntent::None,
+        }
+    };
+    if parsed.strict_cookie_sync
+        && !matches!(intent, CookieIntent::Select { .. })
+        && !info_only
+        && !close_command
+    {
+        eprintln!(
+            "abw: 警告：--strict-cookie-sync 未指定 --state/--profile node:<uid>，本次没有可校验的 Cookie 准备步骤（已忽略）"
+        );
+    }
     let mut state_path = loaded.state_path().to_path_buf();
     let mut snapshot_options: Option<abx::sync::SyncOptions> = None;
-    let mut registry_cookie_source: Option<String> = None;
     match &choice {
         Some(CookieChoice::State(source) | CookieChoice::Profile(source)) => {
             let options = match abx::cookie_sync::sync_options_for_source(
@@ -294,7 +363,6 @@ fn main() -> ExitCode {
                 }
             };
             state_path.clone_from(&options.state_path);
-            registry_cookie_source = Some(source.clone());
             snapshot_options = Some(options);
         }
         Some(CookieChoice::Off) | None => {}
@@ -379,22 +447,18 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let disable_cookie_default = matches!(choice, Some(CookieChoice::Off));
+    let disable_cookie_sync = matches!(choice, Some(CookieChoice::Off));
     let mut plan = make_plan(
         &loaded,
         &parsed,
         &state_path_text,
         profile_path.as_deref(),
         auto_session.as_deref(),
-        disable_cookie_default,
+        disable_cookie_sync,
     );
-    // profile 模式必须对「实际挂载的 session」做归属与占用校验，否则缺省 session 下
-    // 托管 profile 既不落注册表（watcher 无法增量注入），也不参与占用冲突检测。
-    // agent-browser 缺省 session 名就是 `default`，与 target_session 的兜底一致。
-    if plan.bootstrap_profile && plan.session.is_none() {
-        plan.session = Some(target_session.clone());
-        plan.register = true;
-    }
+    // 归属校验与注册表写入都以「实际挂载的 session」为准：显式 --session / 环境变量 /
+    // --session-scope 派生，缺省为 agent-browser 的 `default`。是否写表由 Cookie 意图
+    // 决定，而不是 argv 里有没有 --session。
     let registry_store = RegistryStore::new(loaded.paths.registry_path());
     // 注册表只读一次：占用校验、元数据保留与写入共用同一份快照，避免多次读盘之间
     // 数据不一致。读失败时保留 None（只告警），由 profile 相关校验 fail-closed 兜底。
@@ -405,28 +469,43 @@ fn main() -> ExitCode {
             None
         }
     };
-    let existing_entry = plan
-        .session
-        .as_deref()
-        .and_then(|session| registry_snapshot.as_ref()?.get(session).cloned());
-    // state/profile 托管模式，以及已记录为托管 profile 的 session 都需要探测活跃状态：
-    // 后者用于避免活跃 profile session 的普通后续命令把 profile 归属元数据清掉。
-    let has_recorded_profile = existing_entry.as_ref().is_some_and(|entry| entry.profile.is_some());
-    let needs_active_probe = plan.inject_state || plan.bootstrap_profile || has_recorded_profile;
+    let existing_entry =
+        registry_snapshot.as_ref().and_then(|registry| registry.get(&target_session).cloned());
+    // 已有归属（state/profile）或本次要写归属时都需要探测活跃状态：前者用于判断
+    // “普通后续命令该保留还是清理”，后者用于禁止活跃 session 切换 Cookie 来源。
+    let needs_active_probe = match &intent {
+        // 选择来源时必须确认 session 是否已活跃（禁止活跃 session 换 source）。
+        CookieIntent::Select { .. } => plan.inject_state || plan.bootstrap_profile,
+        // Disable / 普通命令只有“已有归属”时才需要判断是保留还是清理；
+        // Detach 不读归属，直接改写，无需额外探测（避免多打一次 session list）。
+        CookieIntent::Disable | CookieIntent::None => existing_entry.is_some(),
+        CookieIntent::Detach { .. } => false,
+    };
     let active_sessions = if needs_active_probe { browser.list_sessions().ok() } else { None };
-    let session_active = plan.session.as_deref().is_some_and(|session| {
-        active_sessions.as_ref().is_some_and(|sessions| sessions.iter().any(|s| s == session))
-    });
-    if let Some(session) = plan.session.clone() {
+    let active_known = active_sessions.is_some();
+    let session_active = active_sessions
+        .as_ref()
+        .is_some_and(|sessions| sessions.iter().any(|name| name == &target_session));
+    if matches!(intent, CookieIntent::Select { .. }) {
         let action = check_session_ownership(
-            &session,
+            &target_session,
             profile_tag.as_deref(),
+            match &choice {
+                Some(CookieChoice::State(uid) | CookieChoice::Profile(uid)) => Some(uid.as_str()),
+                _ => None,
+            },
             plan.inject_state,
             registry_snapshot.as_ref(),
             active_sessions.as_deref(),
         );
         match action {
-            Ok(OwnershipAction::Proceed) => {}
+            Ok(OwnershipAction::Proceed) => {
+                if plan.inject_state && active_sessions.is_none() {
+                    eprintln!(
+                        "abw: 警告：无法确认 session `{target_session}` 是否活跃，仍将注入 --state（若它已在运行，当前页面可能被重置）"
+                    );
+                }
+            }
             Ok(OwnershipAction::ReuseActiveProfile) => plan.bootstrap_profile = false,
             Ok(OwnershipAction::StripState) => {
                 // 同一 session 已在运行时不要重复传 --state：agent-browser 会重置当前页面。
@@ -503,31 +582,26 @@ fn main() -> ExitCode {
         }
     }
     if !plan.info_only && !close_command {
-        if plan.register
-            && let Some(session) = &plan.session
-        {
-            // 活跃（或活跃状态未知）的托管 profile session：归属元数据不因后续普通命令
-            // 被清掉，否则会丢失 profile 占用记录与 watcher 的注入归属。
-            let preserve_profile_metadata = existing_entry.as_ref().is_some_and(|entry| {
-                entry.profile.is_some() && (session_active || active_sessions.is_none())
-            });
-            let meta = effective_registry_meta(
-                &plan,
-                registry_cookie_source.as_deref(),
-                profile_tag.as_deref(),
-                existing_entry.as_ref(),
-                preserve_profile_metadata,
-                parsed.no_cookie_sync,
-            );
+        let meta = effective_registry_meta(
+            &intent,
+            profile_tag.as_deref(),
+            existing_entry.as_ref(),
+            session_active,
+            active_known,
+        );
+        if let Some(meta) = meta {
             update_registry(
                 &loaded,
-                session,
+                &target_session,
                 &meta,
                 session_scope_fallback
                     || existing_entry.as_ref().is_some_and(|entry| entry.session_scope_fallback),
                 !session_scope_fallback,
             );
-        } else if session_scope_fallback {
+        }
+        // 顶层回退标记与是否写 session 条目无关：只要本次发生了 scope 推导失败回退，
+        // 就记录下来，watcher 才能知道默认 session 可能被未隔离的命令污染。
+        if session_scope_fallback {
             mark_scope_fallback(&loaded, session_scope.map_or("unknown", SessionScope::as_str));
         }
     }
@@ -1030,7 +1104,38 @@ fn parse_cookie_sources_query(args: &[String]) -> Result<ParsedQuery<bool>, Stri
     Ok(ParsedQuery::Run(json))
 }
 
+/// 把秒数裁成 `12s` / `3m` / `5h` / `2d`，用于 COOKIE 列的“多久前同步”。
+fn format_age(secs: i64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+/// `--json` 模式下错误也要输出 envelope：脚本不应在 stdout 上拿到空内容。
+fn nodes_error_envelope(message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "data": { "nodes": [] },
+        "errors": [{ "hub": null, "error": message }],
+    })
+}
+
+fn sources_error_envelope(default: Option<&str>, message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "data": { "default": default, "sources": [] },
+        "errors": [{ "error": message }],
+    })
+}
+
 fn run_nodes_command(args: &[String]) -> ExitCode {
+    let json_requested = args.iter().any(|arg| arg == "--json");
     match parse_nodes_query(args) {
         Ok(ParsedQuery::Help) => {
             print!("{NODES_HELP}");
@@ -1041,13 +1146,18 @@ fn run_nodes_command(args: &[String]) -> ExitCode {
             run_list_nodes(&loaded, &query)
         }
         Err(err) => {
-            eprintln!("abw nodes: {err}");
+            if json_requested {
+                println!("{}", nodes_error_envelope(&err));
+            } else {
+                eprintln!("abw nodes: {err}");
+            }
             ExitCode::from(2)
         }
     }
 }
 
 fn run_cookie_sources_command(args: &[String]) -> ExitCode {
+    let json_requested = args.iter().any(|arg| arg == "--json");
     match parse_cookie_sources_query(args) {
         Ok(ParsedQuery::Help) => {
             print!("{COOKIE_SOURCES_HELP}");
@@ -1058,7 +1168,11 @@ fn run_cookie_sources_command(args: &[String]) -> ExitCode {
             run_list_cookie_sources(&loaded, json)
         }
         Err(err) => {
-            eprintln!("abw cookie-sources: {err}");
+            if json_requested {
+                println!("{}", sources_error_envelope(None, &err));
+            } else {
+                eprintln!("abw cookie-sources: {err}");
+            }
             ExitCode::from(2)
         }
     }
@@ -1092,34 +1206,56 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
     let uplinks = match abx::node_client::resolve_uplinks(&loaded.config.node) {
         Ok(uplinks) => uplinks,
         Err(err) => {
-            eprintln!("abw: {err}");
+            if query.json {
+                println!("{}", nodes_error_envelope(&err));
+            } else {
+                eprintln!("abw: {err}");
+            }
             return ExitCode::from(2);
         }
     };
-    let selected: Vec<&abx::node_client::ClientUplink> = if let Some(selector) =
-        query.hub.as_deref()
-    {
-        let matched: Vec<_> = uplinks
-            .iter()
-            .filter(|uplink| {
-                uplink.uid == selector || uplink.name == selector || uplink.address == selector
-            })
-            .collect();
-        if matched.is_empty() {
-            eprintln!("abw: 未找到 hub `{selector}`（可用 `abx node hub list` 查看已配置 hub）");
-            return ExitCode::from(2);
-        }
-        matched
-    } else {
-        uplinks.iter().collect()
-    };
+    let selected: Vec<&abx::node_client::ClientUplink> =
+        if let Some(selector) = query.hub.as_deref() {
+            let matched: Vec<_> = uplinks
+                .iter()
+                .filter(|uplink| {
+                    uplink.uid == selector || uplink.name == selector || uplink.address == selector
+                })
+                .collect();
+            if matched.is_empty() {
+                let message =
+                    format!("未找到 hub `{selector}`（可用 `abx node hub list` 查看已配置 hub）");
+                if query.json {
+                    println!("{}", nodes_error_envelope(&message));
+                } else {
+                    eprintln!("abw: {message}");
+                }
+                return ExitCode::from(2);
+            }
+            matched
+        } else {
+            uplinks.iter().collect()
+        };
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(err) => {
-            eprintln!("abw: 初始化运行时失败: {err}");
+            let message = format!("初始化运行时失败: {err}");
+            if query.json {
+                println!("{}", nodes_error_envelope(&message));
+            } else {
+                eprintln!("abw: {message}");
+            }
             return ExitCode::from(1);
         }
     };
+    // COOKIE 列：该节点 uid 在 sink 上是否有 cookie 快照（即能否用于 `--state node:<uid>`）。
+    let source_updates: std::collections::HashMap<String, i64> =
+        abx::cookie_sync::try_collect_source_statuses(loaded, &abx::system::RealSystem)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|status| status.updated_at.map(|ts| (status.id, ts)))
+            .collect();
+    let now = abx::sync::unix_now();
     let mut entries: Vec<serde_json::Value> = Vec::new();
     let mut errors: Vec<serde_json::Value> = Vec::new();
     let mut any_ok = false;
@@ -1150,6 +1286,7 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
                     if !(query.all || (node.online && node.allowed)) {
                         continue;
                     }
+                    let cookie_updated_at = source_updates.get(node.node_uid.as_str()).copied();
                     entries.push(serde_json::json!({
                         "hub": uplink.name,
                         "hubUid": uplink.uid,
@@ -1160,6 +1297,7 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
                         "chromePort": node.chrome_port,
                         "chromeListening": node.chrome_listening,
                         "chromeWsPath": node.chrome_ws_path,
+                        "cookieUpdatedAt": cookie_updated_at,
                         "message": node.message,
                     }));
                 }
@@ -1194,7 +1332,7 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
             }
         } else {
             println!(
-                "HUB              NODE               ONLINE  ALLOWED  CHROME           MESSAGE"
+                "HUB              NODE               ONLINE  ALLOWED  CHROME           COOKIE       MESSAGE"
             );
             for entry in &entries {
                 let chrome = match (
@@ -1205,8 +1343,13 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
                     (Some(port), _) => format!("127.0.0.1:{port} (未监听)"),
                     _ => "-".to_string(),
                 };
+                let cookie =
+                    entry.get("cookieUpdatedAt").and_then(serde_json::Value::as_i64).map_or_else(
+                        || "-".to_string(),
+                        |ts| format!("yes ({})", format_age(now.saturating_sub(ts))),
+                    );
                 println!(
-                    "{:<16} {:<18} {:<7} {:<8} {:<16} {}",
+                    "{:<16} {:<18} {:<7} {:<8} {:<16} {:<12} {}",
                     entry.get("hub").and_then(serde_json::Value::as_str).unwrap_or("-"),
                     entry.get("nodeId").and_then(serde_json::Value::as_str).unwrap_or("-"),
                     if entry.get("online").and_then(serde_json::Value::as_bool).unwrap_or(false) {
@@ -1220,6 +1363,7 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
                         "off"
                     },
                     chrome,
+                    cookie,
                     entry.get("message").and_then(serde_json::Value::as_str).unwrap_or(""),
                 );
             }
@@ -1236,8 +1380,19 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
 }
 
 fn run_list_cookie_sources(loaded: &LoadedConfig, json: bool) -> ExitCode {
-    let statuses = abx::cookie_sync::collect_source_statuses(loaded, &abx::system::RealSystem);
     let default = abx::cookie_sync::default_source(loaded);
+    let statuses =
+        match abx::cookie_sync::try_collect_source_statuses(loaded, &abx::system::RealSystem) {
+            Ok(statuses) => statuses,
+            Err(err) => {
+                if json {
+                    println!("{}", sources_error_envelope(default.as_deref(), &err));
+                } else {
+                    eprintln!("abw: {err}");
+                }
+                return ExitCode::from(1);
+            }
+        };
     if json {
         let envelope = serde_json::json!({
             "ok": true,
@@ -1256,10 +1411,10 @@ fn run_list_cookie_sources(loaded: &LoadedConfig, json: bool) -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
-    println!("ID                   DEFAULT  UPDATED_AT  SIDECAR");
+    println!("SOURCE_UID           ABX_DEFAULT  UPDATED_AT  SIDECAR");
     for status in &statuses {
         println!(
-            "{:<20} {:<8} {:<11} {}",
+            "{:<20} {:<12} {:<11} {}",
             status.id,
             if status.default { "yes" } else { "no" },
             status.updated_at.map_or_else(|| "-".to_string(), |ts| ts.to_string()),
@@ -1267,6 +1422,7 @@ fn run_list_cookie_sources(loaded: &LoadedConfig, json: bool) -> ExitCode {
         );
     }
     println!("默认 source: {}", default.as_deref().unwrap_or("（无）"));
+    println!("注：ABX_DEFAULT 只影响未指定 --source 的 abx sync/watch/inject，abw 不会隐式使用。");
     ExitCode::SUCCESS
 }
 
@@ -1372,13 +1528,13 @@ fn make_plan(
     state_path: &str,
     profile_path: Option<&str>,
     auto_session: Option<&str>,
-    disable_cookie_default: bool,
+    disable_cookie_sync: bool,
 ) -> Plan {
     let env_state_set = std::env::var_os("AGENT_BROWSER_STATE").is_some_and(|v| !v.is_empty());
     let env_session = std::env::var("AGENT_BROWSER_SESSION").ok();
     let input = PlanInput {
         args: parsed,
-        env_no_cookie_sync: disable_cookie_default,
+        disable_cookie_sync,
         env_state_set,
         env_session: env_session.as_deref(),
         auto_session,
@@ -1400,21 +1556,25 @@ enum OwnershipAction {
     StripState,
 }
 
-/// 启动前校验 session 与托管 profile 的归属关系。
+/// 启动前校验 session 与托管 profile / Cookie 来源的归属关系。
 ///
 /// # Errors
 ///
-/// profile 模式在「活跃状态未知」或「注册表不可读」时 fail-closed 返回错误：此时无法证明
-/// 没有其他进程正在使用同一 profile 目录，而 Chrome 对同一 user-data-dir 的并发启动会
-/// 直接失败甚至损坏 profile。
+/// - profile 模式在「活跃状态未知」或「注册表不可读」时 fail-closed：无法证明没有其他
+///   进程正在使用同一 profile 目录，而 Chrome 对同一 user-data-dir 的并发启动会直接失败
+///   甚至损坏 profile；
+/// - `--state` 模式在活跃（或活跃状态未知）且注册表记录的 `cookieSource` 与本次不同时
+///   拒绝，避免同一浏览器里混用两个 source 的 Cookie。
 fn check_session_ownership(
     session: &str,
     profile_tag: Option<&str>,
+    cookie_source: Option<&str>,
     inject_state: bool,
     registry: Option<&Registry>,
     active_sessions: Option<&[String]>,
 ) -> Result<OwnershipAction, String> {
     let existing = registry.and_then(|registry| registry.get(session));
+    let recorded_source = existing.and_then(|entry| entry.cookie_source.as_deref());
     let active = active_sessions.map(|list| list.iter().any(|name| name == session));
     match active {
         // 探测失败：profile 模式无法确认占用，必须 fail-closed。
@@ -1422,7 +1582,19 @@ fn check_session_ownership(
             "无法确认 session 活跃状态（agent-browser session list 失败）；为避免托管 profile 被并发复用已中止，可重试或改用 --state node:<source-uid>"
                 .to_string(),
         ),
-        // 非 profile 模式保持旧降级行为（只影响是否重复注入 --state）。
+        // state 模式探测失败时，只有“换来源”这一种情况需要 fail-closed：无法证明
+        // 该 session 没有在使用另一个 source 的登录态。
+        None if inject_state => {
+            if let (Some(expected), Some(owner)) = (cookie_source, recorded_source)
+                && owner != expected
+            {
+                return Err(format!(
+                    "无法确认 session `{session}` 活跃状态（agent-browser session list 失败），且注册表记录其 Cookie 来源为 node:{owner}；为避免混用来源已中止，请重试或先 close"
+                ));
+            }
+            Ok(OwnershipAction::Proceed)
+        }
+        // 非 profile / 非 state 模式保持旧降级行为。
         None => Ok(OwnershipAction::Proceed),
         Some(true) => {
             if let Some(expected) = profile_tag {
@@ -1441,6 +1613,13 @@ fn check_session_ownership(
                 ));
             }
             if inject_state {
+                if let (Some(expected), Some(owner)) = (cookie_source, recorded_source)
+                    && owner != expected
+                {
+                    return Err(format!(
+                        "session `{session}` 已在运行且 Cookie 来源为 node:{owner}，不能切换为 node:{expected}；请先 close 或使用新的 --session"
+                    ));
+                }
                 return Ok(OwnershipAction::StripState);
             }
             Ok(OwnershipAction::Proceed)
@@ -1468,6 +1647,20 @@ fn check_session_ownership(
     }
 }
 
+/// 本次命令对 Cookie 归属的意图。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CookieIntent {
+    /// 显式 `--state node:<uid>` / `--profile node:<uid>`。
+    Select { profile: bool, uid: String },
+    /// 显式 `--no-cookie-sync`：关闭该 session 的同步，但保留已有归属。
+    Disable,
+    /// 本次命令把浏览器从托管 Cookie 上摘下来：原生 `--profile` / `--state`（managed）
+    /// 或 `--remote` / `--node` / `--cdp` / `--auto-connect`（external）。
+    Detach { external: bool },
+    /// 普通命令：不改写已有归属（除非 session 已不活跃）。
+    None,
+}
+
 /// 一次启动要写进注册表的最终归属元数据。
 struct RegistryMeta<'a> {
     kind: SessionKind,
@@ -1476,28 +1669,65 @@ struct RegistryMeta<'a> {
     profile: Option<&'a str>,
 }
 
-/// 计算本次启动应写入注册表的元数据。
+/// 计算本次命令应写入注册表的元数据；`None` 表示不写。
 ///
-/// 保留旧归属元数据时只继承 `profile` / `cookieSource`（归属事实），`kind` 与
-/// `cookieSync` 仍按当前启动方式修正：显式 `--no-cookie-sync` 必须把 `cookieSync`
-/// 置为 false，否则 watcher 会继续向用户明确关闭同步的 session 注入。
+/// 写入策略由 [`CookieIntent`] 决定，而不是“argv 里有没有 `--session`”：
+///
+/// - `Select`：显式选择优先，`cookieSync` 一定回到 true（因此 `--no-cookie-sync` 可逆）；
+/// - `Disable`：置 false，但保留已有 `cookieSource` / `profile` 归属；
+/// - `Detach`：清空归属，按外部目标或本机 profile 记为 external / disabled；
+/// - `None`：普通命令不改写；只有“已有条目且确认 session 已不活跃”时才清理，
+///   因为此时浏览器是被本次命令重新拉起、并没有带托管 profile / state。
 fn effective_registry_meta<'a>(
-    plan: &Plan,
-    cookie_source: Option<&'a str>,
-    profile: Option<&'a str>,
+    intent: &'a CookieIntent,
+    profile_tag: Option<&'a str>,
     existing: Option<&'a SessionEntry>,
-    preserve_profile_metadata: bool,
-    disable_cookie_sync: bool,
-) -> RegistryMeta<'a> {
-    let (kind, cookie_sync) = plan.mode.registry_entry();
-    match existing {
-        Some(entry) if preserve_profile_metadata && entry.profile.is_some() => RegistryMeta {
-            kind: if disable_cookie_sync { SessionKind::Managed } else { entry.kind },
-            cookie_sync: entry.cookie_sync && !disable_cookie_sync,
-            cookie_source: entry.cookie_source.as_deref(),
-            profile: entry.profile.as_deref(),
-        },
-        _ => RegistryMeta { kind, cookie_sync, cookie_source, profile },
+    session_active: bool,
+    active_known: bool,
+) -> Option<RegistryMeta<'a>> {
+    match intent {
+        CookieIntent::Select { profile, uid } => Some(RegistryMeta {
+            kind: SessionKind::Managed,
+            cookie_sync: true,
+            cookie_source: Some(uid.as_str()),
+            profile: if *profile { profile_tag } else { None },
+        }),
+        CookieIntent::Disable => {
+            // 活跃或活跃状态未知时保留归属，避免“暂停同步”把 profile 占用记录也抹掉。
+            // 活跃或活跃状态未知时保留归属；只有“确定已不活跃”才清空。
+            let preserve = existing.is_some() && (session_active || !active_known);
+            let (cookie_source, profile) = if preserve {
+                existing.map_or((None, None), |entry| {
+                    (entry.cookie_source.as_deref(), entry.profile.as_deref())
+                })
+            } else {
+                (None, None)
+            };
+            Some(RegistryMeta {
+                kind: SessionKind::Managed,
+                cookie_sync: false,
+                cookie_source,
+                profile,
+            })
+        }
+        CookieIntent::Detach { external } => Some(RegistryMeta {
+            kind: if *external { SessionKind::External } else { SessionKind::Managed },
+            cookie_sync: false,
+            cookie_source: None,
+            profile: None,
+        }),
+        CookieIntent::None => {
+            if existing.is_some() && active_known && !session_active {
+                Some(RegistryMeta {
+                    kind: SessionKind::Managed,
+                    cookie_sync: false,
+                    cookie_source: None,
+                    profile: None,
+                })
+            } else {
+                None
+            }
+        }
     }
 }
 
