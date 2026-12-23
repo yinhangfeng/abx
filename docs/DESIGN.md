@@ -71,10 +71,11 @@ Playwright `storageState` 兼容 JSON：`{ "cookies": [...], "origins": [] }`。
 { "version": 1, "sessions": { "<name>": { "cookieSync": true, "kind": "managed"|"external", "cookieSource": "mac-1", "profile": "node:mac-1", "updatedAt": 1700000000 } } }
 ```
 
-- `abw` 仅在显式 `--state node:<source-uid>` 或 `--profile node:<source-uid>` 时进入 managed Cookie（刷新对应远端 source 快照）→ `managed` + `cookieSync=true`，且始终记录稳定 uid `cookieSource=<source-uid>`（即使该 uid 是默认 source）；`--profile node:` 额外记录 `profile="node:<source-uid>"`，用于活跃 session 复用与占用校验（同 session 不同 profile、同 profile 其他活跃 session、`--state` 接管均退出码 2；活跃 session 的普通后续命令保留归属元数据）；未指定节点选择器时不注入 `--state`、也不写注册表（仅清理“已有归属且确认已不活跃”的条目）；
+- `abw` 仅在显式 `--state node:<source-uid>` 或 `--profile node:<source-uid>` 时进入 managed Cookie（刷新对应远端 source 快照）→ `managed` + `cookieSync=true`，且始终记录稳定 uid `cookieSource=<source-uid>`（即使该 uid 是默认 source）；`--profile node:` 额外记录 `profile="node:<source-uid>"`，用于活跃 session 复用与占用校验（同 session 不同 profile、同 profile 其他活跃 session、`--state` 接管均退出码 2；仍在占用托管 profile 的活跃 session 切换外部目标/原生 profile 也退出码 2，需先 close；活跃 session 的普通后续命令保留归属元数据）；未指定节点选择器时不注入 `--state`、也不写注册表（仅清理“已有归属且确认已不活跃”的条目）；
 - `abw --no-cookie-sync` → `disabled`（`managed` + `cookieSync=false`，不注入）；活跃或活跃状态未知时保留已有 `cookieSource`/`profile`，再用 `--state`/`--profile node:` 即恢复 `true`。`ABX_NO_COOKIE_SYNC` 已移除（仅提示）。
 - 原生 `--profile` / 显式 `--state` / `AGENT_BROWSER_STATE` → `disabled`（`managed` + `cookieSync=false`，清空来源与 profile）；
 - `--cdp` / `--remote` / `--node` / `--auto-connect` → `external`（不注入、不导出）。
+- `--state` 只有在注册表 `cookieSource` 与本次一致时才允许继续；活跃 session 无来源记录（`--remote`/原生 profile/旧版本启动）退出码 2，避免 watcher 按新来源把 Cookie 注入未知浏览器。
 - 只有 `kind=managed && cookieSync=true` 的活跃 session 会被 `abx watch` / `abx inject --all-managed` 注入；不活跃条目会被清理。默认 watcher / `inject --all-managed` 加载默认/旧（`None`）分组与全部 source 分组，按 session 的 `cookieSource` 精确匹配；已知但加载失败记 `source-unavailable`，未知来源记 `other-source`；显式 `--source <uid>` 仍为单 source 模式，不匹配记 `other-source`。
 
 ### 3.3 CDP 注入

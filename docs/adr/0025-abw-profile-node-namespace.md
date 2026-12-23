@@ -112,3 +112,21 @@ alpha.18 及之前的实现以“argv 里有没有 `--session`”决定是否写
 同批修正：`abw nodes` / `abw cookie-sources` 的 `--json` 错误也输出 envelope，`cookie-sources`
 把“没有 source”与“读不到目录”区分开（后者退出 1）；`abw nodes` 新增 `COOKIE` 列 /
 `cookieUpdatedAt`；`--strict-cookie-sync` 无选择器时提示已忽略；无参数时只打印短用法。
+
+## 补充（alpha.20）：收紧活跃 session 的来源与 profile 切换校验
+
+alpha.19 的换源拒绝只在注册表记录了 `cookieSource` 时生效：活跃 session 若由 `--remote`、
+原生 `--profile` 或旧版本启动（条目无来源，甚至没有条目），`--state node:<uid>` 会被静默
+接受并把注册表改写成 `managed/true/<uid>`，随后 `abx watch` 按新来源续注，正好造成跨来源
+混用。本版补齐两点：
+
+- **来源必须可证明**：活跃 session 上 `--state node:<uid>` 只在注册表 `cookieSource` 等于
+  本次 uid 时继续（剥离重复 `--state`）。换 source，或注册表没有来源记录，一律退出 2，
+  提示先 `close` 或使用新的 `--session`。`--remote` 建立的 external 条目不能靠 `--state`
+  被“认领”为托管；`--no-cookie-sync` 也不再抹掉仍活跃的外部目标的 `external` 标签。
+- **profile 占用不能提前释放**：仍占用托管 profile 的活跃 session 切换到外部目标或原生
+  `--profile` 时退出 2（先 `close`）。此前 `Detach` 会在启动前清空 `profile` 记录，若旧
+  Chrome 仍在运行，另一个 session 可能并发启动同一 user-data-dir 并损坏 profile。
+
+`session list` 探测失败的降级保持 alpha.19 行为：profile 模式 fail-closed；state 模式告警后
+继续（无法判断活跃性时不做额外拒绝），文档已明确这一点。
