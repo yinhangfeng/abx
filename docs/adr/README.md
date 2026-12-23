@@ -27,3 +27,4 @@
 | [0021](0021-stable-node-uid-and-display-name.md) | 节点稳定 uid 与可修改显示名分离 | 已接受 |
 | [0022](0022-chrome-devtools-active-port.md) | 适配 Chrome 144+ 的 DevToolsActivePort 远程调试端点 | 已接受 |
 | [0023](0023-session-persistent-abw-forwarder.md) | `abw --node` 使用 session 级常驻本地转发器 | 已接受 |
+| [0024](0024-remove-abw-local-cookie-export.md) | 移除 `abw` 本机 Chrome Cookie 导出/注入，保留跨节点快照同步 | 已接受 |

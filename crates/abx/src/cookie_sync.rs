@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use abx_core::config::{COOKIE_SINK_PORT, Config, CookieSyncMode};
-use abx_core::state::{CHROME_EPOCH_OFFSET_SECS, SidecarRow, StateBuildStats};
+use abx_core::state::{CHROME_EPOCH_OFFSET_SECS, SidecarRow};
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
@@ -482,33 +482,6 @@ pub fn sync_options_for_source(
         force,
         now_unix_secs: unix_now(),
     })
-}
-
-/// `abw` 本机 Chrome 登录态的专用 state 路径。
-///
-/// - source 角色：与默认 `state_path` 相同（`<cache>/state.json`）；
-/// - 其他角色（sink/off）：独立放在 `<cache>/states/@local.json`，避免覆盖要推送给
-///   远端 sink 的默认快照或 sink 上默认 source 的 state。
-#[must_use]
-pub fn local_state_path(loaded: &LoadedConfig) -> PathBuf {
-    if loaded.config.node.cookie_sync == CookieSyncMode::Source {
-        loaded.state_path().to_path_buf()
-    } else {
-        loaded.paths.cache_dir.join("states").join("@local.json")
-    }
-}
-
-/// 构造本机 Chrome 导出的 state 写入选项（不读取 sidecar）。
-#[must_use]
-pub fn local_sync_options(loaded: &LoadedConfig) -> crate::sync::SyncOptions {
-    crate::sync::SyncOptions {
-        state_path: local_state_path(loaded),
-        sidecar_db: loaded.sidecar_db().to_path_buf(),
-        rules: loaded.rules.clone(),
-        max_cookies: loaded.max_cookies,
-        force: true,
-        now_unix_secs: unix_now(),
-    }
 }
 
 /// 把一条 `agentcookie export` 结果转换为 sidecar 行（保留 host-only/domain、Secure、
@@ -1435,23 +1408,6 @@ pub async fn export_local_cookies(home: &Path) -> Result<Vec<ExportedCookie>> {
     tokio::task::spawn_blocking(move || export_local_cookies_blocking(&home_owned))
         .await
         .context("agentcookie export 任务失败")?
-}
-
-/// 按需导出本机 Chrome Cookie 并写入 storageState（不创建本地 sidecar）。
-///
-/// 每次调用都会重新导出并覆盖目标 state；即使导出结果为空也写入空 state，
-/// 从而反映用户在 Chrome 中已退出登录。state 文件由 [`crate::sync::write_state_rows`]
-/// 以 `0600` 原子写入。
-///
-/// # Errors
-///
-/// agentcookie 缺失/失败、输出非法或写入 state 失败时返回错误。
-pub fn refresh_local_state(loaded: &LoadedConfig) -> Result<StateBuildStats> {
-    let options = local_sync_options(loaded);
-    let cookies = export_local_cookies_blocking(&loaded.paths.home)?;
-    let rows: Vec<SidecarRow> =
-        cookies.iter().map(|cookie| exported_cookie_row(cookie, options.now_unix_secs)).collect();
-    crate::sync::write_state_rows(&options, &rows)
 }
 
 /// 是否配置了可用的 source 目标（供 init/status 提示）。

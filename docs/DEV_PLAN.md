@@ -212,7 +212,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 
 **M3.1 参数解析与目标解析**
 
-- `abw [--no-cookie-sync] [--strict-cookie-sync] [--session-scope <worktree|cwd|git-root|off>] [--cookie-source <node-id|@local>] [--remote [port|host:port]] <agent-browser 参数...>`，`--` 强制后续透传。
+- `abw [--no-cookie-sync] [--strict-cookie-sync] [--session-scope <worktree|cwd|git-root|off>] [--cookie-source <source-uid>] [--remote [port|host:port]] <agent-browser 参数...>`，`--` 强制后续透传。
 - 真实 `agent-browser` 解析顺序：`ABX_AGENT_BROWSER` → 配置 `agent_browser_path` → PATH 中 `agent-browser` → 报错（退出码 127，提示 `npm i -g agent-browser` 或设置 `ABX_AGENT_BROWSER`），并且必须跳过自己的 shim（若解析到的路径指向 abw 自身）。
 - 纯逻辑放 `abx-core::wrapper`（解析/参数拼装），单测覆盖所有参数组合。
 

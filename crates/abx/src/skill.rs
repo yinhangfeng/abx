@@ -153,22 +153,22 @@ fn rewrite_frontmatter_name(text: &str, skill_name: &str) -> String {
 /// 「abx 扩展」章节内容（中文）。
 #[must_use]
 pub fn extension_section() -> &'static str {
-    r#"## abx 扩展（abw cookie 同步）
+    r#"## abx 扩展（跨节点 cookie 同步）
 
-本节由 `abx` 追加。`abw` 是 agent-browser 的 wrapper：为新建受管 session 按 Cookie 来源刷新/导出 storageState，并注入
-`--state <statePath>`，让新启动的独立浏览器带上登录 cookie。
+本节由 `abx` 追加。`abw` 是 agent-browser 的 wrapper：在 cookie sink 上为新建受管 session 按远端 source 快照刷新
+storageState 并注入 `--state <statePath>`；同机使用本机 Chrome 登录态请直接用 agent-browser 原生 `--profile`，不要通过 abx 复制本机 Cookie。
 
 ### Cookie 来源、同步与关闭
 
-- 来源统一用 `--cookie-source <source-uid|@local>`（或 `ABX_COOKIE_SOURCE`；不再接受特殊值 `default`）：
-  - `@local` 或等于本机 `[node].id`：本机 Chrome。source 角色默认即此；按需调用本机 `agentcookie export` 导出，直接生成 state，不创建 sidecar，用户无需手工运行 `agentcookie export`、`abx sync` 或构造 sidecar。
-  - 其他 source uid（source 节点稳定 uid）：sink 上该 source 的快照（sidecar）；省略时 sink 默认用默认 source 快照，off 角色默认不注入。
-- 本机导出时机与安全：仅新建受管 session 且最终注入 `--state` 时导出；每次新 session 都重新导出覆盖（空导出也写空 state，反映已登出）；已运行 session 的后续命令、信息命令、外部目标、`--no-cookie-sync`、显式 state 不导出。state 权限 `0600`（目录 `0700`），错误/日志不打印 Cookie 值；导出失败默认告警且本次不注入旧 state，`--strict-cookie-sync` 退出 1。source 上用普通 `~/.cache/abx/state.json`，sink/off 上显式本机来源用独立 `~/.cache/abx/states/@local.json`，注册表记 `cookieSource="@local"`（watcher 跳过，不被远端快照覆盖）。
-- 本机读取独立于远端推送授权：不会因为本机 `abw` 读 Chrome 就把 Cookie 发给远端；`send_cookie=off` 仍是出站边界。sink 上使用 `@local` 需该机有可用 agentcookie（`abx init` 默认只在 source 安装，可设 `ABX_AGENTCOOKIE`）。本机导出不改动常驻 source worker“无可用目标不读 Chrome”的优化。
+- 跨节点来源用 `--cookie-source <source-uid>`（或 `ABX_COOKIE_SOURCE`；不再接受特殊值 `default`；`@local` 与本机 `[node].id` 已移除并返回错误，提示改用原生 `--profile` 或 `--remote`）：
+  - `<source-uid>`（source 节点稳定 uid）：sink 上该 source 的快照（sidecar）；省略时 sink 默认用默认 source 快照，source/off 角色默认不注入（session 记为 disabled）。
+- 刷新时机与安全：仅新建受管 session 且最终注入 `--state` 时先刷新对应 source 快照；刷新失败默认告警并继续启动（state 不存在时本次不注入），`--strict-cookie-sync` 退出 1。state 权限 `0600`（目录 `0700`），错误/日志不打印 Cookie 值。默认 source 使用 `~/.cache/abx/state.json`，非默认 source 使用 `~/.cache/abx/states/<source-uid>.json`，注册表记录非默认 `cookieSource=<source-uid>`（默认 source 不记录）；`abx watch` 只注入归属匹配的 managed session。
+- 跨节点链路：source 节点（默认 macOS）的常驻 source worker 在 `send_cookie=on` 授权后调用本机 `agentcookie export`，经节点网络加密推送快照到 sink 的 sidecar；`abw` 自身不调用 `agentcookie`、不读取本机 Chrome。`send_cookie=off` 仍是出站边界。
+- 同机使用 Chrome 登录态：使用 agent-browser 原生 `--profile <name|path>`（复制本机 Chrome profile 为临时只读快照，可用于独立 session；`abw` 原样透传），或 `--remote`/`--auto-connect` 连接运行中的 Chrome。source/off 角色运行 `abw --profile ...` 默认不注入 `--state`；sink 上使用原生 profile 时加 `--no-cookie-sync`，避免同时注入远端快照。
 - 关闭同步：`abw --no-cookie-sync open ...` 或设置 `ABX_NO_COOKIE_SYNC=1`；不读取/刷新/不注入 `--state`，该 session 记为
   `disabled`（`abx watch` 不会碰它）；与 `--cookie-source`/`--strict-cookie-sync` 互斥。
-- 自己管理 state：显式传 `--state <file>` 或设置 `AGENT_BROWSER_STATE` 时 abw 不覆盖、不刷新、不导出（也不会被 watcher 注入）；不能与 CLI Cookie 参数同时使用。
-- `--strict-cookie-sync`：state 同步/本机导出失败时直接退出 1（默认只告警并继续启动，本机导出失败且无旧 state 注入）；仅 managed Cookie 模式有效。
+- 自己管理 state：显式传 `--state <file>` 或设置 `AGENT_BROWSER_STATE` 时 abw 不覆盖、不刷新（也不会被 watcher 注入）；不能与 CLI Cookie 参数同时使用。
+- `--strict-cookie-sync`：state 快照同步失败时直接退出 1（默认只告警并继续启动）；仅 managed Cookie 模式有效。
 - 查询：`abw cookie-sources [--json]` 查看 sink 上可用 source 与默认 source；`abw nodes [--hub <HUB>] [--all] [--json]` 查询可连接节点 Chrome。
 
 ### session 规范
@@ -186,12 +186,12 @@ pub fn extension_section() -> &'static str {
 ### 什么时候不要同步
 
 - 测试账号、公开浏览、临时验证等不需要登录态的场景：使用 `--no-cookie-sync`。
+- 同机 Chrome 登录态：用 agent-browser 原生 `--profile <name|path>`（如 `abw --profile Default --session <name> open <url>`；sink 上加 `--no-cookie-sync`）或 `--remote`/`--auto-connect` 连接运行中的 Chrome。
 - 外部 Chrome 目标（`--cdp <port|url>`、`--auto-connect`、`--remote`、`--node`）：连接已有浏览器，不导出/不注入 Cookie，也不新起浏览器，session 记为 `external`，永不注入。四者最多选一种（`--node` 另不能与 `--pin-tab`），且不能与任何 Cookie 参数或显式 `--state` 同时使用（CLI 冲突退出码 2）。`--remote` 只连接本机正在运行的 Chrome 调试端口，不能替代“新起独立浏览器带登录态”。
 
 ### 运行中刷新 cookie
 
-- 本机 Chrome 登录态只在新建受管 session 时导出并注入；已运行 session 不会自动从本机 Chrome 持续同步，watcher 也不会覆盖 `cookieSource="@local"` 的 session。
-- `abx watch`：常驻监听默认 source 的 sidecar 变化，只给活跃且属于当前 source 的 `managed` session 增量注入；非默认 source 用 `abx watch --source <source-id>`。
+- 跨节点快照在 sink 上由 `abx watch` 增量刷新：常驻监听默认 source 的 sidecar 变化，只给活跃且属于当前 source 的 `managed` session 注入；非默认 source 用 `abx watch --source <source-id>`。同机 `--profile` 是 agent-browser 的 profile 快照，不会因 Chrome 后续变化自动同步。
 - 手动注入一次：`abx inject --session <name>`、`abx inject --cdp <url>`、`abx inject --all-managed`；
   加 `--dry-run`（`abx watch --dry-run`）只列出将注入的 session 与跳过原因，不发 CDP。
 
@@ -209,7 +209,7 @@ pub fn extension_section() -> &'static str {
   用 `abx node peer set <目标名> --send-cookie on|off --allow-chrome on|off` 调整出站 cookie / 入站 Chrome 权限，
   `abx node peer on|off|remove <目标名>` 启停或删除。本机 Chrome 入站策略用 `abx node chrome-access [all|allowlist]` 查看/设置（默认 `all`）；
   `allowlist` 时仅放行已启用 `--allow-chrome on` 的来源节点。多个 source 推同一 sink 时首个成功推送者为默认，其他 source 用
-  `abw --cookie-source <source-uid|@local>` / `ABX_COOKIE_SOURCE` 选择（source 以稳定 uid 上报；旧版显示名默认 source 会在升级后首次认证推送时自动迁移），`abx sync|watch|inject` 支持 `--source`。
+  `abw --cookie-source <source-uid>` / `ABX_COOKIE_SOURCE` 选择（source 以稳定 uid 上报；旧版显示名默认 source 会在升级后首次认证推送时自动迁移），`abx sync|watch|inject` 支持 `--source`。
 - 查看状态与排错：`abx hub nodes`、`abx status`、`abx doctor`（均支持 `--json`）。
 - 连接另一台机器的 Chrome：`abw --node <节点id[:port]> open https://example.com`，展开为本地转发 +
   `--cdp <本地端口> --pin-tab`；目标 Chrome 需先打开 `chrome://inspect/#remote-debugging` 并开启
@@ -220,14 +220,14 @@ pub fn extension_section() -> &'static str {
 
 ### 排错
 
-- `abx doctor`：检查 agent-browser、agentcookie（source 必需；sink 仅在使用 `--cookie-source @local` 时需要）、默认 source sidecar / state 新鲜度、systemd/LaunchAgent、注册表、节点网络与 skill。
+- `abx doctor`：检查 agent-browser、agentcookie（仅 source 节点跨节点推送需要）、默认 source sidecar / state 新鲜度、systemd/LaunchAgent、注册表、节点网络与 skill。
 - `abx status`：查看 state / sidecar 摘要、managed session 数与最后注入时间。
-- `abx agentcookie version`：确认托管的 agentcookie 可用（source 节点找不到时运行 `abx init`；sink 上仅使用 `@local` 时需要，可设置 `ABX_AGENTCOOKIE`）。
-- 本机 Chrome 登录态没进新浏览器：确认普通 `abw --session <name> open <url>`（source）或 `--cookie-source @local`（sink），查看是否有导出失败告警；`--remote` 是连接已有 Chrome，不验证新浏览器登录态。
+- `abx agentcookie version`：确认托管的 agentcookie 可用（source 节点找不到时运行 `abx init`，或设置 `ABX_AGENTCOOKIE`）；sink 不需要 agentcookie。
+- 同机 Chrome 登录态没进新浏览器：确认使用 agent-browser 原生 `--profile <name|path>`（如 `abw --profile Default --session <name> open <url>`；sink 上同时加 `--no-cookie-sync`），用 `abw profiles` 查看可用 profile；`--remote`/`--auto-connect` 连接已有 Chrome，不注入 Cookie，不能验证新浏览器登录态。跨节点登录态缺失先运行 `abx doctor` / `abx status --json` 检查 source worker、sidecar 与 state。
 
 ### 局限
 
-- 只同步 cookie：不包含 localStorage / IndexedDB / 缓存；`--state` 只在浏览器首次启动时加载。本机导出的 state 作为缓存保留在 `~/.cache/abx`，下一次新 session 覆盖，不随浏览器退出删除（`abx uninstall` 保留数据与缓存）。
+- 只同步 cookie：不包含 localStorage / IndexedDB / 缓存；`--state` 只在浏览器首次启动时加载。跨节点 sink 的 state 作为缓存保留在 `~/.cache/abx`，下一次 sync 覆盖，不随浏览器退出删除（`abx uninstall` 保留数据与缓存）。同机 `--profile` 使用 agent-browser 自己复制的 profile 只读快照，不会持续同步 Chrome 后续变化，也不能跨机器使用。
 - DBSC（设备绑定会话凭据）站点（如 Google）无法通过复制 cookie 获得登录态（新起浏览器即使带 Cookie 也可能需要重新登录）。
 - cookie source / sink 与节点网络由管理员通过 `abx init` 统一部署：Linux / hub 默认 cookie sink，macOS node 默认 cookie source；快照经节点网络加密推送，无 agentcookie 远程同步或 `shared_secret`。不同 node 的稳定 uid 不同，显示名重复不会共用 sink 的 source 目录；旧版按显示名目录保留，默认指针随首次新 uid 推送迁移。
 
@@ -533,9 +533,9 @@ mod tests {
         let ext = extension_section();
         for kw in [
             "默认",
-            "--cookie-source <source-uid|@local>",
+            "--cookie-source <source-uid>",
             "ABX_COOKIE_SOURCE",
-            "states/@local.json",
+            "--profile",
             "abw cookie-sources",
             "abw nodes",
             "send_cookie=off",

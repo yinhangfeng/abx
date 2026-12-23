@@ -106,19 +106,6 @@ pub fn sync(options: &SyncOptions) -> Result<SyncOutcome> {
     Ok(outcome_base(true, Some(stats), true))
 }
 
-/// 直接从内存中的 sidecar 行生成并原子写入 state。
-///
-/// 供本机 Chrome 导出使用：不创建本地 SQLite sidecar，但复用与 `abx sync`
-/// 完全相同的过滤、属性映射和 `0600` 原子写入逻辑。
-///
-/// # Errors
-///
-/// 获取锁、生成 state JSON 或写入失败时返回错误。
-pub fn write_state_rows(options: &SyncOptions, rows: &[SidecarRow]) -> Result<StateBuildStats> {
-    let _guard = crate::lock::acquire_lock(&options.state_path, "state")?;
-    build_and_write_state(options, rows)
-}
-
 fn build_and_write_state(options: &SyncOptions, rows: &[SidecarRow]) -> Result<StateBuildStats> {
     let build_options =
         StateBuildOptions { max_cookies: options.max_cookies, rules: options.rules.clone() };
