@@ -104,13 +104,13 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 | 参数 | 行为 |
 | --- | --- |
-| 默认（未指定节点选择器） | 不注入任何远端 Cookie（session 记为 disabled），**不再默认使用首个/默认 source**；source/off/sink 一致 |
+| 默认（未指定节点选择器） | 不注入任何远端 Cookie，**不再默认使用首个/默认 source**；普通命令不改写注册表（仅当已有托管归属且确认 session 已不活跃时清理），source/off/sink 一致 |
 | `--state node:<source-uid>` | 一次性远端 source 快照：刷新对应 sidecar（`~/.agentcookie/sources/<source-uid>/cookies-plain.db`）后在命令前注入原生 `--state <cache>/states/<source-uid>.json`（显式节点选择器始终用稳定 uid 路径，即使该 uid 是默认 source）；`node:` 由 `abw` 消费，不透传给 agent-browser，不创建持久 profile；与原生 `--profile`/`--state`、`--no-cookie-sync`、外部目标及本机 `[node].id` 互斥/拒绝（退出码 2）；无快照退出码 1；旧 `--cookie-source` / `ABX_COOKIE_SOURCE` 已移除并返回迁移提示（退出码 2） |
 | `--profile node:<source-uid>` | 托管持久 Chrome profile：目录 `<data_dir>/profiles/node/<source-uid>`（默认 `~/.local/share/abx/profiles/node/<source-uid>`，`ABX_DATA_DIR` 可覆盖），首次自动创建并设 0700（拒绝符号链接/非目录）；实际向 agent-browser 传 `--profile <绝对路径>`（不透传 `node:`）；启动前用最新 state 静默执行 `state load` bootstrap，保留命令前后出现的全局 launch flags；运行中由 watcher 增量注入；远端同名 Cookie 覆盖本地，本地独有 Cookie 与非 Cookie 数据保留；与 `--state node:`、原生 `--profile`、`--no-cookie-sync`、显式 `--state`、外部目标互斥（退出码 2）；无快照/刷新失败非 strict 告警后用本地/空 profile 继续、strict 退出 1；bootstrap 失败非 strict 告警继续、strict 退出 1；活跃 session 须保持同一 profile，同 profile 被另一活跃 session 占用或 `--state` 接管时拒绝（退出码 2） |
 | 同机 Chrome 登录态 | 不经 abx 导出/注入：透传 agent-browser 原生 `--profile <name|path>`（非 `node:` 取值原样透传；把本机 Chrome profile 复制为临时只读快照，支持独立 session；不触发远端 Cookie 注入），或用 `--remote`/`--auto-connect` 连接运行中的 Chrome；`abw` 不调用 agentcookie 读取本机 Chrome（source 节点导出仅由后台 source worker 为跨节点推送执行） |
-| 跨节点快照刷新 | 显式 `--state node:<source-uid>` / `--profile node:<source-uid>` 会刷新对应 source 快照；state 模式无快照退出 1，刷新失败默认告警并剥离 `--state` 继续、strict 退出 1；profile 模式启动前用最新快照 bootstrap（已运行同一 session 复用时不重复 bootstrap），无快照或刷新失败非 strict 告警后继续、strict 退出 1；state 0600、profile 目录 0700；不打印 Cookie 值；信息命令/外部目标/显式 state/`--no-cookie-sync`/未指定节点选择器不刷新。两种显式节点模式的注册表均记录 `cookieSource=<source-uid>`；profile 模式另记 `profile="node:<source-uid>"` |
-| `--no-cookie-sync` / `ABX_NO_COOKIE_SYNC=1` | 不读取/刷新/注入，记录该 session 为 disabled（watcher 不碰）；显式 `--state node:<source-uid>` / `--profile node:<source-uid>` 优先于 `ABX_NO_COOKIE_SYNC=1`；CLI `--no-cookie-sync` 与节点选择器/`--strict-cookie-sync` 互斥（退出码 2），`ABX_NO_COOKIE_SYNC=1` 与 `--strict-cookie-sync` 互斥（退出码 2） |
-| `--strict-cookie-sync` | 远端快照同步失败时退出 1（默认只告警继续启动）；仅 managed Cookie 模式有效，不能与外部目标/显式 state/`--no-cookie-sync` 同时使用 |
+| 跨节点快照刷新 | 显式 `--state node:<source-uid>` / `--profile node:<source-uid>` 会刷新对应 source 快照；state 模式无快照退出 1，刷新失败默认告警并剥离 `--state` 继续、strict 退出 1；profile 模式启动前用最新快照 bootstrap（已运行同一 session 复用时不重复 bootstrap），无快照或刷新失败非 strict 告警后继续、strict 退出 1；state 0600、profile 目录 0700；不打印 Cookie 值；信息命令/外部目标/显式 state/`--no-cookie-sync`/未指定节点选择器不刷新。两种显式节点模式的注册表均记录 `cookieSource=<source-uid>`；profile 模式另记 `profile="node:<source-uid>"`。同一 session 的普通后续命令只要 session 活跃就保留归属；活跃 session 切换 source 退出 2，`session list` 探测失败时 profile fail-closed、state 仅在换 source 时拒绝 |
+| `--no-cookie-sync` | 不读取/刷新/注入，记录该 session 为 disabled（watcher 不碰）；session 活跃或活跃状态未知时保留已有 `cookieSource`/`profile`，之后在同一 session 再用 `--state`/`--profile node:<source-uid>` 即恢复 `cookieSync=true`；与节点选择器/`--strict-cookie-sync`/外部目标互斥（退出码 2）。`ABX_NO_COOKIE_SYNC` 已移除：设置后仅打印一次提示，不再影响行为 |
+| `--strict-cookie-sync` | 远端快照同步失败或 profile bootstrap 失败时退出 1（默认只告警继续启动）；仅 managed Cookie 模式有效，不能与外部目标/显式 state/`--no-cookie-sync` 同时使用；未指定节点选择器时没有可校验步骤，提示后忽略（不报错） |
 | `--session-scope <worktree|cwd|git-root|off>` / `ABX_SESSION_SCOPE=<scope>` | 未显式传 `--session` / `AGENT_BROWSER_SESSION` 且不存在 `--session`/`--session=` 标志（含悬空形式）时，调用 `agent-browser session id --scope <scope> --prefix abw-<scope>` 生成 session id 并注入 `--session <id>`（显式 `--session` / 环境变量优先）；`off` 关闭；CLI 优先于环境变量，CLI 非法/缺值或非信息命令的环境变量非法退出码 2；信息命令不触发推导且不解析 `ABX_SESSION_SCOPE`；`--no-cookie-sync` / 显式 `--state` / 外部 Chrome 目标下仍生成并注入 session（分别注册为 disabled / external，不做 Cookie 注入）；推导失败或返回空/非法 id 时告警并回退默认 session（未隔离），注册表顶层记录 `sessionScopeFallback`（含 `scope` 与 `updatedAt`）；合法 id 允许 ASCII 字母数字与 `-_.`、长度 1–128、不能以 `-`/`.` 开头；推导子进程 10s 超时 |
 | 用户已显式传 `--state` 或设置 `AGENT_BROWSER_STATE` | 不覆盖、不刷新、记为 disabled；与 CLI Cookie 参数互斥（退出码 2） |
 | `--cdp <v>` / `--auto-connect` | 外部 Chrome 目标：不导出/不注入/不刷新，记录为 external |
@@ -125,14 +125,15 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 
 **session 注册表**（`~/.cache/abx/sessions.json`，0600）
 
-- 每次 `abw` 调用（非 `--help`/`--version` 等纯信息命令）记录/更新当前 session 名：
-  - `cookieSync: true|false`
-  - `kind: managed|external`
-  - `cookieSource`（显式 `--state node:` / `--profile node:` 时记录稳定 uid；未指定选择器或旧 session 为 `None`）
-  - `profile`（仅 `--profile node:<source-uid>` 时记录 `node:<uid>`，用于占用/复用校验；活跃 session 的普通后续命令不清除）
-  - 最近活动时间
-- session 名解析：`--session <name>` > `AGENT_BROWSER_SESSION` > （开启 `--session-scope <worktree|cwd|git-root>` / `ABX_SESSION_SCOPE=<scope>` 且没有 `--session`/`--session=` 标志时）按作用域自动生成的 session > 默认（agent-browser 的默认 session 名）；若无法确定则只做 state 注入，不做注册。
-- 同名 session 后续用 `--no-cookie-sync` 启动时覆盖为 disabled；`abw --no-cookie-sync` 对已存在且活跃的 session 不执行注入。
+- 写入由本次命令的 Cookie 意图决定（不再以“argv 里有没有 `--session`”为准），key 为实际挂载的 session 名：
+  - 显式选择（`--state node:` / `--profile node:`）：`cookieSync=true`、`kind=managed`、`cookieSource=<uid>`；profile 模式另记 `profile="node:<uid>"`。
+  - `--no-cookie-sync`：`cookieSync=false`；session 活跃或活跃状态未知时保留已有 `cookieSource`/`profile`，确定不活跃时清空。之后在同一 session 再用 `--state`/`--profile node:<uid>` 会把 `cookieSync` 恢复为 true。
+  - 原生 `--profile`/`--state`、`--remote`/`--node`/`--cdp`/`--auto-connect`：清空归属，分别记 `managed`/`false` 或 `external`。
+  - 普通命令：不写注册表；仅当该 session 已有条目且确认不活跃时清理归属（浏览器会被重新拉起且不带托管 profile/state）。
+- 已活跃 session 不允许切换 `cookieSource`（退出码 2）；`session list` 探测失败时 profile 模式 fail-closed，state 模式仅在换 source 时拒绝。
+- session 名解析：`--session <name>` > `AGENT_BROWSER_SESSION` > （开启 `--session-scope <worktree|cwd|git-root>` / `ABX_SESSION_SCOPE=<scope>` 且没有 `--session`/`--session=` 标志时）按作用域自动生成的 session > `default`（agent-browser 的默认 session 名）；注册表始终以该名字为 key。
+- `--state` 建立的托管归属算持续托管：后续普通命令不重复注入 `--state`，但注册表保留来源，watcher 继续按 `cookieSource` 续注。
+- 探测失败且仍注入 `--state` 时打印一次“页面可能被重置”的告警。
 - watcher 周期清理已不活跃的注册项。
 
 ### F4 state 生成（`abx sync`）
