@@ -1,6 +1,6 @@
 # 0016：移除 agentcookie 远程同步，改由 abx 节点网络原生传输 cookie
 
-- 状态：已接受（取代 [0013](0013-derive-agentcookie-shared-secret.md)，并修订 [0015](0015-node-multi-hub-cookie-targets.md) 的逐目标转发与服务设计）
+- 状态：已接受（`abw` 参数与默认行为由 0024、0025 修订）（取代 [0013](0013-derive-agentcookie-shared-secret.md)，并修订 [0015](0015-node-multi-hub-cookie-targets.md) 的逐目标转发与服务设计）
 - 日期：2026-12-21
 - 相关：`docs/adr/0012-unified-node-network-cookie-remote.md`、`docs/adr/0015-node-multi-hub-cookie-targets.md`、`crates/abx/src/cookie_sync.rs`、`crates/abx-core/src/{config.rs,registry.rs,wrapper.rs}`、`crates/abx/src/tunnel/{node.rs,hub.rs}`、`crates/abx/src/{inject.rs,watch.rs,init.rs,templates.rs,status.rs,doctor.rs}`、`crates/abx/src/bin/{abx.rs,abw.rs}`
 

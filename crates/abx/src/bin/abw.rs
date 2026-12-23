@@ -1,4 +1,5 @@
-//! `abw`：agent-browser 的 wrapper。sink 上默认先同步远端 cookie 快照再注入 `--state`，可关闭。
+//! `abw`：agent-browser 的 wrapper。显式 `--profile node:<source-uid>` 时同步对应远端
+//! cookie 快照并注入 `--state`；省略时不注入远端 Cookie。
 //!
 //! 纯逻辑（参数解析、拼装与 session 归类）在 `abx_core::wrapper`；这里只做配置加载、
 //! 刷新 state、写注册表与 spawn agent-browser。
@@ -9,7 +10,6 @@ use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use abx::agent_browser::{AgentBrowser, SessionQuerier};
 use abx::config::LoadedConfig;
 use abx::registry::RegistryStore;
-use abx_core::config::CookieSyncMode;
 use abx_core::paths::Paths;
 use abx_core::wrapper::{
     CookieSource, FLAG_AUTO_CONNECT, FLAG_CDP, FLAG_STATE, LaunchMode, Plan, PlanInput, RemoteSpec,
@@ -21,7 +21,7 @@ use abx_core::wrapper::{
 const HELP: &str = "\
 --- abw 扩展 ---
 
-abw — agent-browser wrapper（按需准备 Cookie state 并注入 --state）
+abw — agent-browser wrapper（按需准备远端 Cookie state 并注入 --state）
 
 用法:
   abw [选项] [--] <agent-browser 参数...>
@@ -31,16 +31,16 @@ abw — agent-browser wrapper（按需准备 Cookie state 并注入 --state）
   abw skill uninstall [--dry-run]
 
 Cookie 来源（跨节点快照）:
-  --cookie-source <NODE_ID>
-                            指定 sink 上某个远端 source 节点的 Cookie 快照
-                            省略时按角色：sink→默认 source 快照；source/off→不注入。
-                            也可用环境变量 ABX_COOKIE_SOURCE
-                            本机 Chrome 登录态请使用 agent-browser 原生 --profile（如
-                            `abw --profile Default --session s ...`；source/off 默认不注入，
-                            sink 上可配合 --no-cookie-sync），或用 --remote/--auto-connect
-                            连接运行中的 Chrome；不再接受 @local 或本机节点 id
+  --profile node:<SOURCE_UID>
+                            使用指定远端 source 节点在 sink 上的 Cookie 快照：abw 消费该
+                            参数并注入对应 --state（不向 agent-browser 透传）。
+                            省略时不注入任何远端 Cookie（不再默认使用首个 source）。
+                            本机 Chrome 登录态请使用 agent-browser 原生 --profile
+                            <name|path>（如 `abw --profile Default --session s ...`，
+                            原样透传），或用 --remote/--auto-connect 连接运行中的 Chrome；
+                            不再支持 --cookie-source、ABX_COOKIE_SOURCE、@local 或本机节点 id
   --no-cookie-sync          关闭 Cookie 快照刷新/注入，并把 session 标记为 disabled；
-                            也可用环境变量 ABX_NO_COOKIE_SYNC=1
+                            也可用环境变量 ABX_NO_COOKIE_SYNC=1（显式节点 profile 优先）
   --strict-cookie-sync      刷新 Cookie 快照失败时中止（默认只告警并继续启动）
 
 外部 Chrome 目标（连接原浏览器，不导出/不注入 Cookie，也不新起浏览器）:
@@ -72,17 +72,19 @@ Session:
                             查询当前可连接的节点 Chrome（默认只显示 online 且允许访问的节点；
                             --all 同时显示离线/被拒绝节点及原因）
   abw cookie-sources [--json]
-                            查询 sink 上可用的 cookie source 与默认 source
+                            查询 sink 上可用的 cookie source（供 --profile node:<source-uid>
+                            选择；DEFAULT 仅影响未指定 --source 的 abx sync/watch）
 
 其他子命令:
   skill install|uninstall   管理改版 agent-browser skill（见 abw skill --help）
 
-默认行为: sink 上对新建受管 session 刷新远端 source 快照并注入 --state；source/off
-默认不注入；已运行 session 的后续命令不重复注入。显式 --state / AGENT_BROWSER_STATE
-不会被覆盖。其余参数
-（包括 --session、--state、`<子命令> --help` 等）原样透传给 agent-browser；
-`--` 之后的内容一律透传。信息命令 `abw skills get core` /
-`abw session id --scope worktree` 不刷新 state、不注入 --state。
+默认行为: 未指定 `--profile node:<source-uid>` 时不读取/刷新/注入任何远端 Cookie；
+显式指定时刷新对应 source 快照并给新建受管 session 注入 `--state`；已运行 session 的
+后续命令不重复注入。原生 `--profile <name|path>` 原样透传给 agent-browser，不触发
+远端 Cookie 注入。显式 --state / AGENT_BROWSER_STATE 不会被覆盖。其余参数（包括
+--session、--state、`<子命令> --help` 等）原样透传给 agent-browser；`--` 之后的内容
+一律透传。信息命令 `abw skills get core` / `abw session id --scope worktree` 不刷新
+state、不注入 --state。
 
 常驻转发器在无活跃本地连接 1 小时后自动退出（ABX_FORWARD_IDLE_SECS 可调整秒数，
 0 表示禁用空闲回收）；通过 abw 执行 close / close --all 时会立即停止。同一 session
@@ -147,12 +149,12 @@ fn print_help(exit: ExitCode) -> ExitCode {
     exit
 }
 
-/// 当前受管 session 使用的 Cookie 来源（已按配置角色解析）。
+/// 当前受管 session 使用的远端 Cookie 来源。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CookieChoice {
-    /// sink 上某个远端 source 快照；None 表示默认 source。
-    Snapshot(Option<String>),
-    /// `cookie_sync=off` / `source` 且未显式指定来源（或环境变量禁用）：不注入。
+    /// 显式 `--profile node:<source-uid>` 指定的远端 source 快照。
+    Snapshot(String),
+    /// 未指定节点 profile、显式 `--no-cookie-sync` 或环境变量禁用：不注入。
     Off,
 }
 
@@ -231,17 +233,14 @@ fn main() -> ExitCode {
     // 环境变量里的历史偏好不应破坏这些命令。
     let skip_cookie_selection =
         info_only || close_command || external_mode || explicit_state || parsed.no_cookie_sync;
-    let cookie_request = if skip_cookie_selection {
-        None
-    } else {
-        match resolve_cookie_source(&parsed) {
-            Ok(source) => source,
-            Err(err) => {
-                eprintln!("abw: {err}");
-                return ExitCode::from(2);
-            }
-        }
-    };
+    if !skip_cookie_selection
+        && std::env::var("ABX_COOKIE_SOURCE").is_ok_and(|value| !value.trim().is_empty())
+    {
+        eprintln!(
+            "abw: ABX_COOKIE_SOURCE 已移除；请改用 `--profile node:<source-uid>`（本机 Chrome profile 直接使用 `--profile <name|path>`）"
+        );
+        return ExitCode::from(2);
+    }
     let choice = if skip_cookie_selection {
         if info_only || close_command || external_mode || explicit_state {
             None
@@ -249,7 +248,7 @@ fn main() -> ExitCode {
             Some(CookieChoice::Off)
         }
     } else {
-        match resolve_cookie_choice(&loaded, &parsed, cookie_request.as_ref()) {
+        match resolve_cookie_choice(&loaded, &parsed) {
             Ok(choice) => Some(choice),
             Err(err) => {
                 eprintln!("abw: {err}");
@@ -264,7 +263,7 @@ fn main() -> ExitCode {
         Some(CookieChoice::Snapshot(source)) => {
             let options = match abx::cookie_sync::sync_options_for_source(
                 &loaded,
-                source.as_deref(),
+                Some(source.as_str()),
                 false,
             ) {
                 Ok(options) => options,
@@ -275,7 +274,9 @@ fn main() -> ExitCode {
             };
             state_path.clone_from(&options.state_path);
             registry_cookie_source =
-                abx::cookie_sync::normalized_source_key(&loaded, source.as_deref()).ok().flatten();
+                abx::cookie_sync::normalized_source_key(&loaded, Some(source.as_str()))
+                    .ok()
+                    .flatten();
             snapshot_options = Some(options);
         }
         Some(CookieChoice::Off) | None => {}
@@ -362,11 +363,9 @@ fn main() -> ExitCode {
                 if let Some(options) = &snapshot_options {
                     match abx::sync::sync(options) {
                         Ok(outcome) => {
-                            if let Some(source_id) = source
-                                && !outcome.sidecar_exists
-                            {
+                            if !outcome.sidecar_exists {
                                 eprintln!(
-                                    "abw: cookie source `{source_id}` 尚无快照（{} 不存在）",
+                                    "abw: cookie source `{source}` 尚无快照（{} 不存在）",
                                     options.sidecar_db.display()
                                 );
                                 return ExitCode::from(1);
@@ -389,7 +388,7 @@ fn main() -> ExitCode {
         plan.argv = strip_state_injection(&plan.argv, &state_path_text);
         plan.inject_state = false;
         eprintln!(
-            "abw: 警告：state 文件不存在（{}），本次不注入 --state；请检查 --cookie-source 或先运行 `abx sync`",
+            "abw: 警告：state 文件不存在（{}），本次不注入 --state；请检查 --profile node:<source-uid> 或先运行 `abx sync`",
             state_path.display()
         );
     }
@@ -767,7 +766,7 @@ fn validate_available_cookie_source(loaded: &LoadedConfig, source: &str) -> Resu
             .collect();
     let default = abx::cookie_sync::default_source(loaded).unwrap_or_else(|| "（无）".to_string());
     Err(format!(
-        "未知的 cookie source `{source}`；可用 source: {}；默认 source: {default}（可用 `abw cookie-sources` 查看）",
+        "未知的 cookie source `{source}`（`--profile node:<source-uid>`）；可用 source: {}；默认 source: {default} 仅影响未指定 --source 的 abx sync/watch（可用 `abw cookie-sources` 查看）",
         if available.is_empty() { "（无）".to_string() } else { available.join(", ") }
     ))
 }
@@ -1083,22 +1082,6 @@ fn run_list_cookie_sources(loaded: &LoadedConfig, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn resolve_cookie_source(parsed: &WrapperArgs) -> Result<Option<CookieSource>, String> {
-    if let Some(source) = &parsed.cookie_source {
-        return Ok(Some(source.clone()));
-    }
-    let Some(raw) =
-        std::env::var("ABX_COOKIE_SOURCE").ok().filter(|value| !value.trim().is_empty())
-    else {
-        return Ok(None);
-    };
-    CookieSource::parse(&raw).map(Some).map_err(|_| {
-        format!(
-            "无效的 ABX_COOKIE_SOURCE 取值 `{raw}`（需要远端 source 节点 id；本机 Chrome 登录态请使用 agent-browser 的 --profile 或 abw --remote/--auto-connect）"
-        )
-    })
-}
-
 fn local_node_id(loaded: &LoadedConfig) -> Option<&str> {
     loaded.config.node.id.as_deref().map(str::trim).filter(|value| !value.is_empty())
 }
@@ -1106,30 +1089,20 @@ fn local_node_id(loaded: &LoadedConfig) -> Option<&str> {
 fn resolve_cookie_choice(
     loaded: &LoadedConfig,
     parsed: &WrapperArgs,
-    request: Option<&CookieSource>,
 ) -> Result<CookieChoice, String> {
     if parsed.no_cookie_sync {
         return Ok(CookieChoice::Off);
     }
-    let env_no_cookie_sync = std::env::var("ABX_NO_COOKIE_SYNC").is_ok_and(|v| is_truthy(&v));
-    if request.is_none() && env_no_cookie_sync {
+    let Some(CookieSource::Node(id)) = &parsed.cookie_source else {
         return Ok(CookieChoice::Off);
+    };
+    if local_node_id(loaded) == Some(id.as_str()) {
+        return Err(format!(
+            "本机节点 `{id}` 不能作为 --profile node:<source-uid>；本机 Chrome 登录态请使用原生 --profile <name|path> 或 --remote/--auto-connect"
+        ));
     }
-    match request {
-        Some(CookieSource::Node(id)) => {
-            if local_node_id(loaded) == Some(id.as_str()) {
-                return Err(format!(
-                    "本机节点 `{id}` 不能作为 --cookie-source；本机 Chrome 登录态请使用 agent-browser 的 --profile 或 abw --remote/--auto-connect"
-                ));
-            }
-            validate_available_cookie_source(loaded, id)?;
-            Ok(CookieChoice::Snapshot(Some(id.clone())))
-        }
-        None => match loaded.config.node.cookie_sync {
-            CookieSyncMode::Source | CookieSyncMode::Off => Ok(CookieChoice::Off),
-            CookieSyncMode::Sink => Ok(CookieChoice::Snapshot(None)),
-        },
-    }
+    validate_available_cookie_source(loaded, id)?;
+    Ok(CookieChoice::Snapshot(id.clone()))
 }
 
 fn resolve_session_scope(parsed: &WrapperArgs) -> Result<Option<SessionScope>, String> {

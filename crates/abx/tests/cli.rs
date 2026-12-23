@@ -140,6 +140,8 @@ fn abw_help_lists_wrapper_flags() {
     let out = Command::new(env!("CARGO_BIN_EXE_abw")).arg("--help").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--profile node:<SOURCE_UID>"));
+    assert!(stdout.contains("不再默认使用首个 source"));
     assert!(stdout.contains("--no-cookie-sync"));
     assert!(stdout.contains("--remote"));
     assert!(stdout.contains("--session-scope"));
@@ -502,6 +504,20 @@ exit \"${FAKE_EXIT:-0}\"\n",
 }
 
 #[cfg(unix)]
+fn create_source_sidecar(home: &Path, source_id: &str, rows: &[(&str, &str, &str, i64)]) {
+    create_sidecar(
+        &home.join(".agentcookie/sources").join(source_id).join("cookies-plain.db"),
+        rows,
+    );
+}
+
+#[cfg(unix)]
+#[expect(clippy::unwrap_used, reason = "测试辅助函数：准备/读取数据失败即 panic")]
+fn mark_default_source(home: &Path, source_id: &str) {
+    fs::write(home.join(".agentcookie/sources/default"), format!("{source_id}\n")).unwrap();
+}
+
+#[cfg(unix)]
 #[expect(clippy::unwrap_used, reason = "测试辅助函数：准备/读取数据失败即 panic")]
 fn read_argv(home: &Path) -> Vec<String> {
     let path = home.join("argv.txt");
@@ -524,24 +540,22 @@ fn read_registry(home: &Path) -> serde_json::Value {
 
 #[cfg(unix)]
 #[test]
-fn abw_default_injects_state_and_registers_managed() {
+fn abw_profile_node_injects_state_and_registers_managed() {
     let home = tempfile::tempdir().unwrap();
     write_node_config(home.path(), "sink");
     let fake = home.path().join("fake-agent-browser");
     write_fake_browser(&fake);
-    create_sidecar(
-        &home.path().join(".agentcookie/cookies-plain.db"),
-        &[(".example.com", "sid", "abc", 1)],
-    );
+    create_source_sidecar(home.path(), "mac-1", &[(".example.com", "sid", "abc", 1)]);
+    mark_default_source(home.path(), "mac-1");
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake)
         .env("FAKE_ARGV", home.path().join("argv.txt"))
-        .args(["--session", "s1", "open", "https://example.com"])
+        .args(["--profile", "node:mac-1", "--session", "s1", "open", "https://example.com"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let state_path = home.path().join(".cache/abx/state.json");
-    assert!(state_path.exists(), "默认应刷新 state");
+    assert!(state_path.exists(), "显式节点 profile 应刷新 state");
     assert_eq!(
         read_argv(home.path()),
         vec![
@@ -566,10 +580,8 @@ fn abw_session_scope_injects_derived_session_and_registers() {
     write_node_config(home.path(), "sink");
     let fake = home.path().join("fake-agent-browser");
     write_scope_fake_browser(&fake);
-    create_sidecar(
-        &home.path().join(".agentcookie/cookies-plain.db"),
-        &[(".example.com", "sid", "abc", 1)],
-    );
+    create_source_sidecar(home.path(), "mac-1", &[(".example.com", "sid", "abc", 1)]);
+    mark_default_source(home.path(), "mac-1");
     let session_args = home.path().join("session-argv.txt");
     let state_path = home.path().join(".cache/abx/state.json");
     let state_path_text = state_path.to_string_lossy().into_owned();
@@ -579,7 +591,14 @@ fn abw_session_scope_injects_derived_session_and_registers() {
         .env("ABX_AGENT_BROWSER", &fake)
         .env("FAKE_ARGV", home.path().join("argv.txt"))
         .env("FAKE_SESSION_ARGV", &session_args)
-        .args(["--session-scope", "worktree", "open", "https://example.com"])
+        .args([
+            "--profile",
+            "node:mac-1",
+            "--session-scope",
+            "worktree",
+            "open",
+            "https://example.com",
+        ])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -611,7 +630,7 @@ fn abw_session_scope_injects_derived_session_and_registers() {
         .env("FAKE_ARGV", home.path().join("argv.txt"))
         .env("FAKE_SESSION_ARGV", &session_args)
         .env("ABX_SESSION_SCOPE", "cwd")
-        .args(["open", "https://example.com"])
+        .args(["--profile", "node:mac-1", "open", "https://example.com"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -636,7 +655,13 @@ fn abw_session_scope_injects_derived_session_and_registers() {
         .env("ABX_AGENT_BROWSER", &fake)
         .env("FAKE_ARGV", home.path().join("argv.txt"))
         .env("FAKE_SESSION_ARGV", &session_args)
-        .args(["--session-scope=git-root", "open", "https://example.com"])
+        .args([
+            "--profile",
+            "node:mac-1",
+            "--session-scope=git-root",
+            "open",
+            "https://example.com",
+        ])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -663,7 +688,7 @@ fn abw_session_scope_injects_derived_session_and_registers() {
         .env("FAKE_ARGV", home.path().join("argv.txt"))
         .env("FAKE_SESSION_ARGV", &session_args)
         .env("ABX_SESSION_SCOPE", "worktree")
-        .args(["--session", "explicit", "open", "https://example.com"])
+        .args(["--profile", "node:mac-1", "--session", "explicit", "open", "https://example.com"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -691,7 +716,7 @@ fn abw_session_scope_injects_derived_session_and_registers() {
         .env("FAKE_SESSION_ARGV", &session_args)
         .env("ABX_SESSION_SCOPE", "worktree")
         .env("AGENT_BROWSER_SESSION", "env-session")
-        .args(["open", "https://example.com"])
+        .args(["--profile", "node:mac-1", "open", "https://example.com"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -716,7 +741,7 @@ fn abw_session_scope_injects_derived_session_and_registers() {
         .env("FAKE_ARGV", home.path().join("argv.txt"))
         .env("FAKE_SESSION_ARGV", &session_args)
         .env("ABX_SESSION_SCOPE", "worktree")
-        .args(["--session-scope", "off", "open", "https://example.com"])
+        .args(["--profile", "node:mac-1", "--session-scope", "off", "open", "https://example.com"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -737,7 +762,7 @@ fn abw_session_scope_injects_derived_session_and_registers() {
         .env("ABX_AGENT_BROWSER", &fake)
         .env("FAKE_ARGV", home.path().join("argv.txt"))
         .env("FAKE_SESSION_ARGV", &session_args)
-        .args(["open", "https://example.com"])
+        .args(["--profile", "node:mac-1", "open", "https://example.com"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -848,10 +873,8 @@ fn abw_session_scope_derivation_failure_falls_back_to_default_session() {
     write_node_config(home.path(), "sink");
     let fake = home.path().join("fake-agent-browser");
     write_scope_fake_browser(&fake);
-    create_sidecar(
-        &home.path().join(".agentcookie/cookies-plain.db"),
-        &[(".example.com", "sid", "abc", 1)],
-    );
+    create_source_sidecar(home.path(), "mac-1", &[(".example.com", "sid", "abc", 1)]);
+    mark_default_source(home.path(), "mac-1");
     let session_args = home.path().join("session-argv.txt");
     let state_path = home.path().join(".cache/abx/state.json");
     let state_path_text = state_path.to_string_lossy().into_owned();
@@ -862,7 +885,14 @@ fn abw_session_scope_derivation_failure_falls_back_to_default_session() {
         .env("FAKE_ARGV", home.path().join("argv.txt"))
         .env("FAKE_SESSION_ARGV", &session_args)
         .env("FAKE_SESSION_EXIT", "1")
-        .args(["--session-scope", "git-root", "open", "https://example.com"])
+        .args([
+            "--profile",
+            "node:mac-1",
+            "--session-scope",
+            "git-root",
+            "open",
+            "https://example.com",
+        ])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -899,7 +929,14 @@ fn abw_session_scope_derivation_failure_falls_back_to_default_session() {
             .env("FAKE_ARGV", home.path().join("argv.txt"))
             .env("FAKE_SESSION_ARGV", &session_args)
             .env(key, value)
-            .args(["--session-scope", "worktree", "open", "https://example.com"])
+            .args([
+                "--profile",
+                "node:mac-1",
+                "--session-scope",
+                "worktree",
+                "open",
+                "https://example.com",
+            ])
             .output()
             .unwrap();
         assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -1160,7 +1197,7 @@ fn abw_passthrough_exit_code_and_registry_env_session() {
         .unwrap();
     assert_eq!(out.status.code(), Some(7));
     let registry = read_registry(home.path());
-    assert_eq!(registry["sessions"]["env-session"]["cookieSync"], true);
+    assert_eq!(registry["sessions"]["env-session"]["cookieSync"], false);
     assert_eq!(registry["sessions"]["env-session"]["kind"], "managed");
 }
 
@@ -1210,32 +1247,47 @@ fn abw_skips_shim_pointing_to_itself_when_resolving_from_path() {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 #[test]
-fn abw_cookie_source_selects_non_default_source_state_and_registry() {
+fn abw_profile_node_selects_source_state_and_registry() {
     let home = tempfile::tempdir().unwrap();
     write_node_config(home.path(), "sink");
     let fake = home.path().join("fake-agent-browser");
     write_fake_browser(&fake);
     let sources_dir = home.path().join(".agentcookie/sources");
-    create_sidecar(
-        &sources_dir.join("mac-1/cookies-plain.db"),
-        &[(".example.com", "sid", "default-cookie", 1)],
-    );
-    create_sidecar(
-        &sources_dir.join("mac-2/cookies-plain.db"),
-        &[(".example.com", "sid", "second-cookie", 1)],
-    );
+    create_source_sidecar(home.path(), "mac-1", &[(".example.com", "sid", "default-cookie", 1)]);
+    create_source_sidecar(home.path(), "mac-2", &[(".example.com", "sid", "second-cookie", 1)]);
     fs::write(sources_dir.join("default"), "mac-1\n").unwrap();
 
-    // 非默认 source：独立 state 路径，并在注册表记录 cookieSource。
+    // 省略 --profile node:<uid>：不再默认使用首个/默认 source，也不注入 state。
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake)
         .env("FAKE_ARGV", home.path().join("argv.txt"))
-        .args(["--cookie-source", "mac-2", "--session", "s2", "open", "https://x"])
+        .args(["--session", "s0", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(read_argv(home.path()), vec!["--session", "s0", "open", "https://x"]);
+    assert!(!home.path().join(".cache/abx/state.json").exists(), "省略节点 profile 不应刷新 state");
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s0"]["cookieSync"], false);
+    assert_eq!(registry["sessions"]["s0"]["kind"], "managed");
+    assert!(registry["sessions"]["s0"].get("cookieSource").is_none());
+
+    // 命名空间 --profile node:<source-uid> 消费自身参数并注入对应 source 快照。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--profile", "node:mac-2", "--session", "s2", "open", "https://x"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let argv = read_argv(home.path());
+    assert_eq!(
+        argv.iter().filter(|arg| arg.as_str() == "--profile").count(),
+        0,
+        "节点 profile 不应透传: {argv:?}"
+    );
     let state_pos = argv.iter().position(|a| a == "--state").unwrap();
     let state_path = Path::new(&argv[state_pos + 1]);
     assert_eq!(state_path, home.path().join(".cache/abx/states/mac-2.json"));
@@ -1243,47 +1295,57 @@ fn abw_cookie_source_selects_non_default_source_state_and_registry() {
     assert!(state_text.contains("second-cookie"), "{state_text}");
     assert!(!state_text.contains("default-cookie"), "{state_text}");
     let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s2"]["cookieSync"], true);
     assert_eq!(registry["sessions"]["s2"]["cookieSource"], "mac-2");
 
-    // 默认 source：沿用 state.json，不记录 cookieSource。
+    // 等号写法同样生效；显式选择默认 source 时沿用 state.json，不记录 cookieSource。
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake)
         .env("FAKE_ARGV", home.path().join("argv.txt"))
-        .args(["--session", "s1", "open", "https://x"])
+        .args(["--profile=node:mac-1", "--session", "s1", "open", "https://x"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let argv = read_argv(home.path());
     let state_pos = argv.iter().position(|a| a == "--state").unwrap();
     assert_eq!(Path::new(&argv[state_pos + 1]), home.path().join(".cache/abx/state.json"));
+    let state_text = fs::read_to_string(home.path().join(".cache/abx/state.json")).unwrap();
+    assert!(state_text.contains("default-cookie"), "{state_text}");
     let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s1"]["cookieSync"], true);
     assert!(registry["sessions"]["s1"].get("cookieSource").is_none());
 
-    // 环境变量 ABX_COOKIE_SOURCE 等价于 --cookie-source。
+    // 原生 --profile 继续透传给 agent-browser，不触发远端 Cookie 注入。
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake)
         .env("FAKE_ARGV", home.path().join("argv.txt"))
-        .env("ABX_COOKIE_SOURCE", "mac-2")
-        .args(["--session", "s3", "open", "https://x"])
+        .args(["--profile", "Default", "--session", "s-native", "open", "https://x"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(read_registry(home.path())["sessions"]["s3"]["cookieSource"], "mac-2");
+    assert_eq!(
+        read_argv(home.path()),
+        vec!["--profile", "Default", "--session", "s-native", "open", "https://x"]
+    );
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s-native"]["cookieSync"], false);
+    assert!(registry["sessions"]["s-native"].get("cookieSource").is_none());
 
-    // 不存在的显式 source 应失败，而不是悄悄用默认 source。
+    // 不存在的显式节点 source 应失败，而不是悄悄用默认 source。
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake)
         .env("FAKE_ARGV", home.path().join("argv.txt"))
-        .args(["--cookie-source", "missing", "--session", "sx", "open"])
+        .args(["--profile", "node:missing", "--session", "sx", "open"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("未知的 cookie source `missing`"), "{stderr}");
+    assert!(stderr.contains("--profile node:<source-uid>"), "{stderr}");
     assert!(stderr.contains("可用 source: mac-1（默认）, mac-2"), "{stderr}");
     assert!(stderr.contains("默认 source: mac-1"), "{stderr}");
 
-    // abw --list-cookie-sources 展示可用 source 与默认 source（人读 + JSON）。
+    // abw cookie-sources 展示可用 source 与默认 source（人读 + JSON）。
     let out = abw(home.path()).args(["cookie-sources"]).output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -2305,7 +2367,7 @@ fn abw_source_role_does_not_export_or_inject_local_cookies() {
 
 #[cfg(unix)]
 #[test]
-fn abw_rejects_local_cookie_source_selectors_with_migration_hint() {
+fn abw_rejects_local_and_legacy_cookie_selectors_with_migration_hint() {
     let home = tempfile::tempdir().unwrap();
     let cfg_dir = home.path().join(".config/abx");
     fs::create_dir_all(&cfg_dir).unwrap();
@@ -2321,22 +2383,42 @@ fn abw_rejects_local_cookie_source_selectors_with_migration_hint() {
         &[(".example.com", "sid", "synthetic-sink-cookie", 1)],
     );
 
-    // @local 与 ABX_COOKIE_SOURCE=@local 都直接拒绝，并提示改用原生 --profile / --remote。
-    for args in [vec!["--cookie-source", "@local"], vec!["--cookie-source", "mac-local"]] {
+    // 非法 @local 与本机 node id 都不能经 node: 命名空间选择，并提示原生 --profile。
+    for profile in ["node:@local", "node:mac-local"] {
         let out = abw(home.path())
             .env("ABX_AGENT_BROWSER", &fake_browser)
             .env("ABX_AGENTCOOKIE", &fake_agentcookie)
             .env("FAKE_ARGV", home.path().join("argv.txt"))
             .env("FAKE_AGENTCOOKIE_LOG", &log)
-            .args(&args)
-            .args(["--session", "local-reject", "open", "https://example.com"])
+            .args([
+                "--profile",
+                profile,
+                "--session",
+                "local-reject",
+                "open",
+                "https://example.com",
+            ])
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        assert_eq!(out.status.code(), Some(2), "profile={profile}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("--profile"), "{stderr}");
+        assert!(stderr.contains("本机") || stderr.contains("source uid"), "{stderr}");
         assert!(!home.path().join("argv.txt").exists(), "拒绝时不应启动浏览器");
     }
+
+    // 旧 --cookie-source 选项与 ABX_COOKIE_SOURCE 环境变量都已移除，给出迁移提示。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake_browser)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--cookie-source", "mac-2", "--session", "legacy-cli", "open"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--cookie-source` 已移除"), "{stderr}");
+    assert!(stderr.contains("--profile node:<source-uid>"), "{stderr}");
+    assert!(!home.path().join("argv.txt").exists());
 
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake_browser)
@@ -2349,8 +2431,8 @@ fn abw_rejects_local_cookie_source_selectors_with_migration_hint() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("无效的 ABX_COOKIE_SOURCE 取值"), "{stderr}");
-    assert!(stderr.contains("--profile"), "{stderr}");
+    assert!(stderr.contains("ABX_COOKIE_SOURCE 已移除"), "{stderr}");
+    assert!(stderr.contains("--profile node:<source-uid>"), "{stderr}");
     assert!(!log.exists(), "不应回退读取本机 Chrome");
     assert!(!home.path().join(".cache/abx/states/@local.json").exists());
     assert!(!home.path().join("argv.txt").exists());
@@ -2358,28 +2440,22 @@ fn abw_rejects_local_cookie_source_selectors_with_migration_hint() {
 
 #[cfg(unix)]
 #[test]
-fn abw_cookie_source_env_off_and_strict_precedence() {
+fn abw_profile_node_precedence_over_env_off_and_strict_conflict() {
     let home = tempfile::tempdir().unwrap();
     write_node_config(home.path(), "sink");
     let fake = home.path().join("fake-agent-browser");
     write_fake_browser(&fake);
     let sources_dir = home.path().join(".agentcookie/sources");
-    create_sidecar(
-        &sources_dir.join("mac-1/cookies-plain.db"),
-        &[(".example.com", "sid", "default-cookie", 1)],
-    );
-    create_sidecar(
-        &sources_dir.join("mac-2/cookies-plain.db"),
-        &[(".example.com", "sid", "second-cookie", 1)],
-    );
+    create_source_sidecar(home.path(), "mac-1", &[(".example.com", "sid", "default-cookie", 1)]);
+    create_source_sidecar(home.path(), "mac-2", &[(".example.com", "sid", "second-cookie", 1)]);
     fs::write(sources_dir.join("default"), "mac-1\n").unwrap();
 
-    // CLI --cookie-source 优先于 ABX_NO_COOKIE_SYNC；未显式指定来源才由 env 禁用。
+    // CLI --profile node:<uid> 优先于 ABX_NO_COOKIE_SYNC；未显式指定节点 profile 才由 env 禁用。
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake)
         .env("FAKE_ARGV", home.path().join("argv.txt"))
         .env("ABX_NO_COOKIE_SYNC", "1")
-        .args(["--cookie-source", "mac-2", "--session", "s4", "open", "https://x"])
+        .args(["--profile", "node:mac-2", "--session", "s4", "open", "https://x"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -2397,7 +2473,7 @@ fn abw_cookie_source_env_off_and_strict_precedence() {
     assert_eq!(read_argv(home.path()), vec!["--session", "env-off", "open"]);
     assert_eq!(read_registry(home.path())["sessions"]["env-off"]["cookieSync"], false);
 
-    // ABX_NO_COOKIE_SYNC=1 与 --strict-cookie-sync 互斥（退出码 2），不能静默降级为 Sink。
+    // ABX_NO_COOKIE_SYNC=1 与 --strict-cookie-sync 互斥（退出码 2），不能静默降级。
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake)
         .env("FAKE_ARGV", home.path().join("argv.txt"))
@@ -2412,41 +2488,40 @@ fn abw_cookie_source_env_off_and_strict_precedence() {
 
 #[cfg(unix)]
 #[test]
-fn abw_cookie_source_env_validation_and_explicit_state_precedence() {
+fn abw_profile_node_validation_and_explicit_state_conflicts() {
     let home = tempfile::tempdir().unwrap();
     write_node_config(home.path(), "source");
     let fake_browser = home.path().join("fake-agent-browser");
     write_fake_browser(&fake_browser);
 
-    for bad in ["default", "@local", "@other", "bad/source"] {
+    for profile in ["node:default", "node:", "node:bad/source", "node:@other"] {
         let out = abw(home.path())
             .env("ABX_AGENT_BROWSER", &fake_browser)
-            .env("ABX_COOKIE_SOURCE", bad)
-            .args(["--session", "bad-env", "open"])
+            .args(["--profile", profile, "--session", "bad-profile", "open"])
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(2), "bad={bad}");
+        assert_eq!(out.status.code(), Some(2), "profile={profile}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("无效的 ABX_COOKIE_SOURCE 取值"), "{stderr}");
+        assert!(stderr.contains("--profile node:<source-uid>"), "{stderr}");
     }
 
-    // 显式 --state 与 CLI Cookie 参数互斥；env AGENT_BROWSER_STATE 同理。
+    // 显式 --state 与节点 profile 互斥；env AGENT_BROWSER_STATE 同理。
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake_browser)
-        .args(["--cookie-source", "mac-2", "--state", "custom.json", "--session", "s1", "open"])
+        .args(["--profile", "node:mac-2", "--state", "custom.json", "--session", "s1", "open"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake_browser)
         .env("AGENT_BROWSER_STATE", "custom.json")
-        .args(["--cookie-source", "mac-2", "--session", "s1", "open"])
+        .args(["--profile", "node:mac-2", "--session", "s1", "open"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("AGENT_BROWSER_STATE"));
 
-    // 显式 --state 时不解析 Cookie 环境变量（即使其非法也不影响命令）。
+    // 显式 --state 时忽略已移除的 ABX_COOKIE_SOURCE（不影响显式 state 命令）。
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake_browser)
         .env("ABX_COOKIE_SOURCE", "default")
@@ -2469,7 +2544,7 @@ fn abw_sink_snapshot_failure_warns_or_fails_strict() {
     write_node_config(home.path(), "sink");
     let fake_browser = home.path().join("fake-agent-browser");
     write_fake_browser(&fake_browser);
-    let sidecar = home.path().join(".agentcookie/cookies-plain.db");
+    let sidecar = home.path().join(".agentcookie/sources/mac-2/cookies-plain.db");
     fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
     fs::write(&sidecar, b"not a sqlite database").unwrap();
 
@@ -2477,7 +2552,14 @@ fn abw_sink_snapshot_failure_warns_or_fails_strict() {
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake_browser)
         .env("FAKE_ARGV", home.path().join("argv.txt"))
-        .args(["--session", "sink-bad-snapshot", "open", "https://example.com"])
+        .args([
+            "--profile",
+            "node:mac-2",
+            "--session",
+            "sink-bad-snapshot",
+            "open",
+            "https://example.com",
+        ])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -2488,14 +2570,21 @@ fn abw_sink_snapshot_failure_warns_or_fails_strict() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("刷新 cookie state 失败"), "{stderr}");
     assert!(stderr.contains("本次不注入 --state"), "{stderr}");
-    assert!(!home.path().join(".cache/abx/state.json").exists());
+    assert!(!home.path().join(".cache/abx/states/mac-2.json").exists());
 
     // strict：快照刷新失败直接退出 1，不启动浏览器。
     let _ = fs::remove_file(home.path().join("argv.txt"));
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake_browser)
         .env("FAKE_ARGV", home.path().join("argv.txt"))
-        .args(["--strict-cookie-sync", "--session", "sink-strict", "open"])
+        .args([
+            "--profile",
+            "node:mac-2",
+            "--strict-cookie-sync",
+            "--session",
+            "sink-strict",
+            "open",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -2545,7 +2634,7 @@ exit 0
     assert!(!log.exists(), "不应读取本机 Chrome");
     assert!(!home.path().join(".cache/abx/state.json").exists());
 
-    // 外部 Chrome 目标不解析 ABX_COOKIE_SOURCE（即使历史值已失效）。
+    // 外部 Chrome 目标忽略已移除的历史 Cookie 环境变量，直接走 external。
     let out = abw(home.path())
         .env("ABX_AGENT_BROWSER", &fake_browser)
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)

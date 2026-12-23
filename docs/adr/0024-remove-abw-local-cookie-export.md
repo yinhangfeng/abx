@@ -1,7 +1,10 @@
 # ADR 0024：移除 `abw` 本机 Chrome Cookie 导出与注入
 
-- 状态：已接受
+- 状态：已接受（参数/默认行为部分由 [0025](0025-abw-profile-node-namespace.md) 修订）
 - 日期：2026-12-23
+
+> 注：本 ADR 记录移除本机 Chrome Cookie 导出注入本身；其中 `--cookie-source` / `ABX_COOKIE_SOURCE`
+> 与 sink 默认 source 注入的描述已由 ADR 0025 取代（改为 `--profile node:<source-uid>` 且省略不注入）。
 
 ## 背景
 

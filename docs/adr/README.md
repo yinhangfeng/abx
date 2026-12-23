@@ -19,7 +19,7 @@
 | [0013](0013-derive-agentcookie-shared-secret.md) | 由节点网络 token 自动派生 agentcookie shared_secret | 已接受 |
 | [0014](0014-embedded-abx-skill.md) | 分离 abx 自身 skill 与 abw 改版 agent-browser skill | 已接受 |
 | [0015](0015-node-multi-hub-cookie-targets.md) | node 本地初始化解耦、多 hub 连接与源节点主导的 cookie 目标 | 已接受（部分由 0016、0018 修订） |
-| [0016](0016-native-cookie-sync.md) | 移除 agentcookie 远程同步，改由 abx 节点网络原生传输 cookie | 已接受 |
+| [0016](0016-native-cookie-sync.md) | 移除 agentcookie 远程同步，改由 abx 节点网络原生传输 cookie | 已接受（参数/默认行为部分由 0024、0025 修订） |
 | [0017](0017-trusted-node-network.md) | 节点网络信任模型（审批即信任） | 已接受（资源授权部分由 0018 补充） |
 | [0018](0018-unified-node-peers-and-chrome-access.md) | 统一 `[[node.peers]]` 资源授权与 Chrome 入站 allowlist | 已接受 |
 | [0019](0019-hub-as-first-class-node.md) | hub 作为一等 node（统一客户端身份与 self-uplink） | 已接受 |
@@ -27,4 +27,5 @@
 | [0021](0021-stable-node-uid-and-display-name.md) | 节点稳定 uid 与可修改显示名分离 | 已接受 |
 | [0022](0022-chrome-devtools-active-port.md) | 适配 Chrome 144+ 的 DevToolsActivePort 远程调试端点 | 已接受 |
 | [0023](0023-session-persistent-abw-forwarder.md) | `abw --node` 使用 session 级常驻本地转发器 | 已接受 |
-| [0024](0024-remove-abw-local-cookie-export.md) | 移除 `abw` 本机 Chrome Cookie 导出/注入，保留跨节点快照同步 | 已接受 |
+| [0024](0024-remove-abw-local-cookie-export.md) | 移除 `abw` 本机 Chrome Cookie 导出/注入，保留跨节点快照同步 | 已接受（参数/默认行为部分由 0025 修订） |
+| [0025](0025-abw-profile-node-namespace.md) | `abw` 用 `--profile node:<source-uid>` 显式选择远端 Cookie，取消隐式默认 source | 已接受 |
