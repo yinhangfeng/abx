@@ -1859,24 +1859,24 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let path = source_sidecar_path(home.path(), "mac-1");
         let lock_path = PathBuf::from(format!("{}.lock", path.display()));
-        let handles: Vec<_> = (0..4)
-            .map(|index| {
-                let home = home.path().to_path_buf();
-                std::thread::spawn(move || {
-                    for round in 0..20 {
-                        let mut cookie = sample_cookie();
-                        cookie.value = format!("value-{index}-{round}");
-                        write_source_sidecar(&home, "mac-1", &[cookie], 100 + round).unwrap();
-                    }
-                })
-            })
-            .collect();
-        for handle in handles {
-            handle.join().unwrap();
-        }
+        // 持锁期间另起线程写入：必须被阻塞（证明写入路径确实取了锁），而不是
+        // 并发覆盖；释放后再写入应成功。相比“多线程狂写 + 数最终行数”，这种
+        // 断言不依赖时序预算，慢速构建（llvm-cov）下也不会误报。
+        let guard = crate::lock::acquire_lock(&path, "sidecar").unwrap();
+        let home_for_write = home.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = write_source_sidecar(&home_for_write, "mac-1", &[sample_cookie()], 100);
+            let _ = tx.send(result.is_ok());
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "持锁期间写入不应完成");
+        drop(guard);
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10)).expect("释放锁后写入应完成"),
+            "释放锁后写入应成功"
+        );
+        handle.join().unwrap();
         assert!(lock_path.exists(), "锁文件保留，避免删除重建导致 inode 竞态");
-        let _guard = crate::lock::acquire_lock_with(&path, "sidecar", Duration::from_millis(100))
-            .expect("写入完成后应释放文件锁");
         let rows = crate::sync::read_sidecar(&path).unwrap();
         assert_eq!(rows.len(), 1);
     }
