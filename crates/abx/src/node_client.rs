@@ -1,5 +1,5 @@
 //! 统一节点网络客户端视图：普通 node 从 `[[node.hubs]]` 得到上游，hub 从自身配置得到
-//! 一条 self-uplink。`abx connect`、`abw --node`、`abw nodes` 都只依赖这里解析出的
+//! 一条 self-uplink。`abx connect`、`abw --cdp node://`、`abw nodes` 都只依赖这里解析出的
 //! `(名称, 地址, token, source_node, 派生 node_key)`，不再各自处理 hub/node 特例。
 
 use abx_core::config::{NodeConfig, NodeRole, is_valid_node_uid};

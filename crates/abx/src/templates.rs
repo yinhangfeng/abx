@@ -59,7 +59,7 @@ pub fn default_config_toml() -> String {
 interval_ms = 5000\n\
 \n\
 [remote]\n\
-# 远程 Chrome 调试默认端口（abw --remote / --node 未指定端口时使用）\n\
+# 远程 Chrome 调试默认端口（abx connect --remote / 节点 chrome_port 未指定端口时使用）\n\
 port = 9222\n\
 \n\
 [cookie]\n\

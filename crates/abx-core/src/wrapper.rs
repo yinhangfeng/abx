@@ -15,10 +15,6 @@ pub const FLAG_STRICT_COOKIE_SYNC: &str = "--strict-cookie-sync";
 pub const FLAG_SESSION_SCOPE: &str = "--session-scope";
 /// agent-browser 的 `--profile` 选项：`node:<source-uid>` 由 abw 消费，其余取值原样透传。
 pub const FLAG_PROFILE: &str = "--profile";
-/// `--remote` 长选项。
-pub const FLAG_REMOTE: &str = "--remote";
-/// `--node` 长选项：经 abx 节点网络连接远端节点 Chrome。
-pub const FLAG_NODE: &str = "--node";
 /// agent-browser 的显式 state 选项。
 pub const FLAG_STATE: &str = "--state";
 /// agent-browser 的 CDP 选项。
@@ -31,12 +27,20 @@ pub const FLAG_SESSION: &str = "--session";
 /// 解析 `abw` 参数时的错误（CLI 以退出码 2 处理）。
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum WrapperError {
-    /// `--remote` 的取值非法。
-    #[error("无效的 --remote 取值 `{0}`（需要端口号、host:port，或省略以使用默认端口）")]
-    InvalidRemote(String),
-    /// `--node` 的取值非法。
-    #[error("无效的 --node 取值 `{0}`（需要 node_id 或 node_id:port）")]
-    InvalidNode(String),
+    /// `--remote` 已移除。
+    #[error(
+        "`--remote` 已移除；请改用 `--cdp <port>`（需要固定 tab 时自行加 `--pin-tab`）或 `--auto-connect`"
+    )]
+    RemovedRemote,
+    /// `--node` 已移除。
+    #[error("`--node` 已移除；请改用 `--cdp node://[<hub>/]<id>[:port]`")]
+    RemovedNode,
+    /// `--cdp node://...` 的取值非法。
+    #[error("无效的 --cdp node:// 取值 `{0}`（需要 node_id、node_id:port 或 hub/node_id[:port]）")]
+    InvalidCdpNode(String),
+    /// `--cdp` 缺少取值。
+    #[error("`--cdp` 缺少取值（需要端口、URL 或 node://<id>）")]
+    MissingCdp,
     /// 旧的 `--cookie-source` 选项已移除。
     #[error(
         "`--cookie-source` 已移除；请改用 `--state node:<source-uid>`（一次性快照）或 `--profile node:<source-uid>`（持久托管 profile）；本机 Chrome profile 直接使用 `--profile <name|path>`"
@@ -114,7 +118,7 @@ fn record_node_selector(
     Ok(())
 }
 
-/// `--node` 的取值：节点 id + 可选远端 Chrome 端口。
+/// `--cdp node://...` 的取值：节点 id + 可选远端 Chrome 端口。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSpec {
     /// 可选的 hub 名称（通过 `hub/node_id` 指定，多 hub 时必须指定）。
@@ -130,11 +134,11 @@ impl NodeSpec {
     ///
     /// # Errors
     ///
-    /// hub 名称、node id 为空或端口非法时返回 [`WrapperError::InvalidNode`]。
+    /// hub 名称、node id 为空或端口非法时返回 [`WrapperError::InvalidCdpNode`]。
     pub fn parse(raw: &str) -> Result<Self, WrapperError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(WrapperError::InvalidNode(raw.to_string()));
+            return Err(WrapperError::InvalidCdpNode(raw.to_string()));
         }
         let (hub, rest) = match trimmed.split_once('/') {
             Some((hub, rest)) => {
@@ -143,7 +147,7 @@ impl NodeSpec {
                     || rest.contains('/')
                     || !is_valid_hub_selector(hub)
                 {
-                    return Err(WrapperError::InvalidNode(raw.to_string()));
+                    return Err(WrapperError::InvalidCdpNode(raw.to_string()));
                 }
                 (Some(hub.to_string()), rest)
             }
@@ -152,7 +156,7 @@ impl NodeSpec {
         let (id, port) = match rest.split_once(':') {
             Some((id, port_text)) => {
                 if id.contains(':') || port_text.is_empty() || port_text.contains(':') {
-                    return Err(WrapperError::InvalidNode(raw.to_string()));
+                    return Err(WrapperError::InvalidCdpNode(raw.to_string()));
                 }
                 let port = port_text
                     .bytes()
@@ -160,13 +164,13 @@ impl NodeSpec {
                     .then(|| port_text.parse::<u16>().ok())
                     .flatten()
                     .filter(|p| *p != 0)
-                    .ok_or_else(|| WrapperError::InvalidNode(raw.to_string()))?;
+                    .ok_or_else(|| WrapperError::InvalidCdpNode(raw.to_string()))?;
                 (id, Some(port))
             }
             None => (rest, None),
         };
         if !is_valid_node_id(id) {
-            return Err(WrapperError::InvalidNode(raw.to_string()));
+            return Err(WrapperError::InvalidCdpNode(raw.to_string()));
         }
         Ok(Self { hub, node_id: id.to_string(), port })
     }
@@ -195,41 +199,6 @@ fn is_valid_hub_name(name: &str) -> bool {
 #[must_use]
 pub fn is_valid_hub_selector(value: &str) -> bool {
     is_valid_hub_name(value) || (value.contains(':') && HostPort::parse(value).is_ok())
-}
-
-/// `--remote` 的取值。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RemoteSpec {
-    /// 裸 `--remote`：使用默认端口。
-    Default,
-    /// 纯端口号：`--remote 9222`。
-    Port(u16),
-    /// `host:port`：`--remote 127.0.0.1:9222`。
-    HostPort(HostPort),
-    /// Chrome 144+ 的浏览器级 WebSocket 端点：`ws://127.0.0.1:<本地转发端口><path>`。
-    /// 由 `abw` 在读取目标节点/本机 `DevToolsActivePort` 后内部构造，不来自命令行解析。
-    ChromeWs {
-        /// 本地端口（直连时是 Chrome 端口，`--node` 时是本地转发端口）。
-        port: u16,
-        /// `/devtools/browser/<uuid>` 路径。
-        path: String,
-    },
-}
-
-impl RemoteSpec {
-    /// 展开为传给 agent-browser 的参数（`--cdp <value> --pin-tab`）。
-    ///
-    /// `host:port` 展开为 `http://host:port`（agent-browser 的 `--cdp` 不接受裸 `host:port`）。
-    #[must_use]
-    pub fn expand(&self, default_port: u16) -> Vec<String> {
-        let cdp = match self {
-            Self::Default => default_port.to_string(),
-            Self::Port(port) => port.to_string(),
-            Self::HostPort(hp) => format!("http://{hp}"),
-            Self::ChromeWs { port, path } => format!("ws://127.0.0.1:{port}{path}"),
-        };
-        vec![FLAG_CDP.to_string(), cdp, "--pin-tab".to_string()]
-    }
 }
 
 /// `--session-scope` 的取值：开启自动 session 推导时的作用域；`off` 表示显式关闭。
@@ -285,10 +254,8 @@ pub struct WrapperArgs {
     pub strict_cookie_sync: bool,
     /// `--session-scope` 的取值（未出现为 `None`；CLI 优先级高于 `ABX_SESSION_SCOPE`）。
     pub session_scope: Option<SessionScope>,
-    /// `--remote` 的取值（未出现为 `None`）。
-    pub remote: Option<RemoteSpec>,
-    /// `--node` 的取值（未出现为 `None`）。
-    pub node: Option<NodeSpec>,
+    /// `--cdp node://...` 的取值（未出现为 `None`）。
+    pub cdp_node: Option<NodeSpec>,
     /// `--state node:<source-uid>` 的取值（未出现为 `None`）。
     pub state_node: Option<String>,
     /// `--profile node:<source-uid>` 的取值（未出现为 `None`）。
@@ -311,15 +278,16 @@ impl WrapperArgs {
     }
 }
 
-/// 手工解析 `abw` 参数（不用 clap，因为 `--remote` 的取值可选且需区分 `open` 这类子命令）。
+/// 手工解析 `abw` 参数（不用 clap，因为 `--cdp` 的取值需要区分原生透传与 `node://` 节点目标）。
 ///
 /// 规则：
 /// - `--` 之后的所有参数原样透传；
 /// - `--no-cookie-sync`、`--strict-cookie-sync`、`--session-scope <scope>`、
-///   `--state node:<source-uid>`、`--profile node:<source-uid>`、`--remote[=value]`、`--node <spec>`
-///   被 abw 消费；其他 `--state <path>` / `--profile <name|path>` 原样透传；
-/// - `--remote` 后紧跟的 token 只有看起来像端口（纯数字）或 `host:port` 时才作为取值，
-///   否则视为裸 `--remote` 并把该 token 留给 agent-browser；
+///   `--state node:<source-uid>`、`--profile node:<source-uid>` 被 abw 消费；
+/// - `--cdp node://[hub/]<id>[:port]` 被 abw 消费（解析成节点 Chrome 目标），
+///   其他 `--cdp <port|url>` 原样透传；
+/// - `--remote` / `--node` 已移除，出现时直接报错并给出迁移提示；
+/// - 其他 `--state <path>` / `--profile <name|path>` 原样透传；
 /// - 其余参数保持顺序透传；
 /// - 外部浏览器目标与 Cookie 参数互斥，冲突在解析结束时直接拒绝。
 ///
@@ -344,6 +312,12 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
         }
         if arg == "--cookie-source" || arg.starts_with("--cookie-source=") {
             return Err(WrapperError::RemovedCookieSource);
+        }
+        if arg == "--remote" || arg.starts_with("--remote=") {
+            return Err(WrapperError::RemovedRemote);
+        }
+        if arg == "--node" || arg.starts_with("--node=") {
+            return Err(WrapperError::RemovedNode);
         }
         if arg == FLAG_NO_COOKIE_SYNC {
             parsed.no_cookie_sync = true;
@@ -395,30 +369,29 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
         {
             let uid = NodeNamespace::parse_uid(value)?;
             record_node_selector(&mut parsed.profile_node, FLAG_PROFILE, uid)?;
-        } else if arg == FLAG_NODE {
+        } else if arg == FLAG_CDP {
             let Some(next) = argv.get(i + 1) else {
-                return Err(WrapperError::InvalidNode(String::new()));
+                return Err(WrapperError::MissingCdp);
             };
             if next.starts_with('-') {
-                return Err(WrapperError::InvalidNode(next.clone()));
+                return Err(WrapperError::MissingCdp);
             }
-            parsed.node = Some(NodeSpec::parse(next)?);
+            if let Some(spec) = parse_cdp_node(next)? {
+                record_cdp_node(&mut parsed.cdp_node, spec)?;
+            } else {
+                parsed.pass.push(argv[i].clone());
+                parsed.pass.push(next.clone());
+            }
             i += 2;
             continue;
-        } else if let Some(value) = arg.strip_prefix("--node=") {
-            parsed.node = Some(NodeSpec::parse(value)?);
-        } else if arg == FLAG_REMOTE {
-            if let Some(next) = argv.get(i + 1)
-                && looks_like_remote_spec(next)
-            {
-                parsed.remote = Some(parse_remote(next)?);
-                i += 2;
-                continue;
+        } else if let Some(value) = arg.strip_prefix("--cdp=") {
+            if value.is_empty() {
+                return Err(WrapperError::MissingCdp);
             }
-            parsed.remote = Some(RemoteSpec::Default);
-        } else if let Some(value) = arg.strip_prefix("--remote=") {
-            parsed.remote =
-                Some(if value.is_empty() { RemoteSpec::Default } else { parse_remote(value)? });
+            match parse_cdp_node(value)? {
+                Some(spec) => record_cdp_node(&mut parsed.cdp_node, spec)?,
+                None => parsed.pass.push(argv[i].clone()),
+            }
         } else {
             parsed.pass.push(argv[i].clone());
         }
@@ -428,49 +401,41 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
     Ok(parsed)
 }
 
+/// 识别 `--cdp node://[hub/]<id>[:port]`；其他取值返回 `None`（原生透传）。
+fn parse_cdp_node(value: &str) -> Result<Option<NodeSpec>, WrapperError> {
+    let Some(rest) = value.strip_prefix("node://") else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Err(WrapperError::InvalidCdpNode(value.to_string()));
+    }
+    NodeSpec::parse(rest).map(Some).map_err(|_| WrapperError::InvalidCdpNode(value.to_string()))
+}
+
+/// 记录一个 `--cdp node://...` 目标；只允许出现一次。
+fn record_cdp_node(slot: &mut Option<NodeSpec>, spec: NodeSpec) -> Result<(), WrapperError> {
+    if slot.is_some() {
+        return Err(WrapperError::ConflictingFlags(
+            "`--cdp node://...` 不能再指定另一个 `--cdp`".to_string(),
+        ));
+    }
+    *slot = Some(spec);
+    Ok(())
+}
+
 /// 校验 CLI 扩展参数的组合冲突（环境变量不在此层处理）。
 fn validate_cli_conflicts(parsed: &WrapperArgs) -> Result<(), WrapperError> {
     let has_cdp = has_flag(&parsed.pass, FLAG_CDP);
     let has_auto = has_flag(&parsed.pass, FLAG_AUTO_CONNECT);
-    let has_pin_tab = has_flag(&parsed.pass, "--pin-tab");
-    if parsed.node.is_some() {
-        if parsed.remote.is_some() {
-            return Err(WrapperError::ConflictingFlags(
-                "--node 不能与 --remote 同时使用".to_string(),
-            ));
-        }
-        if has_cdp {
-            return Err(WrapperError::ConflictingFlags(
-                "--node 不能与 --cdp 同时使用（--node 会展开为 --cdp <本地端口>）".to_string(),
-            ));
-        }
-        if has_auto {
-            return Err(WrapperError::ConflictingFlags(
-                "--node 不能与 --auto-connect 同时使用".to_string(),
-            ));
-        }
-        if has_pin_tab {
-            return Err(WrapperError::ConflictingFlags(
-                "--node 不能与 --pin-tab 同时使用（--node 会展开为 --pin-tab）".to_string(),
-            ));
-        }
+    if parsed.cdp_node.is_some() && has_cdp {
+        return Err(WrapperError::ConflictingFlags(
+            "`--cdp node://...` 不能再指定另一个 `--cdp`".to_string(),
+        ));
     }
-    if parsed.remote.is_some() {
-        if has_cdp {
-            return Err(WrapperError::ConflictingFlags(
-                "--remote 不能与 --cdp 同时使用（--remote 会展开为 --cdp）".to_string(),
-            ));
-        }
-        if has_auto {
-            return Err(WrapperError::ConflictingFlags(
-                "--remote 不能与 --auto-connect 同时使用".to_string(),
-            ));
-        }
-        if has_pin_tab {
-            return Err(WrapperError::ConflictingFlags(
-                "--remote 不能与 --pin-tab 同时使用（--remote 会展开为 --pin-tab）".to_string(),
-            ));
-        }
+    if parsed.cdp_node.is_some() && has_auto {
+        return Err(WrapperError::ConflictingFlags(
+            "`--cdp node://...` 不能与 --auto-connect 同时使用".to_string(),
+        ));
     }
     if has_cdp && has_auto {
         return Err(WrapperError::ConflictingFlags(
@@ -506,11 +471,16 @@ fn validate_cli_conflicts(parsed: &WrapperArgs) -> Result<(), WrapperError> {
                 .to_string(),
         ));
     }
-    let external = parsed.remote.is_some() || parsed.node.is_some() || has_cdp || has_auto;
+    let external = parsed.cdp_node.is_some() || has_cdp || has_auto;
     let has_cookie_flags = parsed.no_cookie_sync || parsed.strict_cookie_sync || has_node_selector;
     if external && has_cookie_flags {
         return Err(WrapperError::ConflictingFlags(
-            "外部浏览器目标（--remote/--node/--cdp/--auto-connect）不能与 Cookie 参数（--state node:<source-uid>/--profile node:<source-uid>/--no-cookie-sync/--strict-cookie-sync）同时使用".to_string(),
+            "外部浏览器目标（--cdp，含 node://）不能与 Cookie 参数（--state node:<source-uid>/--profile node:<source-uid>/--no-cookie-sync/--strict-cookie-sync）同时使用".to_string(),
+        ));
+    }
+    if external && has_flag(&parsed.pass, FLAG_STATE) {
+        return Err(WrapperError::ConflictingFlags(
+            "外部浏览器目标（--cdp，含 node://）不能与显式 --state <path> 同时使用".to_string(),
         ));
     }
     if has_flag(&parsed.pass, FLAG_STATE) && has_cookie_flags {
@@ -539,34 +509,6 @@ pub fn validate_env_state_conflicts(
         ));
     }
     Ok(())
-}
-
-fn looks_like_remote_spec(token: &str) -> bool {
-    if token.is_empty() || token.starts_with('-') {
-        return false;
-    }
-    if token.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    // 只接受 host:port / [ipv6]:port 形式（HostPort::parse 也接受裸端口，但裸数字已在上面处理）
-    token.contains(':') && HostPort::parse(token).is_ok()
-}
-
-fn parse_remote(value: &str) -> Result<RemoteSpec, WrapperError> {
-    if value.bytes().all(|b| b.is_ascii_digit()) {
-        return value
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port != 0)
-            .map(RemoteSpec::Port)
-            .ok_or_else(|| WrapperError::InvalidRemote(value.to_string()));
-    }
-    match HostPort::parse(value) {
-        Ok(hp) if hp.port != 0 && value.contains(':') && !hp.host.is_empty() => {
-            Ok(RemoteSpec::HostPort(hp))
-        }
-        _ => Err(WrapperError::InvalidRemote(value.to_string())),
-    }
 }
 
 /// 透传参数里（`--` 之前）是否含指定 flag（支持 `--flag value` 与 `--flag=value`）。
@@ -747,7 +689,7 @@ pub enum LaunchMode {
     Managed,
     /// `--no-cookie-sync` / 显式 `--state`：managed + cookieSync=false，watcher 不碰。
     Disabled,
-    /// `--remote` / `--cdp` / `--auto-connect`：external，永不注入。
+    /// `--cdp`（含 `node://`） / `--auto-connect`：external，永不注入。
     External,
 }
 
@@ -818,8 +760,6 @@ pub struct PlanInput<'a> {
     pub state_path: &'a str,
     /// `--profile node:<uid>` 对应的本地托管 profile 路径。
     pub profile_path: Option<&'a str>,
-    /// 裸 `--remote` 使用的默认端口（配置 `remote.port` / `ABX_REMOTE_PORT` / 9222）。
-    pub remote_port: u16,
 }
 
 /// 根据 abw 参数与生效选项拼装最终启动计划。
@@ -869,16 +809,11 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
     if is_close_command(pass) {
         return build(pass.clone(), false, false, LaunchMode::Disabled);
     }
-    // 1) --node：由 abw 主入口先建立本地转发并把 --node 解析成 --cdp；这里保底为 external
-    if input.args.node.is_some() {
+    // 1) --cdp node://...：由 abw 主入口先建立本地转发并注入本地 --cdp；这里保底为 external
+    if input.args.cdp_node.is_some() {
         return build(pass.clone(), false, false, LaunchMode::External);
     }
-    // 1) --remote 或显式 --cdp/--auto-connect：external，不注入、不刷新
-    if let Some(remote) = &input.args.remote {
-        let mut argv = remote.expand(input.remote_port);
-        argv.extend(pass.iter().cloned());
-        return build(argv, false, false, LaunchMode::External);
-    }
+    // 1) 原生 --cdp/--auto-connect：external，不注入、不刷新
     if has_flag(pass, FLAG_CDP) || has_flag(pass, FLAG_AUTO_CONNECT) {
         return build(pass.clone(), false, false, LaunchMode::External);
     }
@@ -1033,7 +968,6 @@ mod tests {
             auto_session: None,
             state_path,
             profile_path: None,
-            remote_port: 9222,
         }
     }
 
@@ -1371,6 +1305,10 @@ mod tests {
             parse_args(&args(&["--session-scope", "--remote", "9222", "open"])),
             Err(WrapperError::MissingSessionScope)
         );
+        assert_eq!(
+            parse_args(&args(&["--session-scope", "--cdp", "9222", "open"])),
+            Err(WrapperError::MissingSessionScope)
+        );
 
         // 信息命令不注入自动 session
         let parsed =
@@ -1413,10 +1351,10 @@ mod tests {
 
     #[test]
     fn close_is_pure_control_command_without_state_or_registry() {
+        // node:// 目标被 abw 消费，不会进入 close 的 argv
         for raw in [
             vec!["--session", "s", "close"],
-            vec!["--session", "s", "--node", "mac", "close"],
-            vec!["--session", "s", "--remote", "9222", "close"],
+            vec!["--session", "s", "--cdp", "node://mac", "close"],
         ] {
             let parsed = parse_args(&args(&raw)).unwrap();
             let plan = build_plan(&input(&parsed, "/s.json"));
@@ -1424,6 +1362,12 @@ mod tests {
             assert!(!plan.inject_state, "raw={raw:?}");
             assert!(!plan.refresh_state, "raw={raw:?}");
         }
+        // 原生 --cdp 原样透传，close 仍是纯控制命令（不注入 state、不刷新）
+        let parsed = parse_args(&args(&["--session", "s", "--cdp", "9222", "close"])).unwrap();
+        let plan = build_plan(&input(&parsed, "/s.json"));
+        assert_eq!(plan.argv, args(&["--session", "s", "--cdp", "9222", "close"]));
+        assert!(!plan.inject_state);
+        assert!(!plan.refresh_state);
     }
 
     #[test]
@@ -1555,77 +1499,90 @@ mod tests {
     }
 
     #[test]
-    fn remote_expands_to_cdp_and_pin_tab_without_state() {
+    fn cdp_node_is_consumed_and_marked_external() {
         let parsed =
-            parse_args(&args(&["--remote", "--session", "s", "open", "https://x"])).unwrap();
-        assert_eq!(parsed.remote, Some(RemoteSpec::Default));
-        let plan = build_plan(&input(&parsed, "/s.json"));
+            parse_args(&args(&["--cdp", "node://mac-1", "--session", "s", "open", "https://x"]))
+                .unwrap();
         assert_eq!(
-            plan.argv,
-            args(&["--cdp", "9222", "--pin-tab", "--session", "s", "open", "https://x"])
+            parsed.cdp_node,
+            Some(NodeSpec { hub: None, node_id: "mac-1".to_string(), port: None })
         );
+        assert_eq!(parsed.pass, args(&["--session", "s", "open", "https://x"]));
+        let plan = build_plan(&input(&parsed, "/s.json"));
+        assert_eq!(plan.argv, args(&["--session", "s", "open", "https://x"]));
         assert_eq!(plan.mode, LaunchMode::External);
         assert!(!plan.inject_state);
         assert!(!plan.refresh_state);
 
-        let parsed = parse_args(&args(&["--remote", "9333", "open"])).unwrap();
-        assert_eq!(parsed.remote, Some(RemoteSpec::Port(9333)));
+        let parsed = parse_args(&args(&["--cdp=node://hub/mac-1:9333", "open"])).unwrap();
+        assert_eq!(
+            parsed.cdp_node,
+            Some(NodeSpec {
+                hub: Some("hub".to_string()),
+                node_id: "mac-1".to_string(),
+                port: Some(9333),
+            })
+        );
         assert_eq!(parsed.pass, args(&["open"]));
-        let plan = build_plan(&input(&parsed, "/s.json"));
-        assert_eq!(plan.argv, args(&["--cdp", "9333", "--pin-tab", "open"]));
-
-        let parsed = parse_args(&args(&["--remote=9444", "open"])).unwrap();
-        assert_eq!(parsed.remote, Some(RemoteSpec::Port(9444)));
-
-        let parsed = parse_args(&args(&["--remote", "127.0.0.1:9555", "open"])).unwrap();
-        assert_eq!(
-            parsed.remote,
-            Some(RemoteSpec::HostPort(HostPort { host: "127.0.0.1".into(), port: 9555 }))
-        );
-        let plan = build_plan(&input(&parsed, "/s.json"));
-        assert_eq!(plan.argv, args(&["--cdp", "http://127.0.0.1:9555", "--pin-tab", "open"]));
-
-        let ws_parsed = WrapperArgs {
-            remote: Some(RemoteSpec::ChromeWs {
-                port: 9666,
-                path: "/devtools/browser/test-uuid".to_string(),
-            }),
-            pass: args(&["open"]),
-            ..WrapperArgs::default()
-        };
-        let plan = build_plan(&input(&ws_parsed, "/s.json"));
-        assert_eq!(
-            plan.argv,
-            args(&["--cdp", "ws://127.0.0.1:9666/devtools/browser/test-uuid", "--pin-tab", "open"])
-        );
-        assert_eq!(plan.mode, LaunchMode::External);
     }
 
     #[test]
-    fn bare_remote_before_subcommand_does_not_swallow_subcommand() {
-        let parsed = parse_args(&args(&["--remote", "open", "https://x"])).unwrap();
-        assert_eq!(parsed.remote, Some(RemoteSpec::Default));
+    fn cdp_node_does_not_swallow_subcommand_or_touch_pin_tab() {
+        let parsed = parse_args(&args(&["--cdp", "node://mac-1", "open", "https://x"])).unwrap();
         assert_eq!(parsed.pass, args(&["open", "https://x"]));
 
-        // 外部目标与 Cookie 参数冲突直接拒绝
-        assert!(parse_args(&args(&["--remote", "--no-cookie-sync", "open"])).is_err());
-
-        // 默认端口来自配置
-        let mut inp = input(&parsed, "/s.json");
-        inp.remote_port = 9777;
-        let plan = build_plan(&inp);
-        assert_eq!(plan.argv[0..3], args(&["--cdp", "9777", "--pin-tab"]));
+        // pin-tab / no-pin-tab 都是原生选项：原样保留，wrapper 不注入也不覆盖。
+        for flag in ["--pin-tab", "--no-pin-tab"] {
+            let parsed = parse_args(&args(&["--cdp", "node://mac-1", flag, "open"])).unwrap();
+            assert_eq!(parsed.cdp_node.as_ref().map(|n| n.node_id.as_str()), Some("mac-1"));
+            assert_eq!(parsed.pass, args(&[flag, "open"]));
+            let plan = build_plan(&input(&parsed, "/s.json"));
+            assert_eq!(plan.argv, args(&[flag, "open"]));
+            assert_eq!(plan.mode, LaunchMode::External);
+        }
     }
 
     #[test]
-    fn invalid_remote_values_are_rejected() {
-        assert!(parse_args(&args(&["--remote", "99999", "open"])).is_err());
-        assert!(parse_args(&args(&["--remote=0", "open"])).is_err());
-        assert!(parse_args(&args(&["--remote=abc:def", "open"])).is_err());
-        // 非法但不是 spec-like 的 token 被当作子命令透传（不会误报错）
-        let parsed = parse_args(&args(&["--remote", "abc", "open"])).unwrap();
-        assert_eq!(parsed.remote, Some(RemoteSpec::Default));
-        assert_eq!(parsed.pass, args(&["abc", "open"]));
+    fn cdp_node_conflicts_with_second_cdp_and_auto_connect() {
+        assert!(parse_args(&args(&["--cdp", "node://mac-1", "--cdp", "9222", "open"])).is_err());
+        assert!(parse_args(&args(&["--cdp", "node://mac-1", "--auto-connect", "open"])).is_err());
+        assert!(parse_args(&args(&["--cdp", "node://a", "--cdp", "node://b", "open"])).is_err());
+    }
+
+    #[test]
+    fn removed_remote_and_node_flags_are_rejected_with_migration() {
+        let remote = parse_args(&args(&["--remote", "9222", "open"])).unwrap_err();
+        assert!(remote.to_string().contains("--cdp"), "{remote}");
+        let remote_eq = parse_args(&args(&["--remote=9222", "open"])).unwrap_err();
+        assert!(remote_eq.to_string().contains("--cdp"), "{remote_eq}");
+        let node = parse_args(&args(&["--node", "mac-1", "open"])).unwrap_err();
+        assert!(node.to_string().contains("--cdp node://"), "{node}");
+        let node_eq = parse_args(&args(&["--node=mac-1", "open"])).unwrap_err();
+        assert!(node_eq.to_string().contains("--cdp node://"), "{node_eq}");
+        // `--` 之后仍然原样透传
+        let parsed = parse_args(&args(&["--", "--remote", "9222"])).unwrap();
+        assert_eq!(parsed.pass, args(&["--", "--remote", "9222"]));
+    }
+
+    #[test]
+    fn invalid_cdp_node_values_are_rejected() {
+        for raw in [
+            vec!["--cdp", "node://", "open"],
+            vec!["--cdp", "node:///mac-1", "open"],
+            vec!["--cdp", "node://mac-1/", "open"],
+            vec!["--cdp", "node://-bad", "open"],
+            vec!["--cdp", "node://mac-1:", "open"],
+            vec!["--cdp", "node://mac-1:0", "open"],
+            vec!["--cdp", "node://mac-1:abc", "open"],
+            vec!["--cdp", "node://bad hub/mac-1", "open"],
+        ] {
+            assert!(parse_args(&args(&raw)).is_err(), "{raw:?}");
+        }
+        // 非 node:// 的 --cdp 是原生透传，不做 node 校验
+        assert!(parse_args(&args(&["--cdp=", "open"])).is_err());
+        let parsed = parse_args(&args(&["--cdp", "9222", "open"])).unwrap();
+        assert_eq!(parsed.cdp_node, None);
+        assert_eq!(parsed.pass, args(&["--cdp", "9222", "open"]));
     }
 
     #[test]
@@ -1634,12 +1591,12 @@ mod tests {
             parse_args(&args(&["--no-cookie-sync", "--", "--no-cookie-sync", "--remote", "x"]))
                 .unwrap();
         assert!(parsed.no_cookie_sync);
-        assert_eq!(parsed.remote, None);
+        assert_eq!(parsed.cdp_node, None);
         assert_eq!(parsed.pass, args(&["--", "--no-cookie-sync", "--remote", "x"]));
         let parsed =
             parse_args(&args(&["--", "--no-cookie-sync", "--remote", "--state", "x"])).unwrap();
         assert!(!parsed.no_cookie_sync);
-        assert_eq!(parsed.remote, None);
+        assert_eq!(parsed.cdp_node, None);
         assert_eq!(parsed.pass, args(&["--", "--no-cookie-sync", "--remote", "--state", "x"]));
     }
 
@@ -1685,18 +1642,21 @@ mod tests {
     #[test]
     fn external_targets_conflict_with_cookie_flags_and_each_other() {
         for raw in [
-            vec!["--remote", "--no-cookie-sync", "--session", "s", "open"],
-            vec!["--remote", "--strict-cookie-sync", "--session", "s", "open"],
-            vec!["--node", "mac-1", "--profile", "node:mac-2", "open"],
+            vec!["--cdp", "node://mac-1", "--no-cookie-sync", "--session", "s", "open"],
+            vec!["--cdp", "node://mac-1", "--strict-cookie-sync", "--session", "s", "open"],
+            vec!["--cdp", "node://mac-1", "--profile", "node:mac-2", "open"],
             vec!["--cdp", "9222", "--profile", "node:mac-2", "open"],
             vec!["--auto-connect", "--no-cookie-sync", "open"],
-            vec!["--remote", "--cdp", "9222", "open"],
-            vec!["--remote", "--auto-connect", "open"],
+            vec!["--cdp", "node://mac-1", "--cdp", "9222", "open"],
+            vec!["--cdp", "node://mac-1", "--auto-connect", "open"],
             vec!["--cdp", "9222", "--auto-connect", "open"],
-            vec!["--remote", "--pin-tab", "open"],
+            vec!["--cdp", "9222", "--state", "/mine.json", "open"],
+            vec!["--cdp", "node://mac-1", "--state", "/mine.json", "open"],
         ] {
             assert!(parse_args(&args(&raw)).is_err(), "应拒绝 {raw:?}");
         }
+        // --pin-tab 不再由 wrapper 参与校验：它只是原样透传。
+        assert!(parse_args(&args(&["--cdp", "node://mac-1", "--pin-tab", "open"])).is_ok());
         assert!(
             parse_args(&args(&["--state", "/mine.json", "--profile", "node:mac-2", "open"]))
                 .is_err()
@@ -1719,25 +1679,30 @@ mod tests {
     }
 
     #[test]
-    fn node_flag_parses_and_builds_external_plan() {
-        let parsed = parse_args(&args(&["--node", "mac-1", "open", "https://x"])).unwrap();
-        assert_eq!(parsed.node, Some(NodeSpec { hub: None, node_id: "mac-1".into(), port: None }));
+    fn cdp_node_specs_parse_and_keep_native_pin_tab() {
+        let parsed = parse_args(&args(&["--cdp", "node://mac-1", "open", "https://x"])).unwrap();
+        assert_eq!(
+            parsed.cdp_node,
+            Some(NodeSpec { hub: None, node_id: "mac-1".into(), port: None })
+        );
         assert_eq!(parsed.pass, args(&["open", "https://x"]));
         let plan = build_plan(&input(&parsed, "/s.json"));
         assert_eq!(plan.mode, LaunchMode::External);
         assert!(!plan.inject_state);
         assert!(!plan.refresh_state);
 
-        let parsed = parse_args(&args(&["--node=mac-1:9333", "--session", "s", "open"])).unwrap();
+        let parsed =
+            parse_args(&args(&["--cdp=node://mac-1:9333", "--session", "s", "open"])).unwrap();
         assert_eq!(
-            parsed.node,
+            parsed.cdp_node,
             Some(NodeSpec { hub: None, node_id: "mac-1".into(), port: Some(9333) })
         );
         assert_eq!(parsed.pass, args(&["--session", "s", "open"]));
         assert_eq!(NodeSpec::parse("mac-1:9333").unwrap().port_or(9222), 9333);
         assert_eq!(NodeSpec::parse("mac-1").unwrap().port_or(9222), 9222);
-        assert!(parse_args(&args(&["--node", "open"])).is_ok());
-        assert!(parse_args(&args(&["--node"])).is_err());
+        assert!(parse_args(&args(&["--cdp", "node://open"])).is_ok());
+        assert!(parse_args(&args(&["--cdp"])).is_err());
+        assert!(parse_args(&args(&["--cdp=node://"])).is_err());
         assert!(NodeSpec::parse("mac-1:0").is_err());
         assert!(NodeSpec::parse(":9222").is_err());
         let with_hub = NodeSpec::parse("win11/mac-1:9333").unwrap();
@@ -1751,129 +1716,18 @@ mod tests {
         for bad in ["mac-1:abc", "mac-1:9333:9334", "mac-1:", "a b", "-h", "node/x/y", "节点"] {
             assert!(NodeSpec::parse(bad).is_err(), "应拒绝 `{bad}`");
         }
-        assert!(parse_args(&args(&["--node=-h", "open"])).is_err());
-        assert!(parse_args(&args(&["--node=mac-1:abc", "open"])).is_err());
-        assert_eq!(
-            NodeSpec::parse("hub-1.local:9222").unwrap(),
-            NodeSpec { hub: None, node_id: "hub-1.local".into(), port: Some(9222) }
-        );
-    }
-
-    #[test]
-    fn node_namespace_is_consumed_and_native_options_are_passthrough() {
-        let parsed =
-            parse_args(&args(&["--profile", "node:mac-2", "--session", "s", "open"])).unwrap();
-        assert_eq!(parsed.profile_node.as_deref(), Some("mac-2"));
-        assert!(parsed.state_node.is_none());
-        assert_eq!(parsed.pass, args(&["--session", "s", "open"]));
-        let parsed = parse_args(&args(&["--profile=node:mac-3", "open"])).unwrap();
-        assert_eq!(parsed.profile_node.as_deref(), Some("mac-3"));
-        assert_eq!(parsed.pass, args(&["open"]));
-        let parsed = parse_args(&args(&["--profile", "node:open", "https://x"])).unwrap();
-        assert_eq!(parsed.profile_node.as_deref(), Some("open"));
-        assert_eq!(parsed.pass, args(&["https://x"]));
-
-        let parsed =
-            parse_args(&args(&["--state", "node:mac-2", "--session", "s", "open"])).unwrap();
-        assert_eq!(parsed.state_node.as_deref(), Some("mac-2"));
-        assert!(parsed.profile_node.is_none());
-        assert_eq!(parsed.pass, args(&["--session", "s", "open"]));
-        let parsed = parse_args(&args(&["--state=node:mac-3", "open"])).unwrap();
-        assert_eq!(parsed.state_node.as_deref(), Some("mac-3"));
-        assert_eq!(parsed.pass, args(&["open"]));
-
-        // 原生 agent-browser profile/state 取值原样透传（含等号写法）。
-        for raw in [
-            vec!["--profile", "Default", "--session", "s", "open"],
-            vec!["--profile=Default", "open"],
-            vec!["--profile", "/tmp/Chrome Profile", "open"],
-            vec!["--state", "/tmp/custom-state.json", "open"],
-            vec!["--state=/tmp/custom-state.json", "open"],
-        ] {
-            let parsed = parse_args(&args(&raw)).unwrap();
-            assert!(parsed.profile_node.is_none(), "{raw:?}");
-            assert!(parsed.state_node.is_none(), "{raw:?}");
-            assert_eq!(parsed.pass, args(&raw), "{raw:?}");
-        }
-        assert_eq!(
-            parse_args(&args(&["open", "--profile=Default"])).unwrap().pass,
-            args(&["open", "--profile=Default"])
-        );
-
-        for bad in [
-            "--profile=node:../evil",
-            "--profile=node:default",
-            "--profile=node:",
-            "--profile=node:@local",
-            "--profile=node:@other",
-            "--profile=node:-h",
-            "--profile=node:a b",
-            "--state=node:../evil",
-            "--state=node:default",
-            "--state=node:",
-            "--state=node:@local",
-            "--state=node:-h",
-            "--state=node:a b",
-        ] {
-            assert!(parse_args(&args(&[bad, "open"])).is_err(), "应拒绝 {bad}");
-        }
-        for raw in ["node:../evil", "node:default", "node:", "node:@local", "node:a b"] {
-            let err = NodeNamespace::parse_uid(raw).unwrap_err().to_string();
-            assert!(err.contains("--state node:<source-uid>"), "{raw}: {err}");
-            assert!(err.contains("--profile node:<source-uid>"), "{raw}: {err}");
-        }
-        assert_eq!(NodeNamespace::parse_uid(" node:mac-2 ").unwrap(), "mac-2");
-        // 旧选项明确报错并提示迁移
-        for raw in ["--cookie-source", "--cookie-source=mac-2"] {
-            assert_eq!(parse_args(&args(&[raw, "open"])), Err(WrapperError::RemovedCookieSource));
-        }
-        // `--` 之后原样透传，不消费 node: 命名空间
-        let parsed = parse_args(&args(&["--", "--profile", "node:mac-2", "open"])).unwrap();
-        assert!(parsed.profile_node.is_none());
-        assert_eq!(parsed.pass, args(&["--", "--profile", "node:mac-2", "open"]));
-        let parsed = parse_args(&args(&["--", "--state", "node:mac-2", "open"])).unwrap();
-        assert!(parsed.state_node.is_none());
-        assert_eq!(parsed.pass, args(&["--", "--state", "node:mac-2", "open"]));
-    }
-
-    #[test]
-    fn node_profile_conflicts_with_native_profile_and_flagged_options() {
-        for raw in [
-            vec!["--profile", "node:mac-2", "--profile", "Default", "open"],
-            vec!["--profile=node:mac-2", "--profile=Default", "open"],
-            vec!["--profile", "Default", "--profile", "node:mac-2", "open"],
-            vec!["--state", "node:mac-2", "--profile", "Default", "open"],
-        ] {
-            let err = parse_args(&args(&raw)).unwrap_err().to_string();
-            assert!(err.contains("不能与原生 --profile"), "{raw:?}: {err}");
-        }
-        for raw in [
-            vec!["--state", "node:mac-2", "--state", "/tmp/state.json", "open"],
-            vec!["--profile=node:mac-2", "--state=/tmp/state.json", "open"],
-            vec!["--state", "node:mac-2", "--profile", "node:mac-3", "open"],
-        ] {
-            let err = parse_args(&args(&raw)).unwrap_err().to_string();
-            assert!(
-                err.contains("不能与显式原生 --state") || err.contains("不能同时使用"),
-                "{raw:?}: {err}"
-            );
-        }
-        // `--` 之后的原生 --profile 不作数
-        let parsed =
-            parse_args(&args(&["--profile", "node:mac-2", "--", "--profile", "Default"])).unwrap();
-        assert_eq!(parsed.profile_node.as_deref(), Some("mac-2"));
-        assert_eq!(parsed.pass, args(&["--", "--profile", "Default"]));
     }
 
     #[test]
     fn node_hub_specs_parse_and_query_flags_are_passthrough() {
-        let parsed = parse_args(&args(&["--node", "10.66.0.5:7940/n37:9222", "open"])).unwrap();
-        let node = parsed.node.unwrap();
+        let parsed =
+            parse_args(&args(&["--cdp", "node://10.66.0.5:7940/n37:9222", "open"])).unwrap();
+        let node = parsed.cdp_node.unwrap();
         assert_eq!(node.hub.as_deref(), Some("10.66.0.5:7940"));
         assert_eq!(node.node_id, "n37");
         assert_eq!(node.port, Some(9222));
-        let parsed = parse_args(&args(&["--node", "win11/leaf", "open"])).unwrap();
-        let node = parsed.node.unwrap();
+        let parsed = parse_args(&args(&["--cdp", "node://win11/leaf", "open"])).unwrap();
+        let node = parsed.cdp_node.unwrap();
         assert_eq!(node.hub.as_deref(), Some("win11"));
         assert_eq!(node.node_id, "leaf");
         assert_eq!(node.port, None);

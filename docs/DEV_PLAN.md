@@ -5,7 +5,7 @@
 > **历史规划文档**：文中早期的 `source`/`sink` 独立角色、`abx relay`、`abx remote`、手工 token 等设计已被 ADR 0012 移除；当前已实现契约以 [README](../README.md)、[DESIGN](DESIGN.md) 与 [ADR 0012](adr/0012-unified-node-network-cookie-remote.md) 为准。
 
 
-- 状态：M0–M6 全部完成（v0.1）；v0.2 节点网络基础、安全/可靠性加固与小步加固（协议版本/`req_id`、CSPRNG `stream_id`、TCP keepalive、中继清理、进程间文件锁）已完成（hub/node/connect + `abw --node`）
+- 状态：M0–M6 全部完成（v0.1）；v0.2 节点网络基础、安全/可靠性加固与小步加固（协议版本/`req_id`、CSPRNG `stream_id`、TCP keepalive、中继清理、进程间文件锁）已完成（hub/node/connect + `abw --cdp node://`）
 - 日期：2026-12-19（2026-12-21 更新小步加固与 ADR 0017 信任模型）
 - 配套文档：产品需求 [`docs/PRD.md`](PRD.md)、开发约定 [`AGENTS.md`](../AGENTS.md)、架构决策 [`docs/adr/`](adr/)
 - 仓库：`github.com/yinhangfeng/abx`（本地 `gwm` 布局：`/data00/home/yinhangfeng/onenet-workdir/github/yinhangfeng/abx`）
@@ -212,7 +212,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 
 **M3.1 参数解析与目标解析**
 
-- `abw [--state node:<source-uid> | --profile node:<source-uid>] [--no-cookie-sync] [--strict-cookie-sync] [--session-scope <worktree|cwd|git-root|off>] [--remote [port|host:port]] <agent-browser 参数...>`，`--` 强制后续透传；`--state node:<uid>` 注入一次性远端快照，`--profile node:<uid>` 使用自动创建并随快照更新的托管 profile，省略节点选择器不注入远端 Cookie；原生 `--profile <name|path>` 透传。
+- `abw [--state node:<source-uid> | --profile node:<source-uid>] [--no-cookie-sync] [--strict-cookie-sync] [--session-scope <worktree|cwd|git-root|off>] [--cdp <port|url|node://[<hub>/]<id>[:port]>] [--auto-connect] [--pin-tab|--no-pin-tab] <agent-browser 参数...>`，`--` 强制后续透传；`--state node:<uid>` 注入一次性远端快照，`--profile node:<uid>` 使用自动创建并随快照更新的托管 profile，省略节点选择器不注入远端 Cookie；原生 `--profile <name|path>` 透传。
 - 真实 `agent-browser` 解析顺序：`ABX_AGENT_BROWSER` → 配置 `agent_browser_path` → PATH 中 `agent-browser` → 报错（退出码 127，提示 `npm i -g agent-browser` 或设置 `ABX_AGENT_BROWSER`），并且必须跳过自己的 shim（若解析到的路径指向 abw 自身）。
 - 纯逻辑放 `abx-core::wrapper`（解析/参数拼装），单测覆盖所有参数组合。
 
@@ -225,13 +225,14 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 | `--profile node:<source-uid>` | 自动创建 `<data_dir>/profiles/node/<uid>`（0700），替换为 `--profile <绝对路径>`；启动前静默 `state load` bootstrap 最新快照，运行中由 watcher 增量注入；活跃 session 复用/占用校验，失败按 strict 策略处理 |
 | `--no-cookie-sync` 或 `ABX_NO_COOKIE_SYNC=1` | 不刷新 state、不注入 `--state`；记录该 session 为 disabled |
 | 用户已显式传 `--state` / 设置 `AGENT_BROWSER_STATE` | 不覆盖、不刷新 state |
-| 透传参数含 `--cdp <v>` / `--auto-connect` | 跳过 state 注入与刷新；记录为 external |
-| `--remote [port]` | 展开为 `--cdp <port> --pin-tab`（缺省端口 = 配置 `remote.port` 或 `ABX_REMOTE_PORT` 或 9222）；不注入 state；记录为 external |
+| `--cdp <port|url>` / `--auto-connect` | 原生透传；跳过 state 注入与刷新；记录为 external |
+| `--cdp node://[<hub>/]<id>[:port]` | 经节点网络连接远端 Chrome：为 session 建/复用常驻本地转发器，改写为 `--cdp <本地端口>` 或 `--cdp ws://127.0.0.1:<本地端口><path>`；不注入 state；记录为 external；不自动加 `--pin-tab` |
+| `--pin-tab` / `--no-pin-tab` | agent-browser 原生选项，原样透传；不参与冲突校验 |
 | `--session-scope <worktree|cwd|git-root|off>` / `ABX_SESSION_SCOPE=<scope>` | opt-in 按作用域生成并注入 `--session`；CLI 优先，`off` 关闭；外部目标/disabled 模式仍套用隔离但不注入 Cookie；推导失败回退默认 session；信息命令不解析环境变量 |
 | `--help` / `--version` / `skills ...` / `session id ...` | 纯信息命令，不刷新、不注入、不注册、不触发 session 自动推导；`abw --help` 额外拼接 abw 扩展说明 |
 
 - 直接 spawn agent-browser 并透传 stdio / 退出码（`std::process::Command` 或 `tokio::process`，继承 stdin/stdout/stderr）。
-- 验收：集成测试用假 `agent-browser` 脚本（打印收到的 argv 到文件后退出指定码）验证：默认注入 `--state`；`--no-cookie-sync` 不注入；显式 `--state` 不覆盖；`--remote`/`--cdp` 注入 `--cdp 9222 --pin-tab` 且不注入 `--state`；退出码透传；找不到 agent-browser 时 127 + 提示；递归保护。
+- 验收：集成测试用假 `agent-browser` 脚本（打印收到的 argv 到文件后退出指定码）验证：默认注入 `--state`；`--no-cookie-sync` 不注入；显式 `--state` 不覆盖；`--cdp 9222` 原样透传且不注入 `--state`；`--remote` / `--node` 返回迁移错误；退出码透传；找不到 agent-browser 时 127 + 提示；递归保护。
 
 **M3.3 session 注册**
 
@@ -242,10 +243,10 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 
 **M3 实施备注（已交付）**
 
-- 纯逻辑：`abx-core::wrapper`（`parse_args` / `build_plan` / `resolve_session_name` / `is_info_command` / `RemoteSpec` / `LaunchMode` / `Plan` / `PlanInput` / `is_truthy`）。
-  - `parse_args` 手写解析：`--no-cookie-sync`、`--strict-cookie-sync`、`--remote[=PORT|HOST:PORT]` 由 abw 消费；`--remote` 后只有「纯数字端口」或「`host:port`」才当作取值（避免吞掉 `abw --remote open ...` 的 `open`）；遇到 `--` 时保留分隔符并把其后所有参数原样透传；其余参数保序透传。
-  - `--remote` 展开：`Default`/`Port(p)` → `--cdp <port> --pin-tab`；`HostPort(hp)` → `--cdp http://<hp> --pin-tab`（agent-browser 的 `--cdp` 不接受裸 `host:port`）。
-  - 优先级：纯信息命令（`-h/--help/-V/--version`，只看 `--` 之前）→ 不刷新、不注入、不注册；`--remote` 或透传含 `--cdp`/`--auto-connect` → external、不注入不刷新；`--no-cookie-sync` / `ABX_NO_COOKIE_SYNC` 真值 → disabled；显式 `--state` 或 `AGENT_BROWSER_STATE` 非空 → 不覆盖不刷新且记为 disabled（避免 watcher 向自定义 state 的 session 注入）；默认 → 最前面插入 `--state <statePath>` 并刷新 state。
+- 纯逻辑：`abx-core::wrapper`（`parse_args` / `build_plan` / `resolve_session_name` / `is_info_command` / `NodeSpec` / `LaunchMode` / `Plan` / `PlanInput` / `is_truthy`）。
+  - `parse_args` 手写解析：`--no-cookie-sync`、`--strict-cookie-sync`、`--cdp node://...` 由 abw 消费；其他 `--cdp` 原样透传；`--remote`/`--node` 直接返回迁移错误；遇到 `--` 时保留分隔符并把其后所有参数原样透传；其余参数保序透传。
+  - `--cdp node://...` 展开：解析 hub/节点/端口后建常驻转发器，改写为 `--cdp <本地端口>` 或 ws URL；不追加 `--pin-tab`。
+  - 优先级：纯信息命令（`-h/--help/-V/--version`，只看 `--` 之前）→ 不刷新、不注入、不注册；`--cdp`（含 `node://`）或 `--auto-connect` → external、不注入不刷新；`--no-cookie-sync` / `ABX_NO_COOKIE_SYNC` 真值 → disabled；显式 `--state` 或 `AGENT_BROWSER_STATE` 非空 → 不覆盖不刷新且记为 disabled（避免 watcher 向自定义 state 的 session 注入）；默认 → 最前面插入 `--state <statePath>` 并刷新 state。
   - session 名：`--session <name>` / `--session=<name>`（`--` 之前）> `AGENT_BROWSER_SESSION`；都无则不注册（只注入）。
 - `abw` 二进制：`abw --help`/`-h` 先执行 `agent-browser --help`，再追加 abw 扩展说明（找不到 agent-browser 时告警并只输出扩展说明；不刷新、不注入、不注册）；`abw --version`/`-V` 输出 `abw <pkg version>`；其余参数交给 `parse_args`；agent-browser 缺失退出码 127 并提示 `npm i -g agent-browser` / `ABX_AGENT_BROWSER`；配置解析失败时打印警告并退回默认配置。
 - 刷新 state：`plan.refresh_state` 时调用 `sync()`；失败时默认只警告继续，`--strict-cookie-sync` 下退出码 1；若最终 state 文件不存在则从 argv 中移除 `--state <path>` 并告警。注册表更新在 spawn 之前完成（`RegistryStore`，失败只告警不阻断）。
@@ -297,7 +298,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
   - 已在运行则提示并返回已有 pid。
 - `abx remote status [--host] [--port] [--json]`：根据 pid 文件 + 进程存活（`kill(pid, 0)`）判断；输出 `{ pid, running, host, port, logPath, pidPath }`。
 - `abx remote down [--host] [--port]`：对进程组发 SIGTERM，删除 pid 文件。
-- 远端使用：`abw --remote [port]`（M3 已实现）在 n37 上展开为 `--cdp 9222 --pin-tab`，连接 Mac Chrome。
+- 远端使用：`abw --cdp node://mac-1` 经节点网络连接 Mac Chrome（历史 `abw --remote` 已移除，迁移为原生 `--cdp`）。
 - 验收：参数构建函数与 pid 状态纯函数单测；`startRemote` 在端口未监听时报错且不 spawn（注入 probe/spawn mock）；`probeLocalPort` 对本地监听/未监听端口的测试。
 
 **M5.2 `abw skill install|uninstall` 与 `abx skill show`**
@@ -331,14 +332,14 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - `doctor` 模块：检查项 `config`、`agent-browser`（路径+版本，缺失为 fail）、`agentcookie`（解析托管/`ABX_AGENTCOOKIE` 并跑 `--version`）、`sidecar`（行数+mtime）、`state`（cookie 数+mtime，解析失败 fail）、`registry`（条目与可注入 managed 数）、`service`（macOS LaunchAgent `launchctl print`；Linux 三个 systemd user 单元 `is-active` 汇总）、`port`（Linux 初始化后探测 relay 监听端口）、`remote`、`skill`（含 `abx 扩展` 标记）；`config::load_lenient` 在配置损坏时退回默认并记入 config fail；输出 JSON envelope `{ok,data:{checks:[{name,status,detail}]}}`，存在 fail 时退出码 1，单项失败不影响其余检查。
 - `status` 模块：`abx status [--json]` 汇总 `state`（存在性、mtime、cookie 数）、`sidecar`（存在性、mtime、行数）、`registry`（总条目、活跃 managed）、`lastInject`（watcher 每次非 dry-run 且实际注入后写 `~/.cache/abx/watch-state.json`：`{lastInjectAt,sessions,cookies}`）、`remote` 状态、`skill` 安装状态。`System` trait 增加默认方法 `modified(path)` 返回 mtime（Unix 秒）。
 - 测试：新增 `abx` 单元测试至 83 个（remote 10、doctor 3、status 2）与 6 个 CLI 集成测试（skill dry-run/force 备份/uninstall 恢复、自定义 skill 名、remote status/setup dry-run/down、remote up 端口未监听报错、doctor JSON 结构、status JSON/文本摘要）；`cargo test --workspace` 共 170 个（abx-core 57、abx 单元 83、CLI 集成 30）。
-- 限制：真实 ssh 隧道（Mac + n37）与 `remote setup` 实际远端安装无法在本机验证，由 mock/参数单测覆盖；`abw --remote` 已在 M3 接入。
+- 限制：真实 ssh 隧道（Mac + n37）与 `remote setup` 实际远端安装无法在本机验证，由 mock/参数单测覆盖；`abw --remote` 已迁移为原生 `--cdp`。
 
 ### M6 — 文档、打包验证、端到端（已完成）
 
-- 更新 `README.md`：安装（`npm install -g abx-cli`、`abx init`、Mac/Linux 角色说明）、快速开始（Mac source + n37 sink：`abx init`、`abx remote setup`、`abw` 用法、`abw --remote`）、排错。
+- 更新 `README.md`：安装（`npm install -g abx-cli`、`abx init`、Mac/Linux 角色说明）、快速开始（Mac source + n37 sink：`abx init`、`abx remote setup`、`abw` 用法、`abw --cdp`）、排错。
 - `docs/DESIGN.md` 或扩展 `docs/PRD.md` 中的"已实现契约"章节（PRD 目前是草案，实现完成后把状态改成已实现并同步差异）。
 - 验收 `scripts/publish-npm.sh` 的 `--dry-run`（可用假 dist 目录）和 npm 包结构检查（`npm pack --dry-run`）。
-- 在真实环境（n37 + Mac）跑一次端到端：Mac Chrome → agentcookie source → n37 relay → sink → `abx sync`/`abx watch` → `abw` 启动 session 已登录；`abx remote up` + `abw --remote` 可用。
+- 在真实环境（n37 + Mac）跑一次端到端：Mac Chrome → agentcookie source → n37 relay → sink → `abx sync`/`abx watch` → `abw` 启动 session 已登录；`abx remote up` + `abw --remote` 可用（历史；现用 `abw --cdp`）。
 - 补全 ADR（例如 sidecar 读取、注册表格式、npm 发布方案），确保与代码一致。
 
 ---
@@ -359,7 +360,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
    - Rust 原生 CLI；npm 包无 lib 导出，只有 `bin/agent-browser.js` 启动器。只能 spawn 二进制。
    - `state save` JSON 格式：`{"cookies":[{name,value,domain,path,expires(-1 或 unix 秒),size,httpOnly,secure,session,sameSite?}],"origins":[]}`；前导点 domain 可被 state 加载保留为域 cookie；session cookie `expires:-1`。
    - `--state <path>` 放在命令前，对 `session list` 等也接受。**state 只在浏览器首次启动时加载**；改写 state 后对已运行 session 再调用不会重新加载（`launched:false`），所以 watch 需要 CDP。
-   - `--cdp` 接受端口 `9222` 或 URL `http://127.0.0.1:9222`，**不接受** `127.0.0.1:9222`（报 Invalid CDP value）；`--pin-tab` 可在 `--cdp` 下用。
+   - `--cdp` 接受端口 `9222`、URL 或 `node://[<hub>/]<id>[:port]`，**不接受** `127.0.0.1:9222`（报 Invalid CDP value）；`--pin-tab` 可在 `--cdp` 下用。
    - `agent-browser session list --json` → `{"success":true,"data":{"sessions":["name"]}}`；`agent-browser --session <name> --json get cdp-url` → `{"success":true,"data":{"cdpUrl":"ws://127.0.0.1:<port>/devtools/browser/..."}}`。
    - `--scope worktree` 属于 `agent-browser session id --scope worktree` 的参数，不是全局开关；`abw --session-scope <worktree|cwd|git-root|off>`（或 `ABX_SESSION_SCOPE=<scope>`，CLI 优先）开启后自动调用 `agent-browser session id --scope <scope> --prefix abw-<scope>` 并注入 `--session <id>`（显式 `--session` / `AGENT_BROWSER_SESSION` 优先）。
    - 官方 skill：npm 包内 `skills/agent-browser/SKILL.md`（discovery stub，随包发布）+ `skill-data/`；`agent-browser skills get core` / `skills path` 可动态取与版本匹配的正文；当前机器全局位于 `~/.agents/skills/agent-browser/SKILL.md`。
@@ -439,7 +440,7 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] `abx-core`：`[node]` 配置（`id`/`listen`/`advertise`/`hub`/`token`，`ABX_NODE_*` 覆盖）与 `NodeMessage` 协议模型。
 - [x] `abx`：`tunnel` 模块（TCP JSON 行控制协议 + 裸字节转发；节点注册/发现/直连/中继）+ 单元测试（直连、不可达回退中继、token 拒绝、本地转发）。
 - [x] CLI：`abx hub`、`abx node`、`abx connect [--once]`。
-- [x] `abw --node <id[:port]>`：临时本地转发 + 改写为 `--remote`（external）。
+- [x] `abw --cdp node://<id>[:port]`：常驻本地转发 + 改写为原生 `--cdp`（external）。
 - [x] `abx init --as hub|node`：合并 `[node]` 配置、安装 LaunchAgent/systemd 常驻服务；`uninstall` 清理。
 - [x] `abx doctor` / `abx status` 节点配置检查与展示。
 - [x] 文档（README / DESIGN）更新与本地校验链。
@@ -455,6 +456,6 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] 心跳（Ping/Pong 10s/35s）、`RelayFailed` 快速失败、本地 connect 2s 超时、重连指数退避+抖动、hub 优雅关闭通知。
 - [x] 常量时间 token 比较；解析错误不回显原始行；`copy_bidirectional` 错误传播（`--once` 失败非 0）；`abw` 转发线程启动超时不残留循环。
 - [x] 模块拆分：`tunnel/{mod,hub,node,client,tests}.rs`；CLI 节点命令公共辅助去重。
-- [x] 配套：macOS `~/.abx` 日志目录；旧配置补 managed 标记；`init --as hub` 清空旧 hub；`abw --node` 参数冲突互斥（退出码 2）；`NodeSpec` 收紧；`connect` 默认 `127.0.0.1:0`；doctor 缺 hub 提示；`abw` 测试 env 清理。
-- [x] 回归测试：全路径鉴权拒绝、鉴权限速、advertise 校验、畸形/超长输入、白名单拒绝、快速失败、中继身份校验、Ping/Pong、并发/半关闭、转发线程、hub 重启重连、`abw --node` CLI 端到端、NodeSpec 反例、init macOS 日志目录/旧配置标记/hub 角色、doctor 缺 hub 提示。测试总数 209（abx-core 61、abx 单元 111、CLI 集成 37）。
+- [x] 配套：macOS `~/.abx` 日志目录；旧配置补 managed 标记；`init --as hub` 清空旧 hub；`abw --cdp node://` 参数冲突互斥（退出码 2）；`NodeSpec` 收紧；`connect` 默认 `127.0.0.1:0`；doctor 缺 hub 提示；`abw` 测试 env 清理。
+- [x] 回归测试：全路径鉴权拒绝、鉴权限速、advertise 校验、畸形/超长输入、白名单拒绝、快速失败、中继身份校验、Ping/Pong、并发/半关闭、转发线程、hub 重启重连、`abw --cdp node://` CLI 端到端、NodeSpec 反例、init macOS 日志目录/旧配置标记/hub 角色、doctor 缺 hub 提示。测试总数 209（abx-core 61、abx 单元 111、CLI 集成 37）。
 - [x] 文档同步：新增 ADR 0008，更新 PRD（F3/F11/F12/CLI 总览/非功能）、README、DESIGN §3.11–3.12、DEV_PLAN。

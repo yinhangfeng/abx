@@ -2,6 +2,7 @@
 
 - 状态：已接受
 - 日期：2026-12-23
+- 后续变更：转发器机制继续有效，但入口已由 [ADR 0026](0026-abw-cdp-node-scheme.md) 从 `abw --node` 改为 `abw --cdp node://...`，且不再自动追加 `--pin-tab`。
 - 相关：`crates/abx/src/forwarder.rs`、`crates/abx/src/lock.rs`、`crates/abx/src/tunnel/client.rs`、`crates/abx/src/bin/abw.rs`、`crates/abx-core/src/wrapper.rs`、`docs/PRD.md`、`docs/DESIGN.md`、`README.md`
 
 ## 背景

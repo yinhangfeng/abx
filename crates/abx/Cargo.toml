@@ -19,7 +19,7 @@ name = "abw"
 path = "src/bin/abw.rs"
 
 [dependencies]
-abx-core = { version = "0.2.0-alpha.21", path = "../abx-core" }
+abx-core = { version = "0.2.0-alpha.22", path = "../abx-core" }
 anyhow.workspace = true
 clap.workspace = true
 futures-util.workspace = true

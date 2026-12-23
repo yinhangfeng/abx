@@ -3,7 +3,7 @@
 //! 开启 `chrome://inspect#remote-debugging` 的「Allow remote debugging for this browser instance」后，
 //! Chrome 不再提供 `GET /json/version`，只把调试端口与浏览器级 WebSocket 路径写入
 //! `DevToolsActivePort`（两行：端口、`/devtools/browser/<uuid>`）。本模块在目标节点本机读取
-//! 该文件，供节点网络把 WebSocket 端点路径返回给 `abw --remote` / `abw --node`。
+//! 该文件，供节点网络把 WebSocket 端点路径返回给 `abw --cdp node://`。
 
 use std::path::{Path, PathBuf};
 

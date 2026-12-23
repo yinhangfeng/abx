@@ -26,6 +26,7 @@
 | [0020](0020-keychain-auth-pause-and-setup.md) | macOS 钥匙串未授权时暂停后台 cookie 导出并提供一次性授权 | 已接受 |
 | [0021](0021-stable-node-uid-and-display-name.md) | 节点稳定 uid 与可修改显示名分离 | 已接受 |
 | [0022](0022-chrome-devtools-active-port.md) | 适配 Chrome 144+ 的 DevToolsActivePort 远程调试端点 | 已接受 |
-| [0023](0023-session-persistent-abw-forwarder.md) | `abw --node` 使用 session 级常驻本地转发器 | 已接受 |
+| [0023](0023-session-persistent-abw-forwarder.md) | `abw --cdp node://` 使用 session 级常驻本地转发器 | 已接受（入口由 0026 修订） |
 | [0024](0024-remove-abw-local-cookie-export.md) | 移除 `abw` 本机 Chrome Cookie 导出/注入，保留跨节点快照同步 | 已接受（参数/默认行为部分由 0025 修订） |
 | [0025](0025-abw-profile-node-namespace.md) | `abw` 用 `node:<source-uid>` 区分远端 `--state` 快照与托管 `--profile`，取消隐式默认 source | 已接受 |
+| [0026](0026-abw-cdp-node-scheme.md) | `abw` 删除 `--remote` / `--node`，节点 Chrome 改用 `--cdp node://...`，停止自动注入 `--pin-tab` | 已接受 |

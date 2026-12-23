@@ -2,6 +2,7 @@
 
 - 状态：已接受
 - 日期：2026-12-23
+- 后续变更：`abw --remote` / `abw --node` 的入口已由 [ADR 0026](0026-abw-cdp-node-scheme.md) 收敛为 `abw --cdp node://...`；本机直连改用原生 `--cdp`，不再自动注入 `--pin-tab`。
 - 相关：`crates/abx/src/chrome_debug.rs`、`crates/abx-core/src/{node.rs,wrapper.rs}`、`crates/abx/src/tunnel/{node.rs,hub.rs}`、`crates/abx/src/{bin/abw.rs,cdp.rs}`、`docs/PRD.md`、`docs/DESIGN.md`
 
 ## 背景

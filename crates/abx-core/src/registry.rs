@@ -14,7 +14,7 @@ pub const REGISTRY_VERSION: u32 = 1;
 pub enum SessionKind {
     /// 通过 `abw` 启动的 session（可按 `cookie_sync` 决定是否注入）。
     Managed,
-    /// 连接外部浏览器的 session（`--cdp` / `--auto-connect` / `--remote`），永不注入。
+    /// 连接外部浏览器的 session（`--cdp`，含 `node://` / `--auto-connect`），永不注入。
     External,
 }
 

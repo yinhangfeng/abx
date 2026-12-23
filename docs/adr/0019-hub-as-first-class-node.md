@@ -2,6 +2,7 @@
 
 - 状态：已接受
 - 日期：2026-12-22
+- 后续变更：`abw` 的 `--node` 入口已改为 `--cdp node://...`，`--remote` 已移除；详见 [ADR 0026](0026-abw-cdp-node-scheme.md)。
 - 相关：`docs/adr/0011-node-key-enrollment.md`、`docs/adr/0015-node-multi-hub-cookie-targets.md`、`docs/adr/0018-unified-node-peers-and-chrome-access.md`、`crates/abx-core/src/config.rs`、`crates/abx/src/{node_client.rs,config.rs,init.rs,tunnel/*,bin/abx.rs,bin/abw.rs}`
 
 ## 背景

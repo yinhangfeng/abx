@@ -15,11 +15,11 @@ use abx::registry::RegistryStore;
 use abx_core::paths::Paths;
 use abx_core::registry::{Registry, SessionEntry, SessionKind};
 use abx_core::wrapper::{
-    FLAG_AUTO_CONNECT, FLAG_CDP, FLAG_PROFILE, FLAG_STATE, Plan, PlanInput, RemoteSpec,
-    SessionScope, WrapperArgs, build_plan, build_profile_bootstrap_argv, has_flag,
-    has_session_flag, is_close_all_command, is_close_command, is_info_command, is_truthy,
-    is_valid_hub_selector, is_valid_source_uid, parse_args, resolve_session_name,
-    strip_state_injection, validate_env_state_conflicts,
+    FLAG_AUTO_CONNECT, FLAG_CDP, FLAG_PROFILE, FLAG_STATE, Plan, PlanInput, SessionScope,
+    WrapperArgs, build_plan, build_profile_bootstrap_argv, has_flag, has_session_flag,
+    is_close_all_command, is_close_command, is_info_command, is_truthy, is_valid_hub_selector,
+    is_valid_source_uid, parse_args, resolve_session_name, strip_state_injection,
+    validate_env_state_conflicts,
 };
 
 const HELP: &str = "\
@@ -36,7 +36,7 @@ abw — agent-browser wrapper（按需准备远端 Cookie state / 托管 profile
 
 术语:
   source / node:<uid>  某个节点的 Cookie 来源（稳定 uid，见 `abw cookie-sources`）
-  --node …             连接该节点上运行的 Chrome（外部目标，不注入 Cookie）
+  --cdp node://…       连接该节点上运行的 Chrome（外部目标，不注入 Cookie）
   default              agent-browser 的缺省 session 名（未传 --session 时使用）
 
 Cookie 来源（二选一；省略时不注入任何远端 Cookie）:
@@ -46,7 +46,7 @@ Cookie 来源（二选一；省略时不注入任何远端 Cookie）:
                             不创建持久 profile，适合一次性自动化命令。
                             同一 session 的后续命令不重复传 --state（避免重置页面），
                             仍按该来源由 `abx watch` 续注；活跃 session 只能继续同一
-                            source：换成别的 source，或注册表没有记录其来源（--remote /
+                            source：换成别的 source，或注册表没有记录其来源（--cdp /
                             原生 --profile / 旧版本启动）都会被拒绝（退出码 2），
                             需先 close 或换新的 --session。
   --profile node:<SOURCE_UID>
@@ -59,15 +59,15 @@ Cookie 来源（二选一；省略时不注入任何远端 Cookie）:
                             切换 profile 或改用 --state 接管会被拒绝（退出码 2）；无法确认
                             活跃 session（session list 失败）时 fail-closed 退出 2。
                             仍在占用托管 profile 的活跃 session 不能直接切到外部目标
-                            （--remote/--node/--cdp/--auto-connect）或原生 --profile：
+                            （--cdp/--auto-connect）或原生 --profile：
                             会先要求 close，避免 profile 占用记录提前释放。
                             未指定 --session 时按 agent-browser 默认 session 记录归属。
                             注意：`--profile node:` 曾表示一次性 --state，旧脚本请改用
                             `--state node:<SOURCE_UID>`。
   省略时不注入任何远端 Cookie，也不再默认使用首个 source。本机 Chrome profile 请使用原生
   --profile <name|path>（如 `abw --profile Default --session s ...`，原样透传）或原生
-  --state <path>，也可用 --remote/--auto-connect 连接运行中 Chrome；不再支持 --cookie-source、
-  ABX_COOKIE_SOURCE、@local 或本机节点 id。
+  --state <path>，也可用 --cdp <port|url> / --auto-connect 连接运行中 Chrome；不再支持
+  --cookie-source、ABX_COOKIE_SOURCE、@local 或本机节点 id。
 
 Cookie 同步开关（session 级）:
   --no-cookie-sync          关闭该 session 的 Cookie 快照刷新/注入，并记为 disabled；
@@ -77,18 +77,21 @@ Cookie 同步开关（session 级）:
                             未指定 --state/--profile node:<uid> 时没有可校验步骤，会提示已忽略
 
 外部 Chrome 目标（连接原浏览器，不导出/不注入 Cookie，也不新起浏览器）:
-  --remote [PORT|HOST:PORT] 连接本机正在运行的 Chrome：默认展开为 --cdp <PORT> --pin-tab；
-                            若本机 Chrome 写出 DevToolsActivePort（Chrome 144+ 远程调试开关），
-                            自动改用其中的 WebSocket 端点
-                            （默认端口取配置 remote.port / ABX_REMOTE_PORT / 9222）
-  --node [<HUB>/]<ID[:PORT]> 经 abx 节点网络连接远端节点 Chrome：为当前 session 维护一个
+  --cdp <PORT|URL>          透传给 agent-browser 连接已有 Chrome；需要固定 tab 时
+                            自行追加 --pin-tab（abw 不再自动注入，也不拦截）
+  --cdp node://[<HUB>/]<ID>[:PORT]
+                            经 abx 节点网络连接远端节点 Chrome：为当前 session 维护一个
                             仅监听 127.0.0.1 的常驻本地转发器，同一 session 访问同一目标时
                             后续命令复用同一端口；若目标节点返回 DevToolsActivePort 中的
-                            WebSocket 路径则自动改用，否则展开为 --cdp <本地端口> --pin-tab。
+                            WebSocket 路径则自动改用，否则展开为 --cdp <本地端口>。
+                            省略端口时取 remote.port / ABX_REMOTE_PORT / 9222。
+                            是否固定 tab 由你决定：需要时自行追加 --pin-tab。
                             Chrome 144+ 的远程调试授权按 CDP 连接确认一次：新 session、
                             close 后重开或连接重建时会再次弹窗，请手动点击“允许”
-  --cdp / --auto-connect    透传给 agent-browser 连接已有 Chrome（同样属于外部目标）
+  --auto-connect            透传给 agent-browser 自动发现已有 Chrome（同样属于外部目标）
   以上外部目标只能选一种，且不能与任何 Cookie 参数或显式 --state 同时使用
+  （--remote / --node 已移除：本机改用 --cdp <port> 或 --auto-connect，
+   节点改用 --cdp node://<id>）。
   （远端 Chrome 里的 Cookie 只能由目标节点本机产生，abw 无法跨机注入 state）。
 
 Session:
@@ -97,7 +100,7 @@ Session:
                             自动生成 session id（abw-<scope>-<hash>）并注入 --session；
                             off 显式关闭；也可用环境变量 ABX_SESSION_SCOPE 设置
   close / close --all       关闭当前 / 全部 agent-browser session；无论浏览器退出码如何
-                            都会尽力停止对应的 --node 常驻转发器并清理元数据
+                            都会尽力停止对应的 node:// 常驻转发器并清理元数据
   -h, --help                显示 agent-browser --help 与 abw 扩展（本页）
   -V, --version             显示 abw 版本
 
@@ -128,7 +131,7 @@ Session:
 
 常驻转发器在无活跃本地连接 1 小时后自动退出（ABX_FORWARD_IDLE_SECS 可调整秒数，
 0 表示禁用空闲回收）；通过 abw 执行 close / close --all 时会立即停止。同一 session
-切到本机/--remote/--cdp 目标时也会回收旧转发器；ws 路径或节点 uid 迟到解析只原地
+切到本机/--cdp 目标时也会回收旧转发器；ws 路径或节点 uid 迟到解析只原地
 更新元数据，不更换本地端口；元数据被删除或替换时转发器会自清理退出。
 ";
 
@@ -280,13 +283,12 @@ fn main() -> ExitCode {
     }
     let info_only = is_info_command(&parsed.pass);
     let close_command = !info_only && is_close_command(&parsed.pass);
-    let loaded = if parsed.node.is_some() && !info_only {
+    let loaded = if parsed.cdp_node.is_some() && !info_only && !close_command {
         load_node_client_config_lenient()
     } else {
         load_config_lenient()
     };
-    let external_mode = parsed.remote.is_some()
-        || parsed.node.is_some()
+    let external_mode = parsed.cdp_node.is_some()
         || has_flag(&parsed.pass, FLAG_CDP)
         || has_flag(&parsed.pass, FLAG_AUTO_CONNECT);
     let explicit_state = env_state_set || has_flag(&parsed.pass, FLAG_STATE);
@@ -416,7 +418,7 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| "default".to_string());
     let close_all = close_command && is_close_all_command(&parsed.pass);
     if !info_only && !close_command {
-        if let Some(node) = parsed.node.clone() {
+        if let Some(node) = parsed.cdp_node.clone() {
             match prepare_node_forward(&loaded, &node, &target_session, &mut parsed) {
                 Ok(()) => {}
                 Err(err) => {
@@ -425,10 +427,7 @@ fn main() -> ExitCode {
                 }
             }
         } else {
-            if parsed.remote.is_some() {
-                adapt_local_remote(&loaded, &mut parsed);
-            }
-            // 同一 session 从 --node 切回本机目标时，及时回收旧转发器，避免空转到空闲 TTL。
+            // 同一 session 从 node:// 切回本机目标时，及时回收旧转发器，避免空转到空闲 TTL。
             if let Err(err) =
                 abx::forwarder::stop_session_forwarder(&loaded.paths.cache_dir, &target_session)
             {
@@ -458,7 +457,6 @@ fn main() -> ExitCode {
     };
     let disable_cookie_sync = matches!(choice, Some(CookieChoice::Off));
     let mut plan = make_plan(
-        &loaded,
         &parsed,
         &state_path_text,
         profile_path.as_deref(),
@@ -787,7 +785,7 @@ fn load_config_lenient() -> LoadedConfig {
     }
 }
 
-/// `abw nodes` / `abw --node` 使用的配置加载：必要时先补齐旧版 hub 的客户端身份。
+/// `abw nodes` / `abw --cdp node://...` 使用的配置加载：必要时先补齐旧版 hub 的客户端身份。
 fn load_node_client_config_lenient() -> LoadedConfig {
     match abx::config::load_for_node_client() {
         Ok(loaded) => loaded,
@@ -850,42 +848,7 @@ fn probe_node_chrome(
     NodeChromeProbe { found: true, node_uid, chrome_ws_path: node.chrome_ws_path }
 }
 
-/// 本机 `--remote` 的端口与是否走 loopback；来自 `DevToolsActivePort` 的端点只适用于本机。
-fn local_remote_target(spec: &RemoteSpec, default_port: u16) -> Option<(u16, bool)> {
-    match spec {
-        RemoteSpec::Default => Some((default_port, true)),
-        RemoteSpec::Port(port) => Some((*port, true)),
-        RemoteSpec::HostPort(hp) => {
-            let loopback = matches!(hp.host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
-            Some((hp.port, loopback))
-        }
-        RemoteSpec::ChromeWs { .. } => None,
-    }
-}
-
-/// 若本机 Chrome 开启了新版远程调试开关并写出 `DevToolsActivePort`，把 `--remote` 升级为
-/// 浏览器级 WebSocket 端点（兼容旧版 `http://.../json/version` 端点）。
-fn adapt_local_remote(loaded: &LoadedConfig, parsed: &mut WrapperArgs) {
-    let Some((port, loopback)) = parsed
-        .remote
-        .as_ref()
-        .and_then(|spec| local_remote_target(spec, loaded.config.remote.port))
-    else {
-        return;
-    };
-    if !loopback {
-        return;
-    }
-    let Some(path) = abx::chrome_debug::devtools_ws_path(port) else {
-        return;
-    };
-    parsed.remote = Some(RemoteSpec::ChromeWs { port, path });
-    eprintln!(
-        "abw: 使用本机 Chrome DevTools WebSocket 端点（如 Chrome 弹出远程调试授权框请点击“允许”）"
-    );
-}
-
-/// 为 `--node` 查找/创建 session 级常驻本地转发器，并把参数改写成指向稳定本地端点的 `--remote`。
+/// 为 `--cdp node://...` 查找/创建 session 级常驻本地转发器，并把参数改写成指向稳定本地端点的 `--cdp`。
 fn prepare_node_forward(
     loaded: &LoadedConfig,
     node: &abx_core::wrapper::NodeSpec,
@@ -904,7 +867,7 @@ fn prepare_node_forward(
             [only] => *only,
             [] => {
                 return Err(format!(
-                    "未找到 hub `{selector}`（可用 abx node hub list 查看 uid/名称/地址；--node 写法为 <hub>/<node>）"
+                    "未找到 hub `{selector}`（可用 abx node hub list 查看 uid/名称/地址；--cdp node://<hub>/<node>[:port]）"
                 ));
             }
             many => {
@@ -920,7 +883,8 @@ fn prepare_node_forward(
         match uplinks.as_slice() {
             [] => {
                 return Err(
-                    "使用 --node 需要先添加 hub（abx node hub add <host[:port]>）".to_string()
+                    "使用 --cdp node://... 需要先添加 hub（abx node hub add <host[:port]>）"
+                        .to_string(),
                 );
             }
             [only] => only,
@@ -928,7 +892,7 @@ fn prepare_node_forward(
                 let names: Vec<String> =
                     many.iter().map(|uplink| format!("{} ({})", uplink.name, uplink.uid)).collect();
                 return Err(format!(
-                    "配置了多个 hub（{}），请用 --node <hub>/{} 指定（可用 uid 或地址消歧）",
+                    "配置了多个 hub（{}），请用 --cdp node://<hub>/{} 指定（可用 uid 或地址消歧）",
                     names.join(", "),
                     node.node_id
                 ));
@@ -937,19 +901,20 @@ fn prepare_node_forward(
     };
     if uplink.token.trim().is_empty() {
         return Err(format!(
-            "使用 --node 需要 hub `{}` 已完成审批并获取 token（等待 hub 管理员执行 abx hub approve）",
+            "使用 --cdp node://... 需要 hub `{}` 已完成审批并获取 token（等待 hub 管理员执行 abx hub approve）",
             uplink.name
         ));
     }
     let target_port = node.port_or(loaded.config.remote.port);
     if target_port == 0 {
-        return Err("目标端口不能为 0（检查 --node <id:port> 与 remote.port）".to_string());
+        return Err("目标端口不能为 0（检查 --cdp node://<id>[:port] 与 remote.port）".to_string());
     }
     let probe = probe_node_chrome(uplink, &node.node_id, target_port);
     let target_node = probe.node_uid.clone().unwrap_or_else(|| node.node_id.clone());
     let request = abx::forwarder::ForwarderRequest {
         session: session.to_string(),
         hub_uid: uplink.uid.clone(),
+        hub_name: uplink.name.clone(),
         node_uid: probe.node_uid,
         node_selector: node.node_id.clone(),
         target_node,
@@ -959,16 +924,19 @@ fn prepare_node_forward(
     };
     let metadata = abx::forwarder::ensure_forwarder(&loaded.paths.cache_dir, &request)
         .map_err(|err| format!("准备 session 转发器失败: {err:#}"))?;
-    if let Some(path) = metadata.chrome_ws_path {
-        parsed.remote = Some(RemoteSpec::ChromeWs { port: metadata.port, path });
+    let endpoint = if let Some(path) = metadata.chrome_ws_path {
         eprintln!(
             "abw: 通过节点 `{}` 的 Chrome DevTools WebSocket 端点连接（session `{session}` 复用本地端口 {}；如目标 Chrome 弹出远程调试授权框请点击“允许”）",
             node.node_id, metadata.port
         );
+        format!("ws://127.0.0.1:{}{}", metadata.port, path)
     } else {
-        parsed.remote = Some(RemoteSpec::Port(metadata.port));
-    }
-    parsed.node = None;
+        metadata.port.to_string()
+    };
+    // 注入本地端点；不追加 --pin-tab，是否固定 tab 完全由用户决定。
+    parsed.pass.insert(0, endpoint);
+    parsed.pass.insert(0, "--cdp".to_string());
+    parsed.cdp_node = None;
     Ok(())
 }
 
@@ -1479,7 +1447,7 @@ fn resolve_cookie_choice(
     };
     if local_node_id(loaded) == Some(id.as_str()) {
         return Err(format!(
-            "本机节点 `{id}` 不能作为 --state node:<source-uid> / --profile node:<source-uid>；本机 Chrome 登录态请使用原生 --profile <name|path> 或 --remote/--auto-connect"
+            "本机节点 `{id}` 不能作为 --state node:<source-uid> / --profile node:<source-uid>；本机 Chrome 登录态请使用原生 --profile <name|path> 或 --cdp/--auto-connect"
         ));
     }
     validate_available_cookie_source(loaded, id)?;
@@ -1556,7 +1524,6 @@ fn is_valid_scoped_session_id(id: &str) -> bool {
 }
 
 fn make_plan(
-    loaded: &LoadedConfig,
     parsed: &WrapperArgs,
     state_path: &str,
     profile_path: Option<&str>,
@@ -1573,7 +1540,6 @@ fn make_plan(
         auto_session,
         state_path,
         profile_path,
-        remote_port: loaded.config.remote.port,
     };
     build_plan(&input)
 }
@@ -1598,7 +1564,7 @@ enum OwnershipAction {
 ///   甚至损坏 profile；
 /// - `--state` 模式在活跃（或活跃状态未知）且注册表记录的 `cookieSource` 与本次不同时
 ///   拒绝，避免同一浏览器里混用两个 source 的 Cookie；活跃但注册表没有来源记录
-///   （`--remote` / 原生 profile / 旧版本启动）同样拒绝，因为无法证明“同源”。
+///   （`--cdp` / 原生 profile / 旧版本启动）同样拒绝，因为无法证明“同源”。
 fn check_session_ownership(
     session: &str,
     profile_tag: Option<&str>,
@@ -1657,12 +1623,12 @@ fn check_session_ownership(
                             "session `{session}` 已在运行且 Cookie 来源为 node:{owner}，不能切换为 node:{expected}；请先 close 或使用新的 --session"
                         ));
                     }
-                    // 来源未知（`--remote` / 原生 --profile / 旧版本启动，或注册表无条目）：
+                    // 来源未知（`--cdp` / 原生 --profile / 旧版本启动，或注册表无条目）：
                     // 无法证明没有混用，不能把新 source 记到该活跃 session 上——否则 watcher
                     // 会按新来源续注，正好造成跨来源混用。
                     (Some(expected), None) => {
                         return Err(format!(
-                            "session `{session}` 已在运行，但注册表未记录其 Cookie 来源（可能由 --remote / 原生 --profile / 旧版本启动）；为避免把它与 node:{expected} 的登录态混用已中止，请先 close 或使用新的 --session"
+                            "session `{session}` 已在运行，但注册表未记录其 Cookie 来源（可能由 --cdp / 原生 --profile / 旧版本启动）；为避免把它与 node:{expected} 的登录态混用已中止，请先 close 或使用新的 --session"
                         ));
                     }
                     _ => return Ok(OwnershipAction::Proceed),
@@ -1701,7 +1667,7 @@ enum CookieIntent {
     /// 显式 `--no-cookie-sync`：关闭该 session 的同步，但保留已有归属。
     Disable,
     /// 本次命令把浏览器从托管 Cookie 上摘下来：原生 `--profile` / `--state`（managed）
-    /// 或 `--remote` / `--node` / `--cdp` / `--auto-connect`（external）。
+    /// 或 `--cdp`（含 node://）/ `--auto-connect`（external）。
     Detach { external: bool },
     /// 普通命令：不改写已有归属（除非 session 已不活跃）。
     None,

@@ -1,6 +1,6 @@
 #![allow(clippy::similar_names)]
 
-//! 客户端与本地转发器：`open_tunnel`（直连优先 + hub 中继兜底）、`abx connect`、`abw --node` 临时转发器。
+//! 客户端与本地转发器：`open_tunnel`（直连优先 + hub 中继兜底）、`abx connect`、`abw --cdp node://` 临时转发器。
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -719,7 +719,7 @@ pub async fn serve_local_forwarder(
     .await
 }
 
-/// 携带发起节点身份的本地转发器（`abx connect` / `abw --node` 使用）。
+/// 携带发起节点身份的本地转发器（`abx connect` / `abw --cdp node://` 使用）。
 ///
 /// # Errors
 ///
@@ -774,7 +774,7 @@ async fn forward_connection(
     Ok(())
 }
 
-/// 在后台线程启动仅监听 `127.0.0.1:0` 的临时转发器，返回分配到的本地端口（`abw --node` 用）。
+/// 在后台线程启动仅监听 `127.0.0.1:0` 的临时转发器，返回分配到的本地端口（`abw --cdp node://` 用）。
 ///
 /// 旧签名不带发起节点身份；allowlist 目标应使用 [`spawn_forwarder_thread_with_identity`]。
 ///

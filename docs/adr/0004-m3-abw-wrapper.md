@@ -2,6 +2,7 @@
 
 - 状态：已接受
 - 日期：2026-12-19
+- 后续变更：`abw` 的 `--remote` / `--node` 已由 [ADR 0026](0026-abw-cdp-node-scheme.md) 移除，外部目标改为原生 `--cdp` / `--auto-connect` 与 `--cdp node://...`；`--pin-tab` 不再自动注入。
 - 相关：`docs/PRD.md`（F3）、`docs/DEV_PLAN.md`（M3）、`crates/abx-core/src/wrapper.rs`、`crates/abx/src/bin/abw.rs`、`crates/abx/src/agent_browser.rs`
 
 ## 背景

@@ -392,7 +392,7 @@ pub fn ensure_hub_startup(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 客户端命令（`abw nodes` / `abw --node` / `abx connect`）运行前迁移旧版 hub 配置。
+/// 客户端命令（`abw nodes` / `abw --cdp node://` / `abx connect`）运行前迁移旧版 hub 配置。
 ///
 /// 仅在旧 hub 形态（缺角色且缺 `node_key`）或显式 hub 角色缺 `node_key` 时补写；
 /// 不会改动普通 node 配置。幂等并由文件锁保护。

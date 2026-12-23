@@ -428,7 +428,7 @@ fn init_node_network(
         ));
     }
     summary.warn(
-        "如需用 abw --remote 连接本机 Chrome，请先在 Chrome 打开 chrome://inspect/#remote-debugging 并开启「Allow remote debugging」",
+        "如需用 abw --cdp 连接本机 Chrome，请先在 Chrome 打开 chrome://inspect/#remote-debugging 并开启「Allow remote debugging」",
     );
     Ok(())
 }

@@ -1,6 +1,6 @@
-//! `abw --node` 的 session 级常驻本地转发器。
+//! `abw --cdp node://` 的 session 级常驻本地转发器。
 //!
-//! 同一 agent-browser session 通过 `--node` 访问同一目标 Chrome 时，保持同一个
+//! 同一 agent-browser session 通过 `--cdp node://` 访问同一目标 Chrome 时，保持同一个
 //! `127.0.0.1:<port>` 常驻转发进程和稳定的 `--cdp ws://...` 端点，避免每条命令都
 //! 重建 CDP 连接触发 Chrome 144+ 的远程调试授权弹窗。
 //!
@@ -49,6 +49,9 @@ pub struct ForwarderMetadata {
     pub port: u16,
     /// 稳定 hub uid（不是显示名）。
     pub hub_uid: String,
+    /// hub 当前显示名快照，用于 uid/名称过渡期的复用判定。
+    #[serde(default)]
+    pub hub_name: String,
     /// 已解析出的目标节点 uid（旧节点/探测失败时可能为空）。
     pub node_uid: Option<String>,
     /// 用户选择器中的节点 id（用于探测失败时的保守复用）。
@@ -71,6 +74,8 @@ pub struct ForwarderMetadata {
 struct ForwarderSpec {
     session: String,
     hub_uid: String,
+    #[serde(default)]
+    hub_name: String,
     node_uid: Option<String>,
     node_selector: String,
     target_node: String,
@@ -86,9 +91,11 @@ pub struct ForwarderRequest {
     pub session: String,
     /// 稳定 hub uid。
     pub hub_uid: String,
+    /// hub 当前显示名（用于首次连接后 uid 落盘过渡期的复用判定）。
+    pub hub_name: String,
     /// 已解析出的目标节点 uid；未解析时为 `None`。
     pub node_uid: Option<String>,
-    /// 用户 `--node` 里的节点 id。
+    /// 用户 `--cdp node://` 里的节点 id。
     pub node_selector: String,
     /// 传给隧道解析的目标节点（优先 uid）。
     pub target_node: String,
@@ -224,12 +231,12 @@ fn process_start_via_ps(pid: u32) -> Option<String> {
     let text = String::from_utf8_lossy(&output.stdout);
     let text = text.trim();
     let split = text.find(char::is_whitespace)?;
-    let (stat, start) = text.split_at(split);
-    if stat.starts_with('Z') {
+    let (state, started_at) = text.split_at(split);
+    if state.starts_with('Z') {
         return None;
     }
-    let start = start.trim();
-    if start.is_empty() { None } else { Some(format!("ps:{start}")) }
+    let started_at = started_at.trim();
+    if started_at.is_empty() { None } else { Some(format!("ps:{started_at}")) }
 }
 
 /// PID + 启动标识是否仍对应同一个存活进程。
@@ -239,7 +246,11 @@ pub fn metadata_process_alive(metadata: &ForwarderMetadata) -> bool {
 }
 
 fn reuse_compatible(metadata: &ForwarderMetadata, request: &ForwarderRequest) -> bool {
-    if metadata.hub_uid != request.hub_uid || metadata.target_port != request.target_port {
+    let same_hub = metadata.hub_uid == request.hub_uid
+        || (!metadata.hub_name.is_empty() && metadata.hub_name == request.hub_name)
+        || (!metadata.hub_name.is_empty() && metadata.hub_name == request.hub_uid)
+        || (!request.hub_name.is_empty() && metadata.hub_uid == request.hub_name);
+    if !same_hub || metadata.target_port != request.target_port {
         return false;
     }
     if !request.probe_known {
@@ -261,6 +272,16 @@ fn reuse_compatible(metadata: &ForwarderMetadata, request: &ForwarderRequest) ->
 
 fn update_metadata_from_request(metadata: &mut ForwarderMetadata, request: &ForwarderRequest) {
     metadata.last_used_at = now_secs();
+    // 稳定 uid 是权威身份：只有元数据仍是旧的名称快照时才接受请求里的 uid，
+    // 不能因为旧调用方仍传显示名而把已经落盘的 uid 降级成名称。
+    let request_is_legacy_alias =
+        !metadata.hub_name.is_empty() && request.hub_uid == metadata.hub_name;
+    if request.hub_uid != metadata.hub_uid && !request_is_legacy_alias {
+        metadata.hub_uid.clone_from(&request.hub_uid);
+    }
+    if !request.hub_name.is_empty() {
+        metadata.hub_name.clone_from(&request.hub_name);
+    }
     if !request.probe_known {
         return;
     }
@@ -277,10 +298,15 @@ fn update_metadata_from_request(metadata: &mut ForwarderMetadata, request: &Forw
 }
 
 fn cleanup_files(meta_path: &Path) {
+    cleanup_control_files(meta_path);
+    let _ = fs::remove_file(log_path(meta_path));
+}
+
+/// 清理控制文件但保留日志：子进程在返回错误前调用，父进程仍能读到失败原因。
+fn cleanup_control_files(meta_path: &Path) {
     let _ = fs::remove_file(meta_path);
     let _ = fs::remove_file(stop_path(meta_path));
     let _ = fs::remove_file(spec_path(meta_path));
-    let _ = fs::remove_file(log_path(meta_path));
 }
 
 fn cleanup_owned_files(meta_path: &Path, pid: u32) {
@@ -327,10 +353,16 @@ pub fn load_forward_target(
     let loaded = crate::config::load_for_node_client().context("重读 abx 配置失败")?;
     let uplinks =
         crate::node_client::resolve_uplinks(&loaded.config.node).map_err(anyhow::Error::msg)?;
-    let uplink = uplinks
+    // 兼容首次连接后 hub 配置从“本地名”迁移为“稳定 uid”的过渡期：优先按 uid，
+    // 找不到时再按显示名匹配；同名多 hub 必须显式消歧，不能静默选一个。
+    let mut matches: Vec<_> = uplinks
         .into_iter()
-        .find(|uplink| uplink.uid == hub_uid)
-        .ok_or_else(|| anyhow!("配置中已找不到 hub uid `{hub_uid}`"))?;
+        .filter(|uplink| uplink.uid == hub_uid || uplink.name == hub_uid)
+        .collect();
+    if matches.len() > 1 {
+        return Err(anyhow!("hub `{hub_uid}` 匹配到多个路由，请用稳定 uid 指定"));
+    }
+    let uplink = matches.pop().ok_or_else(|| anyhow!("配置中已找不到 hub uid/名称 `{hub_uid}`"))?;
     if uplink.token.trim().is_empty() {
         return Err(anyhow!("hub `{}` 缺少网络 token", uplink.name));
     }
@@ -377,6 +409,7 @@ pub fn ensure_forwarder(cache_dir: &Path, request: &ForwarderRequest) -> Result<
     let spec = ForwarderSpec {
         session: request.session.clone(),
         hub_uid: request.hub_uid.clone(),
+        hub_name: request.hub_name.clone(),
         node_uid: request.node_uid.clone(),
         node_selector: request.node_selector.clone(),
         target_node: request.target_node.clone(),
@@ -405,8 +438,15 @@ pub fn ensure_forwarder(cache_dir: &Path, request: &ForwarderRequest) -> Result<
         }
         match child.try_wait() {
             Ok(Some(status)) => {
+                let detail = fs::read_to_string(&log_path).unwrap_or_default();
+                let detail = detail.trim();
                 cleanup_files(&meta_path);
-                return Err(anyhow!("启动 session 转发器失败（子进程退出码 {:?}）", status.code()));
+                return Err(anyhow!(
+                    "启动 session 转发器失败（子进程退出码 {:?}）{}{}",
+                    status.code(),
+                    if detail.is_empty() { "" } else { ": " },
+                    detail
+                ));
             }
             Ok(None) => {}
             Err(err) => {
@@ -641,7 +681,7 @@ pub fn run_forwarder_process(spec_file: &Path) -> Result<()> {
 
     // 启动时先校验配置能解析当前目标；失败则不留下死元数据。
     if let Err(err) = load_forward_target(&spec.hub_uid, &spec.target_node, spec.target_port) {
-        cleanup_files(&meta_path);
+        cleanup_control_files(&meta_path);
         return Err(err.context("校验转发目标失败"));
     }
 
@@ -665,6 +705,7 @@ pub fn run_forwarder_process(spec_file: &Path) -> Result<()> {
             process_start,
             port,
             hub_uid: spec.hub_uid.clone(),
+            hub_name: spec.hub_name.clone(),
             node_uid: spec.node_uid.clone(),
             node_selector: spec.node_selector.clone(),
             target_node: spec.target_node.clone(),
@@ -762,6 +803,7 @@ mod tests {
             process_start: "start".to_string(),
             port: 12345,
             hub_uid: "uhub".to_string(),
+            hub_name: "hub".to_string(),
             node_uid: Some("unode".to_string()),
             node_selector: "mac".to_string(),
             target_node: "unode".to_string(),
@@ -777,6 +819,7 @@ mod tests {
         ForwarderRequest {
             session: "s".to_string(),
             hub_uid: "uhub".to_string(),
+            hub_name: "hub".to_string(),
             node_uid: Some("unode".to_string()),
             node_selector: "mac".to_string(),
             target_node: "unode".to_string(),
@@ -816,6 +859,29 @@ mod tests {
         let mut failed_other = failed.clone();
         failed_other.node_selector = "other".to_string();
         assert!(!reuse_compatible(&metadata, &failed_other));
+    }
+
+    #[test]
+    fn reuse_accepts_hub_name_uid_transition() {
+        // 旧元数据只有本地名（hub uid 尚未落盘），新请求已拿到稳定 uid。
+        let mut metadata = sample_metadata();
+        metadata.hub_uid = "win11".to_string();
+        metadata.hub_name.clear();
+        let mut request = sample_request();
+        request.hub_uid = "uid-123".to_string();
+        request.hub_name = "win11".to_string();
+        assert!(reuse_compatible(&metadata, &request));
+
+        // 反向：新元数据已有 uid，旧请求仍用本地名。
+        metadata.hub_uid = "uid-123".to_string();
+        metadata.hub_name = "win11".to_string();
+        request.hub_uid = "win11".to_string();
+        assert!(reuse_compatible(&metadata, &request));
+
+        // 旧调用方仍传显示名时，不能把已经落盘的稳定 uid 降级。
+        update_metadata_from_request(&mut metadata, &request);
+        assert_eq!(metadata.hub_uid, "uid-123");
+        assert_eq!(metadata.hub_name, "win11");
     }
 
     #[test]
