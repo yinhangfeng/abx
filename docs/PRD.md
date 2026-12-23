@@ -67,7 +67,7 @@ AI agent 越来越多地运行在远端 Linux 机器（开发机、云主机、C
 | source | 通过本机 `agentcookie export` 读取 Chrome cookie 并由 `abx node` 内置 worker 向目标节点推送快照的节点（通常为 macOS node） |
 | sink | 由 `abx hub`/`abx node` 自身在 `127.0.0.1:9998` 接收加密快照并按 source 写 sidecar 的节点（hub 或 Linux node） |
 | sidecar | sink 上按 source 保存的明文 cookie SQLite：`~/.agentcookie/sources/<source_id>/cookies-plain.db`；默认 source 记录在 `~/.agentcookie/sources/default`（旧兼容路径 `~/.agentcookie/cookies-plain.db` 仅在尚无默认 source 时兜底） |
-| state | Playwright storageState 兼容 JSON：默认 source 为 `~/.cache/abx/state.json`，非默认 source 为 `~/.cache/abx/states/<source_id>.json`（0600） |
+| state | Playwright storageState 兼容 JSON：未指定 `--source` 的默认快照为 `~/.cache/abx/state.json`；显式 source（含 `--state node:` / `--profile node:` 与显式 `--source`，即使该 uid 恰好是默认 source）恒为 `~/.cache/abx/states/<source_id>.json`（0600） |
 | managed session | 通过 `abw` 启动且未被 `--no-cookie-sync` 关闭同步的 agent-browser session |
 | external session | `--cdp` / `--auto-connect` / `--remote` 连接外部浏览器的 session，永不注入 |
 | node network | 基于 hub/node 控制连接与直连/中继数据通道的 abx 节点网络，承载 `abx connect` / `abw --node` 与 cookie 转发 |

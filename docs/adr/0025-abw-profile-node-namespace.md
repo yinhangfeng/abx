@@ -58,6 +58,16 @@
   - profile 归属校验在启动前进行：同一活跃 session 必须使用同一 profile（复用时不重复 bootstrap
     或注入），不同 profile、`--state` 接管或另一个活跃 session 占用同一 profile 均拒绝（退出码 2）；
     活跃 profile session 的后续普通命令不会清除注册表中的 profile 归属与 `cookieSync` 元数据。
+  - **归属校验 fail-closed**：`profile` 模式下若 `agent-browser session list` 失败或注册表不可读，
+    无法证明该 profile 未被其他进程占用，直接中止（退出码 2）并提示改用 `--state node:<source-uid>`；
+    非 profile 模式保持原有降级（只影响是否重复注入 `--state`）。原因是 Chrome 对同一
+    `user-data-dir` 的并发启动会直接失败（`SingletonLock`），并可能损坏 profile 状态。
+  - **缺省 session 同样纳管**：`--profile node:<uid>` 未显式给出 `--session`/`ABX_SESSION_SCOPE`
+    时，实际挂载的是 agent-browser 的 `default` session，注册表按该名字记录 `profile` 与
+    `cookieSource`，使占用校验与 `abx watch` 增量注入同样生效（此前这类命令不写注册表）。
+  - **显式关闭同步优先**：活跃 profile session 上执行 `--no-cookie-sync` 时保留 `profile`/
+    `cookieSource` 归属，但把 `cookieSync` 置为 `false`，避免 watcher 继续向用户明确关闭同步的
+    session 注入。
 
 ## 影响
 
@@ -69,4 +79,11 @@
 - 旧脚本若依赖 `--cookie-source` / `ABX_COOKIE_SOURCE` 或省略参数自动注入，会收到明确报错（前者）
   或不再注入 Cookie（后者），需要显式选择 `--state node:<source-uid>` 或
   `--profile node:<source-uid>`。
+- **`--profile node:<uid>` 的语义在本次变更中发生了迁移**：alpha 版本里它是「刷新快照并注入一次性
+  `--state`」，现在则切换为持久托管 profile（本地独有 Cookie 与非 Cookie 数据会保留、远端删除不
+  自动传播）。需要旧的一次性快照语义请改用 `--state node:<source-uid>`；该迁移不会报错，属于需要在
+  发布说明中显式提示的行为变化。
+- 升级前的旧 session 注册项没有 `cookieSource`（当时等价于默认 source）；显式
+  `abx watch --source <当前默认 uid>` / `abx inject --all-managed --source <当前默认 uid>` 会把它们
+  视为归属该 source（它们确实消费 `<cache>/state.json`），不会误判为 `other-source`。
 - 内置 skill、README、PRD、DESIGN、DEV_PLAN 与 CLI `--help` 同步更新为该契约。
