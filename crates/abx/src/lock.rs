@@ -31,6 +31,20 @@ impl Drop for FileLockGuard {
 ///
 /// 创建锁目录/锁文件失败或等待超时时返回错误。
 pub fn acquire_lock(path: &Path, scope: &str) -> Result<FileLockGuard> {
+    acquire_lock_with(path, scope, LOCK_WAIT_TIMEOUT, STALE_LOCK_AFTER)
+}
+
+/// 使用自定义等待上限与陈旧判定获取进程间互斥锁。
+///
+/// # Errors
+///
+/// 创建锁目录/锁文件失败或等待超时时返回错误。
+pub fn acquire_lock_with(
+    path: &Path,
+    scope: &str,
+    wait_timeout: Duration,
+    stale_after: Duration,
+) -> Result<FileLockGuard> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -38,14 +52,14 @@ pub fn acquire_lock(path: &Path, scope: &str) -> Result<FileLockGuard> {
             .with_context(|| format!("创建{scope}目录失败: {}", parent.display()))?;
     }
     let lock_path = PathBuf::from(format!("{}.lock", path.display()));
-    let deadline = Instant::now() + LOCK_WAIT_TIMEOUT;
+    let deadline = Instant::now() + wait_timeout;
     loop {
         match open_new_lock_file(&lock_path) {
             Ok(_) => return Ok(FileLockGuard { path: lock_path }),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 if let Ok(meta) = std::fs::metadata(&lock_path)
                     && let Ok(modified) = meta.modified()
-                    && modified.elapsed().is_ok_and(|elapsed| elapsed > STALE_LOCK_AFTER)
+                    && modified.elapsed().is_ok_and(|elapsed| elapsed > stale_after)
                 {
                     let _ = std::fs::remove_file(&lock_path);
                     continue;

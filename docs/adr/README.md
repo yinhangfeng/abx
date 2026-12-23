@@ -26,3 +26,4 @@
 | [0020](0020-keychain-auth-pause-and-setup.md) | macOS 钥匙串未授权时暂停后台 cookie 导出并提供一次性授权 | 已接受 |
 | [0021](0021-stable-node-uid-and-display-name.md) | 节点稳定 uid 与可修改显示名分离 | 已接受 |
 | [0022](0022-chrome-devtools-active-port.md) | 适配 Chrome 144+ 的 DevToolsActivePort 远程调试端点 | 已接受 |
+| [0023](0023-session-persistent-abw-forwarder.md) | `abw --node` 使用 session 级常驻本地转发器 | 已接受 |

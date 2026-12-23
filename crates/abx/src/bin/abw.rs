@@ -14,8 +14,8 @@ use abx_core::paths::Paths;
 use abx_core::wrapper::{
     COOKIE_SOURCE_LOCAL, CookieSource, FLAG_AUTO_CONNECT, FLAG_CDP, FLAG_STATE, LaunchMode, Plan,
     PlanInput, RemoteSpec, SessionScope, WrapperArgs, build_plan, has_flag, has_session_flag,
-    is_info_command, is_truthy, is_valid_hub_selector, parse_args, resolve_session_name,
-    strip_state_injection, validate_env_state_conflicts,
+    is_close_all_command, is_close_command, is_info_command, is_truthy, is_valid_hub_selector,
+    parse_args, resolve_session_name, strip_state_injection, validate_env_state_conflicts,
 };
 
 const HELP: &str = "\
@@ -47,9 +47,12 @@ Cookie 来源:
                             若本机 Chrome 写出 DevToolsActivePort（Chrome 144+ 远程调试开关），
                             自动改用其中的 WebSocket 端点
                             （默认端口取配置 remote.port / ABX_REMOTE_PORT / 9222）
-  --node [<HUB>/]<ID[:PORT]> 经 abx 节点网络连接远端节点 Chrome：先建立本地转发，
-                            若目标节点返回 DevToolsActivePort 中的 WebSocket 路径则自动改用；
-                            否则展开为 --cdp <本地端口> --pin-tab
+  --node [<HUB>/]<ID[:PORT]> 经 abx 节点网络连接远端节点 Chrome：为当前 session 维护一个
+                            仅监听 127.0.0.1 的常驻本地转发器，同一 session 访问同一目标时
+                            后续命令复用同一端口；若目标节点返回 DevToolsActivePort 中的
+                            WebSocket 路径则自动改用，否则展开为 --cdp <本地端口> --pin-tab。
+                            Chrome 144+ 的远程调试授权按 CDP 连接确认一次：新 session、
+                            close 后重开或连接重建时会再次弹窗，请手动点击“允许”
   --cdp / --auto-connect    透传给 agent-browser 连接已有 Chrome（同样属于外部目标）
   以上外部目标只能选一种，且不能与任何 Cookie 参数或显式 --state 同时使用。
 
@@ -58,6 +61,8 @@ Session:
                             未显式传 --session / AGENT_BROWSER_SESSION 时，按所选作用域
                             自动生成 session id（abw-<scope>-<hash>）并注入 --session；
                             off 显式关闭；也可用环境变量 ABX_SESSION_SCOPE 设置
+  close / close --all       关闭当前 / 全部 agent-browser session；成功后同时停止对应的
+                            --node 常驻转发器并清理元数据
   -h, --help                显示 agent-browser --help 与 abw 扩展（本页）
   -V, --version             显示 abw 版本
 
@@ -76,6 +81,9 @@ Session:
 （包括 --session、--state、`<子命令> --help` 等）原样透传给 agent-browser；
 `--` 之后的内容一律透传。信息命令 `abw skills get core` /
 `abw session id --scope worktree` 不刷新 state、不注入 --state。
+
+常驻转发器在无活跃本地连接 1 小时后自动退出（ABX_FORWARD_IDLE_SECS 可调整秒数，
+0 表示禁用空闲回收）；通过 abw 执行 close / close --all 时会立即停止。
 ";
 
 const NODES_HELP: &str = "\
@@ -151,6 +159,19 @@ fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
         return print_help(ExitCode::from(2));
+    }
+    if argv.first().map(String::as_str) == Some(abx::forwarder::INTERNAL_FORWARDER_CMD) {
+        if argv.len() != 2 {
+            eprintln!("abw: 内部转发器参数错误");
+            return ExitCode::from(2);
+        }
+        return match abx::forwarder::run_forwarder_process(std::path::Path::new(&argv[1])) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("abw: session 转发器退出: {err:#}");
+                ExitCode::from(1)
+            }
+        };
     }
     if argv.len() == 1 {
         match argv[0].as_str() {
@@ -256,19 +277,6 @@ fn main() -> ExitCode {
         }
         Some(CookieChoice::Off) | None => {}
     }
-    if let Some(node) = parsed.node.clone()
-        && !info_only
-    {
-        match prepare_node_forward(&loaded, &node, &mut parsed) {
-            Ok(()) => {}
-            Err(err) => {
-                eprintln!("abw: {err}");
-                return ExitCode::from(2);
-            }
-        }
-    } else if parsed.remote.is_some() && !info_only {
-        adapt_local_remote(&loaded, &mut parsed);
-    }
     let browser = match AgentBrowser::resolve(&loaded) {
         Ok(browser) => browser,
         Err(err) => {
@@ -304,6 +312,25 @@ fn main() -> ExitCode {
     } else {
         (None, false)
     };
+    let target_session = resolve_session_name(&parsed.pass, env_session.as_deref())
+        .or_else(|| auto_session.clone())
+        .unwrap_or_else(|| "default".to_string());
+    let close_command = !info_only && is_close_command(&parsed.pass);
+    let close_all = close_command && is_close_all_command(&parsed.pass);
+    if let Some(node) = parsed.node.clone()
+        && !info_only
+        && !close_command
+    {
+        match prepare_node_forward(&loaded, &node, &target_session, &mut parsed) {
+            Ok(()) => {}
+            Err(err) => {
+                eprintln!("abw: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    } else if parsed.remote.is_some() && !info_only {
+        adapt_local_remote(&loaded, &mut parsed);
+    }
     let disable_cookie_default = matches!(choice, Some(CookieChoice::Off));
     let mut plan = make_plan(
         &loaded,
@@ -391,7 +418,19 @@ fn main() -> ExitCode {
             mark_scope_fallback(&loaded, session_scope.map_or("unknown", SessionScope::as_str));
         }
     }
-    run_browser(&browser, &plan)
+    let code = run_browser(&browser, &plan);
+    if close_command && code == ExitCode::SUCCESS {
+        let cleanup = if close_all {
+            abx::forwarder::stop_all_forwarders(&loaded.paths.cache_dir).map(|_| ())
+        } else {
+            abx::forwarder::stop_session_forwarder(&loaded.paths.cache_dir, &target_session)
+                .map(|_| ())
+        };
+        if let Err(err) = cleanup {
+            eprintln!("abw: 警告：清理 session 转发器失败（忽略）: {err:#}");
+        }
+    }
+    code
 }
 
 fn run_skill_command(args: &[String]) -> ExitCode {
@@ -539,21 +578,32 @@ fn load_node_client_config_lenient() -> LoadedConfig {
     }
 }
 
-/// 通过现有 `ListChrome` 探测拿到目标节点 `DevToolsActivePort` 中的浏览器级 WebSocket 路径。
-///
-/// 查询失败、旧节点未返回路径、节点不允许访问或端口不匹配时返回 `None`，调用方回退旧版
-/// 端口转发（agent-browser 通过 `/json/version` 或端口连接）。
-fn probe_node_chrome_ws_path(
+/// `ListChrome` 探测结果：是否找到可连接目标、目标 uid 与 Chrome WS path。
+#[derive(Debug, Clone, Default)]
+struct NodeChromeProbe {
+    found: bool,
+    node_uid: Option<String>,
+    chrome_ws_path: Option<String>,
+}
+
+/// 通过现有 `ListChrome` 探测拿到目标节点 uid 与 `DevToolsActivePort` 中的浏览器级
+/// WebSocket 路径。查询失败、旧节点未返回路径或节点不在线/不允许访问时，分别保留
+/// 可识别的 `found` 与可选字段供转发器复用/降级决策。
+fn probe_node_chrome(
     uplink: &abx::node_client::ClientUplink,
     node_selector: &str,
     target_port: u16,
-) -> Option<String> {
+) -> NodeChromeProbe {
     if uplink.token.trim().is_empty() || uplink.node_key.trim().is_empty() {
-        return None;
+        return NodeChromeProbe::default();
     }
-    let socket = resolve_hub_socket(&uplink.name, &uplink.address).ok()?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-    let nodes = runtime.block_on(async {
+    let Ok(socket) = resolve_hub_socket(&uplink.name, &uplink.address) else {
+        return NodeChromeProbe::default();
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        return NodeChromeProbe::default();
+    };
+    let Some(nodes) = runtime.block_on(async {
         let query = abx::tunnel::list_chrome_nodes(
             socket,
             &uplink.token,
@@ -561,17 +611,23 @@ fn probe_node_chrome_ws_path(
             &uplink.node_key,
         );
         tokio::time::timeout(std::time::Duration::from_secs(2), query).await.ok()?.ok()
-    })?;
-    nodes
-        .into_iter()
-        .find(|node| {
-            node.online
-                && node.allowed
-                && node.chrome_listening
-                && node.chrome_port == target_port
-                && (node.node_id == node_selector || node.node_uid == node_selector)
-        })
-        .and_then(|node| node.chrome_ws_path)
+    }) else {
+        return NodeChromeProbe::default();
+    };
+    let Some(node) = nodes.into_iter().find(|node| {
+        node.online
+            && node.allowed
+            && node.chrome_listening
+            && node.chrome_port == target_port
+            && (node.node_id == node_selector || node.node_uid == node_selector)
+    }) else {
+        return NodeChromeProbe::default();
+    };
+    let node_uid = {
+        let uid = node.node_uid.trim();
+        if uid.is_empty() { None } else { Some(uid.to_string()) }
+    };
+    NodeChromeProbe { found: true, node_uid, chrome_ws_path: node.chrome_ws_path }
 }
 
 /// 本机 `--remote` 的端口与是否走 loopback；来自 `DevToolsActivePort` 的端点只适用于本机。
@@ -609,10 +665,11 @@ fn adapt_local_remote(loaded: &LoadedConfig, parsed: &mut WrapperArgs) {
     );
 }
 
-/// 为 `--node` 建立到远端 node 的本地 TCP 转发，并把参数改写成指向本地端口的 `--remote`。
+/// 为 `--node` 查找/创建 session 级常驻本地转发器，并把参数改写成指向稳定本地端点的 `--remote`。
 fn prepare_node_forward(
     loaded: &LoadedConfig,
     node: &abx_core::wrapper::NodeSpec,
+    session: &str,
     parsed: &mut WrapperArgs,
 ) -> Result<(), String> {
     let uplinks = abx::node_client::resolve_uplinks(&loaded.config.node)?;
@@ -668,23 +725,28 @@ fn prepare_node_forward(
     if target_port == 0 {
         return Err("目标端口不能为 0（检查 --node <id:port> 与 remote.port）".to_string());
     }
-    let local_port = abx::tunnel::spawn_forwarder_thread_with_identity(
-        uplink.address.clone(),
-        uplink.token.clone(),
-        uplink.source_node.clone(),
-        uplink.node_key.clone(),
-        node.node_id.clone(),
+    let probe = probe_node_chrome(uplink, &node.node_id, target_port);
+    let target_node = probe.node_uid.clone().unwrap_or_else(|| node.node_id.clone());
+    let request = abx::forwarder::ForwarderRequest {
+        session: session.to_string(),
+        hub_uid: uplink.uid.clone(),
+        node_uid: probe.node_uid,
+        node_selector: node.node_id.clone(),
+        target_node,
         target_port,
-    )
-    .map_err(|err| format!("启动节点转发失败: {err}"))?;
-    if let Some(path) = probe_node_chrome_ws_path(uplink, &node.node_id, target_port) {
-        parsed.remote = Some(RemoteSpec::ChromeWs { port: local_port, path });
+        chrome_ws_path: probe.chrome_ws_path,
+        probe_known: probe.found,
+    };
+    let metadata = abx::forwarder::ensure_forwarder(&loaded.paths.cache_dir, &request)
+        .map_err(|err| format!("准备 session 转发器失败: {err:#}"))?;
+    if let Some(path) = metadata.chrome_ws_path {
+        parsed.remote = Some(RemoteSpec::ChromeWs { port: metadata.port, path });
         eprintln!(
-            "abw: 通过节点 `{}` 的 Chrome DevTools WebSocket 端点连接（如目标 Chrome 弹出远程调试授权框请点击“允许”）",
-            node.node_id
+            "abw: 通过节点 `{}` 的 Chrome DevTools WebSocket 端点连接（session `{session}` 复用本地端口 {}；如目标 Chrome 弹出远程调试授权框请点击“允许”）",
+            node.node_id, metadata.port
         );
     } else {
-        parsed.remote = Some(RemoteSpec::Port(local_port));
+        parsed.remote = Some(RemoteSpec::Port(metadata.port));
     }
     parsed.node = None;
     Ok(())

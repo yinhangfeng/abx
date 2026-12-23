@@ -75,6 +75,8 @@ fn abx(home: &Path) -> Command {
         }
         cmd.env("PATH", std::env::join_paths(paths).unwrap());
     }
+    // 测试默认用较短空闲回收，避免常驻转发器在临时 HOME 删除后继续存活。
+    cmd.env("ABX_FORWARD_IDLE_SECS", "2");
     cmd
 }
 
@@ -430,6 +432,7 @@ fn abw(home: &Path) -> Command {
         "ABX_NO_COOKIE_SYNC",
         "ABX_COOKIE_SOURCE",
         "ABX_SESSION_SCOPE",
+        "ABX_FORWARD_IDLE_SECS",
         "FAKE_ARGV",
         "FAKE_EXIT",
         "FAKE_SLEEP",
@@ -2777,6 +2780,312 @@ fn start_echo_server() -> (u16, std::thread::JoinHandle<()>) {
 }
 
 #[cfg(unix)]
+struct ForwarderCleanupGuard(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for ForwarderCleanupGuard {
+    fn drop(&mut self) {
+        let _ = abx::forwarder::stop_all_forwarders(&self.0);
+    }
+}
+
+#[cfg(unix)]
+#[expect(clippy::unwrap_used, reason = "测试辅助函数：准备 node/hub 端到端环境失败即 panic")]
+fn setup_node_chrome_net()
+-> (tempfile::TempDir, tempfile::TempDir, ChildGuard, ChildGuard, u16, String) {
+    let home = tempfile::tempdir().unwrap();
+    let hub_home = tempfile::tempdir().unwrap();
+    let (echo_port, _echo_thread) = start_echo_server();
+    let hub_port = free_port();
+    let node_port = free_port();
+    let hub_addr = format!("127.0.0.1:{hub_port}");
+    let node_addr = format!("127.0.0.1:{node_port}");
+
+    let cfg_dir = home.path().join(".config/abx");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let root_key = "a".repeat(64);
+    let derived_key = abx::tunnel::enroll::derive_hub_node_key(&root_key, "win11");
+    let cfg = format!(
+        "[remote]\nport = {echo_port}\n\n[node]\nid = \"mac-1\"\nlisten = \"127.0.0.1:0\"\nnetwork_token = \"secret\"\nallowed_ports = [{echo_port}]\nnode_key = \"{root_key}\"\n\n[[node.hubs]]\nname = \"win11\"\naddress = \"{hub_addr}\"\nnetwork_token = \"secret\"\n"
+    );
+    fs::write(cfg_dir.join("config.toml"), &cfg).unwrap();
+    let hub_cfg_dir = hub_home.path().join(".config/abx");
+    fs::create_dir_all(&hub_cfg_dir).unwrap();
+    fs::write(
+        hub_cfg_dir.join("config.toml"),
+        format!(
+            "[remote]\nport = {echo_port}\n\n[node]\nrole = \"hub\"\nid = \"win11\"\nlisten = \"{hub_addr}\"\nnetwork_token = \"secret\"\nnode_key = \"{}\"\ncookie_sync = \"off\"\nallowed_ports = [{echo_port}]\n",
+            "b".repeat(64)
+        ),
+    )
+    .unwrap();
+    let nodes_path = hub_home.path().join(".local/share/abx/hub-nodes.json");
+    fs::create_dir_all(nodes_path.parent().unwrap()).unwrap();
+    fs::write(
+        &nodes_path,
+        serde_json::json!({
+            "version": 1,
+            "nodes": [
+                {
+                    "node_id": "mac-1",
+                    "key_hash": abx::tunnel::enroll::key_hash(&derived_key),
+                    "status": "approved",
+                    "listen_port": 7940,
+                    "last_addr": null,
+                    "created_at": 1,
+                    "updated_at": 1
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hub_chrome_data = hub_home.path().join("chrome-data");
+    fs::create_dir_all(&hub_chrome_data).unwrap();
+    fs::write(
+        hub_chrome_data.join("DevToolsActivePort"),
+        format!("{echo_port}\n/devtools/browser/test-uuid\n"),
+    )
+    .unwrap();
+    let hub = ChildGuard(
+        abx(hub_home.path())
+            .args(["hub"])
+            .env("ABX_CHROME_USER_DATA_DIR", &hub_chrome_data)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_port_open(hub_addr.parse().unwrap(), Duration::from_secs(3), "hub 监听");
+    let node = ChildGuard(
+        abx(home.path())
+            .args(["node", "--id", "mac-1", "--listen", &node_addr, "--advertise", &node_addr])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_port_open(node_addr.parse().unwrap(), Duration::from_secs(3), "node 监听");
+    wait_for(
+        || hub_lookup_online(&hub_addr, "secret", "mac-1"),
+        Duration::from_secs(6),
+        "node 注册到 hub",
+    );
+    (home, hub_home, hub, node, echo_port, hub_addr)
+}
+
+#[cfg(unix)]
+#[expect(clippy::unwrap_used, clippy::expect_used, reason = "端到端测试：准备/断言失败即 panic")]
+fn read_cdp_value(path: &Path) -> String {
+    let text = fs::read_to_string(path).unwrap();
+    let argv: Vec<&str> = text.lines().collect();
+    let idx = argv.iter().position(|arg| *arg == "--cdp").expect("argv 应包含 --cdp");
+    argv[idx + 1].to_string()
+}
+
+#[cfg(unix)]
+#[expect(clippy::unwrap_used, reason = "端到端测试：准备/断言失败即 panic")]
+fn echo_roundtrip(port: u16, payload: &[u8]) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream.write_all(payload).unwrap();
+    let mut buf = vec![0_u8; payload.len()];
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, payload);
+}
+
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "端到端验证同 session 复用、不同 session 隔离、close 清理与空闲回收"
+)]
+fn abw_node_forwarder_reuses_endpoint_and_cleans_up_on_close() {
+    let (home, _hub_home, _hub, _node, echo_port, _hub_addr) = setup_node_chrome_net();
+    let cache_dir = home.path().join(".cache/abx");
+    let _cleanup = ForwarderCleanupGuard(cache_dir.clone());
+    let fake = home.path().join("fake-browser.sh");
+    write_fake_browser(&fake);
+
+    let argv_one = home.path().join("argv-one.txt");
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "30")
+        .env("FAKE_ARGV", &argv_one)
+        .args(["--node", "hub", "--session", "reuse-a", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let first = read_cdp_value(&argv_one);
+    let first_port: u16 = first
+        .strip_prefix("ws://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .expect("应展开本地 ws 端点")
+        .parse()
+        .unwrap();
+    assert_ne!(first_port, echo_port);
+    let meta_one =
+        abx::forwarder::read_session_metadata(&cache_dir, "reuse-a").expect("应写入元数据");
+    assert_eq!(meta_one.port, first_port);
+    echo_roundtrip(first_port, b"first-session");
+
+    let argv_two = home.path().join("argv-two.txt");
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "30")
+        .env("FAKE_ARGV", &argv_two)
+        .args(["--node", "hub", "--session", "reuse-a", "snapshot", "-i"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(read_cdp_value(&argv_two), first, "同 session 后续命令应复用同一 ws 端点与端口");
+    let meta_two =
+        abx::forwarder::read_session_metadata(&cache_dir, "reuse-a").expect("元数据仍在");
+    assert_eq!(meta_two.pid, meta_one.pid, "不应重启转发器子进程");
+    assert_eq!(meta_two.port, first_port);
+    echo_roundtrip(first_port, b"second-command");
+
+    // 不同 session 各自独立，不共享同一本地端口。
+    let argv_b = home.path().join("argv-b.txt");
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "30")
+        .env("FAKE_ARGV", &argv_b)
+        .args(["--node", "hub", "--session", "reuse-b", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let second_port: u16 = read_cdp_value(&argv_b)
+        .strip_prefix("ws://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(second_port, first_port);
+    echo_roundtrip(second_port, b"other-session");
+
+    // close 只清理对应 session 的转发器，另一个 session 保持可用。
+    let argv_close = home.path().join("argv-close.txt");
+    let close_out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "30")
+        .env("FAKE_ARGV", &argv_close)
+        .args(["--node", "hub", "--session", "reuse-a", "close"])
+        .output()
+        .unwrap();
+    assert!(close_out.status.success(), "stderr: {}", String::from_utf8_lossy(&close_out.stderr));
+    let close_argv = fs::read_to_string(&argv_close).unwrap();
+    assert!(close_argv.lines().any(|arg| arg == "close"), "{close_argv}");
+    assert!(!close_argv.contains("--cdp"), "close 不应为转发器展开 --cdp: {close_argv}");
+    assert!(abx::forwarder::read_session_metadata(&cache_dir, "reuse-a").is_none());
+    assert!(TcpStream::connect(("127.0.0.1", first_port)).is_err(), "close 后端口应释放");
+    assert!(abx::forwarder::read_session_metadata(&cache_dir, "reuse-b").is_some());
+    echo_roundtrip(second_port, b"after-close");
+
+    // close --all 清理全部 session 转发器。
+    let close_all = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "30")
+        .env("FAKE_ARGV", home.path().join("argv-close-all.txt"))
+        .args(["close", "--all"])
+        .output()
+        .unwrap();
+    assert!(close_all.status.success(), "stderr: {}", String::from_utf8_lossy(&close_all.stderr));
+    assert!(abx::forwarder::read_session_metadata(&cache_dir, "reuse-b").is_none());
+    assert!(TcpStream::connect(("127.0.0.1", second_port)).is_err(), "close --all 后端口应释放");
+
+    // 空闲回收：无活跃连接超过 TTL 后自动退出并清理元数据。
+    let argv_idle = home.path().join("argv-idle.txt");
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "1")
+        .env("FAKE_ARGV", &argv_idle)
+        .args(["--node", "hub", "--session", "idle-session", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let idle_port: u16 = read_cdp_value(&argv_idle)
+        .strip_prefix("ws://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_for(
+        || abx::forwarder::read_session_metadata(&cache_dir, "idle-session").is_none(),
+        Duration::from_secs(4),
+        "空闲转发器退出并清理元数据",
+    );
+    assert!(TcpStream::connect(("127.0.0.1", idle_port)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_node_forwarder_concurrent_same_session_shares_one_process() {
+    let (home, _hub_home, _hub, _node, echo_port, _hub_addr) = setup_node_chrome_net();
+    let cache_dir = home.path().join(".cache/abx");
+    let _cleanup = ForwarderCleanupGuard(cache_dir.clone());
+    let fake = home.path().join("fake-browser-concurrent.sh");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nif [ -n \"$FAKE_ARGV_DIR\" ]; then printf '%s\\n' \"$@\" > \"$FAKE_ARGV_DIR/argv.$$\"; fi\nif [ -n \"$FAKE_SLEEP\" ]; then sleep \"$FAKE_SLEEP\"; fi\nexit 0\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let argv_dir = home.path().join("argv-dir");
+    fs::create_dir_all(&argv_dir).unwrap();
+    let mut children = Vec::new();
+    for _ in 0..4 {
+        let child = abw(home.path())
+            .env("ABX_AGENT_BROWSER", &fake)
+            .env("ABX_FORWARD_IDLE_SECS", "30")
+            .env("FAKE_ARGV_DIR", &argv_dir)
+            .env("FAKE_SLEEP", "1")
+            .args(["--node", "hub", "--session", "race", "open", "https://example.com"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push(child);
+    }
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    let mut files: Vec<_> =
+        fs::read_dir(&argv_dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+    files.sort();
+    assert_eq!(files.len(), 4, "四个并发命令都应执行");
+    let first = read_cdp_value(&files[0]);
+    assert!(first.starts_with("ws://127.0.0.1:"), "{first}");
+    let first_port: u16 = first
+        .strip_prefix("ws://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(first_port, echo_port);
+    for file in &files[1..] {
+        assert_eq!(read_cdp_value(file), first, "并发同 session 命令应得到同一端点");
+    }
+    let metadata = abx::forwarder::read_session_metadata(&cache_dir, "race").expect("应有元数据");
+    assert!(abx::forwarder::metadata_process_alive(&metadata));
+    let meta_files = fs::read_dir(abx::forwarder::forwarders_dir(&cache_dir))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".json") && !name.ends_with(".spec.json")
+        })
+        .count();
+    assert_eq!(meta_files, 1, "同 session 并发只应创建一个转发器");
+    echo_roundtrip(first_port, b"concurrent-session");
+}
+
+#[cfg(unix)]
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -2931,6 +3240,7 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
         .args(["--node", "mac-1", "open", "https://example.com"])
         .env("HOME", home.path())
         .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "2")
         .env("FAKE_ARGV", &argv_file)
         .env("FAKE_SLEEP", "5")
         .stdout(Stdio::null())
@@ -2962,6 +3272,7 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
         .args(["--node", "hub", "open", "https://example.com"])
         .env("HOME", home.path())
         .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "2")
         .env("FAKE_ARGV", &argv_ws_file)
         .env("FAKE_SLEEP", "5")
         .stdout(Stdio::null())
@@ -3162,6 +3473,7 @@ fn hub_auto_migrates_and_acts_as_client_for_nodes_and_connect() {
         .args(["--node", "mac", "open", "https://example.com"])
         .env("HOME", hub_home.path())
         .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "2")
         .env("FAKE_ARGV", &argv_file)
         .env("FAKE_SLEEP", "5")
         .stdout(Stdio::null())

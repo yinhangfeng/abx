@@ -3,8 +3,10 @@
 //! 客户端与本地转发器：`open_tunnel`（直连优先 + hub 中继兜底）、`abx connect`、`abw --node` 临时转发器。
 
 use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use abx_core::{ChromeNodeInfo, NodeMessage};
 use anyhow::{Context, Result, anyhow};
@@ -490,6 +492,109 @@ pub(super) async fn serve_local_forwarder_with_token_state(
             }
         });
     }
+}
+
+/// 常驻 session 转发器每条新本地连接要解析出的目标（由调用方重读配置生成）。
+#[derive(Debug, Clone)]
+pub struct PersistentForwardTarget {
+    /// hub 控制面地址（`host:port`）。
+    pub hub_addr: String,
+    /// 当前网络 token。
+    pub token: String,
+    /// 发起节点身份名。
+    pub source_node: String,
+    /// 当前派生的节点身份密钥。
+    pub node_key: String,
+    /// 目标节点（优先稳定 uid）。
+    pub target_node: String,
+    /// 目标 Chrome 调试端口。
+    pub target_port: u16,
+}
+
+/// 每次新连接前调用，用最新配置解析 hub 地址与凭据。
+pub type PersistentTargetLoader = Arc<dyn Fn() -> Result<PersistentForwardTarget> + Send + Sync>;
+
+/// 常驻 session 本地转发器：端口在进程生命周期内保持不变。
+///
+/// - 仅监听调用方已绑定的 loopback listener；
+/// - 每条新本地连接都会调用 `load_target` 重读配置/凭据，再走现有隧道鉴权；
+/// - 活跃连接数归零且持续超过 `idle_timeout` 后退出（零表示禁用空闲回收）；
+/// - 定期检查 `stop_path` 停止标记，命中后退出。
+///
+/// # Errors
+///
+/// 本地 `accept` 失败时返回错误。
+pub async fn serve_persistent_local_forwarder(
+    listener: TcpListener,
+    load_target: PersistentTargetLoader,
+    idle_timeout: Duration,
+    stop_path: &Path,
+) -> Result<()> {
+    let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut idle_since = Some(Instant::now());
+    let mut ticker = tokio::time::interval(Duration::from_millis(200));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (inbound, peer) = accepted.context("accept 本地连接失败")?;
+                configure_tcp_keepalive(&inbound, "connect");
+                let Some(permit) = try_acquire_permit(&limit) else {
+                    log("connect", &format!("拒绝本地连接 {peer}：并发连接数已达上限"));
+                    continue;
+                };
+                let target = match load_target() {
+                    Ok(target) => target,
+                    Err(err) => {
+                        log("connect", &format!("拒绝本地连接 {peer}：{err:#}"));
+                        continue;
+                    }
+                };
+                active.fetch_add(1, Ordering::SeqCst);
+                idle_since = None;
+                let active_conn = Arc::clone(&active);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let identity = (target.source_node, target.node_key);
+                    let result = async {
+                        let hub_socket = resolve_socket_addr(&target.hub_addr).await?;
+                        forward_connection(
+                            inbound,
+                            peer,
+                            hub_socket,
+                            &target.token,
+                            Some(&identity),
+                            &target.target_node,
+                            target.target_port,
+                        )
+                        .await
+                    }
+                    .await;
+                    if let Err(err) = result {
+                        log("connect", &format!("连接 {peer} 转发失败: {err:#}"));
+                    }
+                    active_conn.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            _ = ticker.tick() => {
+                if stop_path.exists() {
+                    log("abw-forward", "收到停止标记，退出 session 转发器");
+                    break;
+                }
+                if active.load(Ordering::SeqCst) == 0 {
+                    let since = *idle_since.get_or_insert_with(Instant::now);
+                    if !idle_timeout.is_zero() && since.elapsed() >= idle_timeout {
+                        log("abw-forward", "空闲超时，退出 session 转发器");
+                        break;
+                    }
+                } else {
+                    idle_since = None;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 接受本地连接并逐个转发到远端 node 端口。

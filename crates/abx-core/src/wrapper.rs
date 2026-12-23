@@ -532,6 +532,67 @@ pub fn is_info_command(pass: &[String]) -> bool {
     first.as_str() == "session" && before.get(1).is_some_and(|arg| arg.as_str() == "id")
 }
 
+/// 位于命令之前、且会消费下一个参数的 agent-browser 全局选项（用于定位子命令名）。
+const VALUE_TAKING_GLOBAL_FLAGS: &[&str] = &[
+    "--session",
+    "--state",
+    "--cdp",
+    "--profile",
+    "--engine",
+    "--executable-path",
+    "--args",
+    "--user-agent",
+    "--proxy",
+    "--proxy-bypass",
+    "--headers",
+    "--color-scheme",
+    "--device",
+    "--provider",
+    "--config",
+    "--model",
+    "--max-output",
+    "--timeout",
+    "-p",
+];
+
+/// 提取 agent-browser 的子命令名（`--` 之前第一个位置参数，跳过已知带值全局选项）。
+#[must_use]
+pub fn command_name(pass: &[String]) -> Option<&str> {
+    let mut iter = before_double_dash(pass).peekable();
+    while let Some(arg) = iter.next() {
+        let text = arg.as_str();
+        if text == "--" {
+            break;
+        }
+        if text.starts_with('-') {
+            if !text.contains('=') && VALUE_TAKING_GLOBAL_FLAGS.contains(&text) {
+                let _ = iter.next();
+            }
+            continue;
+        }
+        return Some(text);
+    }
+    None
+}
+
+/// 是否为 `close` 子命令（用于在成功关闭 session 后清理对应的常驻转发器）。
+#[must_use]
+pub fn is_close_command(pass: &[String]) -> bool {
+    command_name(pass) == Some("close")
+}
+
+/// 是否为 `close --all`（清理全部 session 的常驻转发器）。
+#[must_use]
+pub fn is_close_all_command(pass: &[String]) -> bool {
+    if !is_close_command(pass) {
+        return false;
+    }
+    before_double_dash(pass)
+        .skip_while(|arg| arg.as_str() != "close")
+        .skip(1)
+        .any(|arg| arg == "--all")
+}
+
 /// 透传参数中（`--` 之前）是否显式出现 `--session` 或 `--session=...`（即使取值缺失或非法）。
 ///
 /// 用于在自动推导作用域 session 前判断用户是否已经尝试指定 session，避免与悬空
@@ -836,6 +897,24 @@ mod tests {
         assert!(plan.info_only);
         assert_eq!(plan.argv, args(&["skills", "get", "core"]));
         assert!(plan.session.is_none());
+    }
+
+    #[test]
+    fn close_command_detection_skips_flag_values() {
+        let cases = [
+            (args(&["close"]), true, false),
+            (args(&["close", "--all"]), true, true),
+            (args(&["--session", "s", "close"]), true, false),
+            (args(&["--session=close", "open", "https://x"]), false, false),
+            (args(&["--session", "close", "snapshot"]), false, false),
+            (args(&["--json", "close", "--all"]), true, true),
+            (args(&["open", "https://x", "--", "close"]), false, false),
+            (args(&["close", "--", "--all"]), true, false),
+        ];
+        for (pass, close, all) in cases {
+            assert_eq!(is_close_command(&pass), close, "pass={pass:?}");
+            assert_eq!(is_close_all_command(&pass), all, "pass={pass:?}");
+        }
     }
 
     #[test]

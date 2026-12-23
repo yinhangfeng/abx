@@ -10,6 +10,7 @@ pub mod chrome_debug;
 pub mod config;
 pub mod cookie_sync;
 pub mod doctor;
+pub mod forwarder;
 pub mod init;
 pub mod inject;
 pub mod lock;
