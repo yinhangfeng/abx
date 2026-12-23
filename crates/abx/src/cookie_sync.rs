@@ -1887,7 +1887,9 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
-        assert!(!lock_path.exists(), "写入完成后应释放并删除 .lock");
+        assert!(lock_path.exists(), "锁文件保留，避免删除重建导致 inode 竞态");
+        let _guard = crate::lock::acquire_lock_with(&path, "sidecar", Duration::from_millis(100))
+            .expect("写入完成后应释放文件锁");
         let rows = crate::sync::read_sidecar(&path).unwrap();
         assert_eq!(rows.len(), 1);
     }

@@ -3020,6 +3020,165 @@ fn abw_node_forwarder_reuses_endpoint_and_cleans_up_on_close() {
 
 #[cfg(unix)]
 #[test]
+fn abw_node_close_failure_still_cleans_forwarder() {
+    let (home, _hub_home, _hub, _node, echo_port, _hub_addr) = setup_node_chrome_net();
+    let cache_dir = home.path().join(".cache/abx");
+    let _cleanup = ForwarderCleanupGuard(cache_dir.clone());
+    let fake = home.path().join("fake-browser-close-fail.sh");
+    write_fake_browser(&fake);
+
+    let argv_open = home.path().join("argv-open.txt");
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "30")
+        .env("FAKE_ARGV", &argv_open)
+        .args(["--node", "hub", "--session", "close-fail", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let port: u16 = read_cdp_value(&argv_open)
+        .strip_prefix("ws://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(abx::forwarder::read_session_metadata(&cache_dir, "close-fail").is_some());
+    assert_ne!(port, echo_port);
+
+    // close 不经过 --node，也不注入 state；即使 agent-browser 非 0 退出仍要清理转发器。
+    let argv_close = home.path().join("argv-close-fail.txt");
+    let close = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "30")
+        .env("FAKE_ARGV", &argv_close)
+        .env("FAKE_EXIT", "7")
+        .args(["--session", "close-fail", "close"])
+        .output()
+        .unwrap();
+    assert_eq!(close.status.code(), Some(7), "应保留 agent-browser 退出码");
+    let args = fs::read_to_string(&argv_close).unwrap();
+    assert!(args.lines().any(|arg| arg == "close"), "{args}");
+    assert!(!args.contains("--state"), "close 不应注入 cookie state: {args}");
+    assert!(!args.contains("--cdp"), "close 不应展开 --cdp: {args}");
+    assert!(abx::forwarder::read_session_metadata(&cache_dir, "close-fail").is_none());
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "close 失败后端口也应释放");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_node_close_stops_forwarder_before_slow_browser_close() {
+    let (home, _hub_home, _hub, _node, _echo_port, _hub_addr) = setup_node_chrome_net();
+    let cache_dir = home.path().join(".cache/abx");
+    let _cleanup = ForwarderCleanupGuard(cache_dir.clone());
+    let fake = home.path().join("fake-browser-slow-close.sh");
+    write_fake_browser(&fake);
+
+    let argv_open = home.path().join("argv-slow-open.txt");
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "30")
+        .env("FAKE_ARGV", &argv_open)
+        .args(["--node", "hub", "--session", "slow-close", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let port: u16 = read_cdp_value(&argv_open)
+        .strip_prefix("ws://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let argv_close = home.path().join("argv-slow-close.txt");
+    let mut child = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", &argv_close)
+        .env("FAKE_SLEEP", "1")
+        .args(["--session", "slow-close", "close"])
+        .spawn()
+        .unwrap();
+    wait_for(|| argv_close.exists(), Duration::from_secs(2), "慢速 agent-browser close 已启动");
+    assert!(abx::forwarder::read_session_metadata(&cache_dir, "slow-close").is_none());
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "不应等浏览器 close 完成才停转发器");
+    assert!(child.try_wait().unwrap().is_none(), "测试中 agent-browser close 仍在 sleep");
+    assert!(child.wait().unwrap().success(), "慢速 close 最终应成功退出");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_node_forwarder_stops_when_switching_to_local_target() {
+    let (home, _hub_home, _hub, _node, _echo_port, _hub_addr) = setup_node_chrome_net();
+    let cache_dir = home.path().join(".cache/abx");
+    let _cleanup = ForwarderCleanupGuard(cache_dir.clone());
+    let fake = home.path().join("fake-browser-switch.sh");
+    write_fake_browser(&fake);
+
+    let argv_node = home.path().join("argv-node.txt");
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "30")
+        .env("FAKE_ARGV", &argv_node)
+        .args(["--node", "hub", "--session", "switch-a", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let port: u16 = read_cdp_value(&argv_node)
+        .strip_prefix("ws://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(abx::forwarder::read_session_metadata(&cache_dir, "switch-a").is_some());
+
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "30")
+        .env("ABX_NO_COOKIE_SYNC", "1")
+        .args(["--session", "switch-a", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(abx::forwarder::read_session_metadata(&cache_dir, "switch-a").is_none());
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "切回本机目标后旧端口应释放");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_node_forwarder_exits_when_metadata_is_removed() {
+    let (home, _hub_home, _hub, _node, _echo_port, _hub_addr) = setup_node_chrome_net();
+    let cache_dir = home.path().join(".cache/abx");
+    let _cleanup = ForwarderCleanupGuard(cache_dir.clone());
+    let fake = home.path().join("fake-browser-orphan.sh");
+    write_fake_browser(&fake);
+
+    let argv = home.path().join("argv-orphan.txt");
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("ABX_FORWARD_IDLE_SECS", "30")
+        .env("FAKE_ARGV", &argv)
+        .args(["--node", "hub", "--session", "orphan-a", "open", "https://example.com"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let port: u16 = read_cdp_value(&argv)
+        .strip_prefix("ws://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let metadata =
+        abx::forwarder::read_session_metadata(&cache_dir, "orphan-a").expect("应有元数据");
+    fs::remove_file(abx::forwarder::metadata_path(&cache_dir, "orphan-a")).unwrap();
+    wait_for(
+        || !abx::forwarder::metadata_process_alive(&metadata),
+        Duration::from_secs(4),
+        "元数据被删除后转发器自清理退出",
+    );
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "孤儿转发器端口应释放");
+}
+
+#[cfg(unix)]
+#[test]
 fn abw_node_forwarder_concurrent_same_session_shares_one_process() {
     let (home, _hub_home, _hub, _node, echo_port, _hub_addr) = setup_node_chrome_net();
     let cache_dir = home.path().join(".cache/abx");

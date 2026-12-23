@@ -535,11 +535,17 @@ pub fn is_info_command(pass: &[String]) -> bool {
 /// 位于命令之前、且会消费下一个参数的 agent-browser 全局选项（用于定位子命令名）。
 const VALUE_TAKING_GLOBAL_FLAGS: &[&str] = &[
     "--session",
+    "--session-name",
+    "--namespace",
     "--state",
     "--cdp",
+    "--cdp-headers",
     "--profile",
     "--engine",
     "--executable-path",
+    "--extension",
+    "--init-script",
+    "--enable",
     "--args",
     "--user-agent",
     "--proxy",
@@ -551,7 +557,26 @@ const VALUE_TAKING_GLOBAL_FLAGS: &[&str] = &[
     "--config",
     "--model",
     "--max-output",
+    "--max-sessions",
     "--timeout",
+    "--idle-timeout",
+    "--screenshot-dir",
+    "--screenshot-format",
+    "--screenshot-quality",
+    "--input-mode",
+    "--download-path",
+    "--allowed-domains",
+    "--capture",
+    "--action-policy",
+    "--confirm-actions",
+    "--capabilities",
+    "--ca-cert",
+    "--hide-scrollbars",
+    "--smooth-scrolling",
+    "--restore-save",
+    "--restore-check-url",
+    "--restore-check-text",
+    "--restore-check-fn",
     "-p",
 ];
 
@@ -734,7 +759,13 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
                 session: session.clone(),
             }
         };
-    // 0) --node：由 abw 主入口先建立本地转发并把 --node 解析成 --cdp；这里保底为 external
+    // 0) close：控制命令，不注入 state、不刷新 Cookie、不写注册表归类。
+    if is_close_command(pass) {
+        let mut plan = build(pass.clone(), false, false, LaunchMode::Disabled);
+        plan.register = false;
+        return plan;
+    }
+    // 1) --node：由 abw 主入口先建立本地转发并把 --node 解析成 --cdp；这里保底为 external
     if input.args.node.is_some() {
         return build(pass.clone(), false, false, LaunchMode::External);
     }
@@ -910,10 +941,32 @@ mod tests {
             (args(&["--json", "close", "--all"]), true, true),
             (args(&["open", "https://x", "--", "close"]), false, false),
             (args(&["close", "--", "--all"]), true, false),
+            (args(&["--namespace", "close", "open", "https://x"]), false, false),
+            (args(&["--extension", "close", "open", "https://x"]), false, false),
+            (args(&["--init-script", "close", "open", "https://x"]), false, false),
+            (args(&["--enable", "close", "open", "https://x"]), false, false),
+            (args(&["--screenshot-dir", "close", "open", "https://x"]), false, false),
+            (args(&["--input-mode", "close", "open", "https://x"]), false, false),
         ];
         for (pass, close, all) in cases {
             assert_eq!(is_close_command(&pass), close, "pass={pass:?}");
             assert_eq!(is_close_all_command(&pass), all, "pass={pass:?}");
+        }
+    }
+
+    #[test]
+    fn close_is_pure_control_command_without_state_or_registry() {
+        for raw in [
+            vec!["--session", "s", "close"],
+            vec!["--session", "s", "--node", "mac", "close"],
+            vec!["--session", "s", "--remote", "9222", "close"],
+        ] {
+            let parsed = parse_args(&args(&raw)).unwrap();
+            let plan = build_plan(&input(&parsed, "/s.json"));
+            assert_eq!(plan.argv, args(&["--session", "s", "close"]), "raw={raw:?}");
+            assert!(!plan.inject_state, "raw={raw:?}");
+            assert!(!plan.refresh_state, "raw={raw:?}");
+            assert!(!plan.register, "raw={raw:?}");
         }
     }
 

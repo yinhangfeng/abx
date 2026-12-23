@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use abx_core::{ChromeNodeInfo, NodeMessage};
 use anyhow::{Context, Result, anyhow};
+use tokio::io::AsyncReadExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
@@ -516,10 +517,12 @@ pub type PersistentTargetLoader = Arc<dyn Fn() -> Result<PersistentForwardTarget
 
 /// 常驻 session 本地转发器：端口在进程生命周期内保持不变。
 ///
-/// - 仅监听调用方已绑定的 loopback listener；
-/// - 每条新本地连接都会调用 `load_target` 重读配置/凭据，再走现有隧道鉴权；
+/// - 仅监听调用方已绑定的 loopback listener，Linux 上校验本地对端 UID 与本进程一致；
+/// - 每条新本地连接都会在转发任务内调用 `load_target` 重读配置/凭据，再走现有隧道鉴权；
+/// - 对健康探活标记直接关闭连接，不触发远端隧道或一次性 grant；
 /// - 活跃连接数归零且持续超过 `idle_timeout` 后退出（零表示禁用空闲回收）；
-/// - 定期检查 `stop_path` 停止标记，命中后退出。
+/// - 定期检查绑定当前 PID 的 `stop_path` 停止标记与 `meta_path` 元数据归属，命中或元数据
+///   被删除/替换后退出。
 ///
 /// # Errors
 ///
@@ -529,9 +532,11 @@ pub async fn serve_persistent_local_forwarder(
     load_target: PersistentTargetLoader,
     idle_timeout: Duration,
     stop_path: &Path,
+    meta_path: &Path,
 ) -> Result<()> {
     let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let active = Arc::new(AtomicUsize::new(0));
+    let pid = std::process::id();
     let mut idle_since = Some(Instant::now());
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -539,38 +544,22 @@ pub async fn serve_persistent_local_forwarder(
         tokio::select! {
             accepted = listener.accept() => {
                 let (inbound, peer) = accepted.context("accept 本地连接失败")?;
+                if !peer_uid_allowed(peer, inbound.local_addr().ok()) {
+                    log("connect", &format!("拒绝本地连接 {peer}：本地对端 UID 与当前进程不一致或无法校验"));
+                    continue;
+                }
                 configure_tcp_keepalive(&inbound, "connect");
                 let Some(permit) = try_acquire_permit(&limit) else {
                     log("connect", &format!("拒绝本地连接 {peer}：并发连接数已达上限"));
                     continue;
                 };
-                let target = match load_target() {
-                    Ok(target) => target,
-                    Err(err) => {
-                        log("connect", &format!("拒绝本地连接 {peer}：{err:#}"));
-                        continue;
-                    }
-                };
                 active.fetch_add(1, Ordering::SeqCst);
                 idle_since = None;
                 let active_conn = Arc::clone(&active);
+                let loader = Arc::clone(&load_target);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let identity = (target.source_node, target.node_key);
-                    let result = async {
-                        let hub_socket = resolve_socket_addr(&target.hub_addr).await?;
-                        forward_connection(
-                            inbound,
-                            peer,
-                            hub_socket,
-                            &target.token,
-                            Some(&identity),
-                            &target.target_node,
-                            target.target_port,
-                        )
-                        .await
-                    }
-                    .await;
+                    let result = handle_persistent_connection(inbound, peer, loader).await;
                     if let Err(err) = result {
                         log("connect", &format!("连接 {peer} 转发失败: {err:#}"));
                     }
@@ -578,8 +567,12 @@ pub async fn serve_persistent_local_forwarder(
                 });
             }
             _ = ticker.tick() => {
-                if stop_path.exists() {
+                if stop_requested(stop_path, pid) {
                     log("abw-forward", "收到停止标记，退出 session 转发器");
+                    break;
+                }
+                if !metadata_owned_by(meta_path, pid) {
+                    log("abw-forward", "元数据已删除或被替换，退出 session 转发器");
                     break;
                 }
                 if active.load(Ordering::SeqCst) == 0 {
@@ -595,6 +588,108 @@ pub async fn serve_persistent_local_forwarder(
         }
     }
     Ok(())
+}
+
+async fn handle_persistent_connection(
+    mut inbound: TcpStream,
+    peer: SocketAddr,
+    load_target: PersistentTargetLoader,
+) -> Result<()> {
+    let mut probe = [0_u8; 32];
+    let marker_len = super::FORWARDER_HEALTH_MARKER.len();
+    if let Ok(Ok(n)) =
+        tokio::time::timeout(Duration::from_millis(100), inbound.peek(&mut probe[..marker_len]))
+            .await
+        && n == marker_len
+        && &probe[..marker_len] == super::FORWARDER_HEALTH_MARKER
+    {
+        // 消费探活标记后再关闭，避免带未读数据关闭触发 RST。
+        let _ = inbound.read_exact(&mut probe[..marker_len]).await;
+        return Ok(());
+    }
+    let target = tokio::task::spawn_blocking(move || load_target())
+        .await
+        .context("等待转发目标配置读取失败")??;
+    let identity = (target.source_node, target.node_key);
+    let hub_socket = resolve_socket_addr(&target.hub_addr).await?;
+    forward_connection(
+        inbound,
+        peer,
+        hub_socket,
+        &target.token,
+        Some(&identity),
+        &target.target_node,
+        target.target_port,
+    )
+    .await
+}
+
+fn stop_requested(stop_path: &Path, pid: u32) -> bool {
+    std::fs::read_to_string(stop_path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .is_some_and(|value| value == pid)
+}
+
+fn metadata_owned_by(meta_path: &Path, pid: u32) -> bool {
+    std::fs::read_to_string(meta_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("pid").and_then(serde_json::Value::as_u64))
+        .is_some_and(|value| value == u64::from(pid))
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid_allowed(peer: SocketAddr, local: Option<SocketAddr>) -> bool {
+    let Some(local) = local else {
+        return false;
+    };
+    let Some(own_uid) = current_effective_uid() else {
+        return false;
+    };
+    peer_uid(peer, local).is_some_and(|uid| uid == own_uid)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_uid_allowed(_peer: SocketAddr, _local: Option<SocketAddr>) -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn current_effective_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("Uid:"))?;
+    let mut fields = line.split_whitespace().skip(1);
+    let _real = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid(peer: SocketAddr, local: SocketAddr) -> Option<u32> {
+    let table = if peer.is_ipv4() { "/proc/net/tcp" } else { "/proc/net/tcp6" };
+    let text = std::fs::read_to_string(table).ok()?;
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 8 {
+            continue;
+        }
+        let Some(peer_port) = proc_net_port(fields[1]) else {
+            continue;
+        };
+        let Some(local_port) = proc_net_port(fields[2]) else {
+            continue;
+        };
+        if peer_port == peer.port() && local_port == local.port() {
+            return fields[7].parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn proc_net_port(field: &str) -> Option<u16> {
+    let (_, port) = field.split_once(':')?;
+    u16::from_str_radix(port, 16).ok()
 }
 
 /// 接受本地连接并逐个转发到远端 node 端口。

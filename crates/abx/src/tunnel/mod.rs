@@ -48,6 +48,8 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONTROL_LINE: usize = 64 * 1024;
 /// 单进程允许的最大并发连接数（hub / node listener / 本地转发器分别计数）。
 const MAX_CONNECTIONS: usize = 256;
+/// 常驻转发器本地健康探活标记；命中时直接关闭，不建立远端隧道。
+pub(crate) const FORWARDER_HEALTH_MARKER: &[u8] = b"ABX-FORWARDER-HEALTH\n";
 /// 控制连接心跳间隔。
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 /// 控制连接心跳超时（超过该时间未收到任何消息即断开/重连）。

@@ -61,8 +61,8 @@ Session:
                             未显式传 --session / AGENT_BROWSER_SESSION 时，按所选作用域
                             自动生成 session id（abw-<scope>-<hash>）并注入 --session；
                             off 显式关闭；也可用环境变量 ABX_SESSION_SCOPE 设置
-  close / close --all       关闭当前 / 全部 agent-browser session；成功后同时停止对应的
-                            --node 常驻转发器并清理元数据
+  close / close --all       关闭当前 / 全部 agent-browser session；无论浏览器退出码如何
+                            都会尽力停止对应的 --node 常驻转发器并清理元数据
   -h, --help                显示 agent-browser --help 与 abw 扩展（本页）
   -V, --version             显示 abw 版本
 
@@ -83,7 +83,9 @@ Session:
 `abw session id --scope worktree` 不刷新 state、不注入 --state。
 
 常驻转发器在无活跃本地连接 1 小时后自动退出（ABX_FORWARD_IDLE_SECS 可调整秒数，
-0 表示禁用空闲回收）；通过 abw 执行 close / close --all 时会立即停止。
+0 表示禁用空闲回收）；通过 abw 执行 close / close --all 时会立即停止。同一 session
+切到本机/--remote/--cdp 目标时也会回收旧转发器；ws 路径或节点 uid 迟到解析只原地
+更新元数据，不更换本地端口；元数据被删除或替换时转发器会自清理退出。
 ";
 
 const NODES_HELP: &str = "\
@@ -214,6 +216,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let info_only = is_info_command(&parsed.pass);
+    let close_command = !info_only && is_close_command(&parsed.pass);
     let loaded = if parsed.node.is_some() && !info_only {
         load_node_client_config_lenient()
     } else {
@@ -227,7 +230,7 @@ fn main() -> ExitCode {
     // 信息命令、外部目标、显式 state 与 --no-cookie-sync 不解析 Cookie 来源；
     // 环境变量里的历史偏好不应破坏这些命令。
     let skip_cookie_selection =
-        info_only || external_mode || explicit_state || parsed.no_cookie_sync;
+        info_only || close_command || external_mode || explicit_state || parsed.no_cookie_sync;
     let cookie_request = if skip_cookie_selection {
         None
     } else {
@@ -240,7 +243,11 @@ fn main() -> ExitCode {
         }
     };
     let choice = if skip_cookie_selection {
-        if info_only || external_mode || explicit_state { None } else { Some(CookieChoice::Off) }
+        if info_only || close_command || external_mode || explicit_state {
+            None
+        } else {
+            Some(CookieChoice::Off)
+        }
     } else {
         match resolve_cookie_choice(&loaded, &parsed, cookie_request.as_ref()) {
             Ok(choice) => Some(choice),
@@ -315,21 +322,27 @@ fn main() -> ExitCode {
     let target_session = resolve_session_name(&parsed.pass, env_session.as_deref())
         .or_else(|| auto_session.clone())
         .unwrap_or_else(|| "default".to_string());
-    let close_command = !info_only && is_close_command(&parsed.pass);
     let close_all = close_command && is_close_all_command(&parsed.pass);
-    if let Some(node) = parsed.node.clone()
-        && !info_only
-        && !close_command
-    {
-        match prepare_node_forward(&loaded, &node, &target_session, &mut parsed) {
-            Ok(()) => {}
-            Err(err) => {
-                eprintln!("abw: {err}");
-                return ExitCode::from(2);
+    if !info_only && !close_command {
+        if let Some(node) = parsed.node.clone() {
+            match prepare_node_forward(&loaded, &node, &target_session, &mut parsed) {
+                Ok(()) => {}
+                Err(err) => {
+                    eprintln!("abw: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            if parsed.remote.is_some() {
+                adapt_local_remote(&loaded, &mut parsed);
+            }
+            // 同一 session 从 --node 切回本机目标时，及时回收旧转发器，避免空转到空闲 TTL。
+            if let Err(err) =
+                abx::forwarder::stop_session_forwarder(&loaded.paths.cache_dir, &target_session)
+            {
+                eprintln!("abw: 警告：清理旧 session 转发器失败（忽略）: {err:#}");
             }
         }
-    } else if parsed.remote.is_some() && !info_only {
-        adapt_local_remote(&loaded, &mut parsed);
     }
     let disable_cookie_default = matches!(choice, Some(CookieChoice::Off));
     let mut plan = make_plan(
@@ -403,7 +416,7 @@ fn main() -> ExitCode {
             state_path.display()
         );
     }
-    if !plan.info_only {
+    if !plan.info_only && !close_command {
         if plan.register
             && let Some(session) = &plan.session
         {
@@ -418,8 +431,7 @@ fn main() -> ExitCode {
             mark_scope_fallback(&loaded, session_scope.map_or("unknown", SessionScope::as_str));
         }
     }
-    let code = run_browser(&browser, &plan);
-    if close_command && code == ExitCode::SUCCESS {
+    let cleanup_close_forwarders = || {
         let cleanup = if close_all {
             abx::forwarder::stop_all_forwarders(&loaded.paths.cache_dir).map(|_| ())
         } else {
@@ -429,6 +441,14 @@ fn main() -> ExitCode {
         if let Err(err) = cleanup {
             eprintln!("abw: 警告：清理 session 转发器失败（忽略）: {err:#}");
         }
+    };
+    // close 前先停转发器：即使 agent-browser close 挂起/失败，端口也已被回收。
+    if close_command {
+        cleanup_close_forwarders();
+    }
+    let code = run_browser(&browser, &plan);
+    if close_command {
+        cleanup_close_forwarders();
     }
     code
 }
@@ -883,11 +903,24 @@ fn run_cookie_sources_command(args: &[String]) -> ExitCode {
 fn resolve_hub_socket(name: &str, address: &str) -> Result<std::net::SocketAddr, String> {
     let hp = abx_core::parse_host_port(address)
         .map_err(|err| format!("hub `{name}` 地址非法 `{address}`: {err}"))?;
-    (hp.host.as_str(), hp.port)
-        .to_socket_addrs()
-        .map_err(|err| format!("解析 hub `{name}` 地址 `{address}` 失败: {err}"))?
-        .next()
-        .ok_or_else(|| format!("解析 hub `{name}` 地址 `{address}` 未得到结果"))
+    let host = hp.host.clone();
+    let port = hp.port;
+    let address_owned = address.to_string();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let resolved = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|err| format!("解析 hub 地址 `{address_owned}` 失败: {err}"))
+            .and_then(|mut addrs| {
+                addrs.next().ok_or_else(|| format!("解析 hub 地址 `{address_owned}` 未得到结果"))
+            });
+        let _ = tx.send(resolved);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        Ok(Ok(addr)) => Ok(addr),
+        Ok(Err(err)) => Err(format!("hub `{name}` {err}")),
+        Err(_) => Err(format!("解析 hub `{name}` 地址 `{address}` 超时（3s）")),
+    }
 }
 
 #[allow(clippy::too_many_lines)]

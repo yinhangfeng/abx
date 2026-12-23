@@ -9,6 +9,8 @@
 //! 连接前重新读取配置并走现有隧道鉴权流程。
 
 use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -29,8 +31,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const FORCE_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-const STALE_LOCK_AFTER: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 一个常驻 session 转发器的公开元数据（不含任何凭据）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -127,6 +129,10 @@ fn stop_path(meta_path: &Path) -> PathBuf {
     meta_path.with_extension("stop")
 }
 
+fn log_path(meta_path: &Path) -> PathBuf {
+    meta_path.with_extension("log")
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
@@ -148,6 +154,9 @@ pub fn read_session_metadata(cache_dir: &Path, session: &str) -> Option<Forwarde
 }
 
 fn read_metadata(path: &Path) -> Option<ForwarderMetadata> {
+    if !fs::symlink_metadata(path).ok()?.file_type().is_file() {
+        return None;
+    }
     let text = fs::read_to_string(path).ok()?;
     let metadata: ForwarderMetadata = serde_json::from_str(&text).ok()?;
     valid_metadata(&metadata).then_some(metadata)
@@ -229,7 +238,7 @@ pub fn metadata_process_alive(metadata: &ForwarderMetadata) -> bool {
     process_start_token(metadata.pid).as_deref() == Some(metadata.process_start.as_str())
 }
 
-fn metadata_matches(metadata: &ForwarderMetadata, request: &ForwarderRequest) -> bool {
+fn reuse_compatible(metadata: &ForwarderMetadata, request: &ForwarderRequest) -> bool {
     if metadata.hub_uid != request.hub_uid || metadata.target_port != request.target_port {
         return false;
     }
@@ -238,19 +247,60 @@ fn metadata_matches(metadata: &ForwarderMetadata, request: &ForwarderRequest) ->
         return metadata.node_selector == request.node_selector
             || metadata.node_uid.as_deref() == Some(request.node_selector.as_str());
     }
-    if metadata.node_uid != request.node_uid {
-        return false;
+    match (metadata.node_uid.as_deref(), request.node_uid.as_deref()) {
+        (Some(existing), Some(incoming)) => existing == incoming,
+        (Some(existing), None) => {
+            metadata.node_selector == request.node_selector || existing == request.node_selector
+        }
+        (None, Some(incoming)) => {
+            metadata.node_selector == request.node_selector || request.node_selector == incoming
+        }
+        (None, None) => metadata.node_selector == request.node_selector,
     }
-    if metadata.node_uid.is_none() && metadata.node_selector != request.node_selector {
-        return false;
+}
+
+fn update_metadata_from_request(metadata: &mut ForwarderMetadata, request: &ForwarderRequest) {
+    metadata.last_used_at = now_secs();
+    if !request.probe_known {
+        return;
     }
-    metadata.chrome_ws_path == request.chrome_ws_path
+    metadata.node_selector.clone_from(&request.node_selector);
+    if let Some(uid) = &request.node_uid {
+        metadata.node_uid = Some(uid.clone());
+        metadata.target_node.clone_from(&request.target_node);
+    } else if metadata.node_uid.is_none() {
+        metadata.target_node.clone_from(&request.target_node);
+    }
+    if let Some(path) = &request.chrome_ws_path {
+        metadata.chrome_ws_path = Some(path.clone());
+    }
 }
 
 fn cleanup_files(meta_path: &Path) {
     let _ = fs::remove_file(meta_path);
     let _ = fs::remove_file(stop_path(meta_path));
     let _ = fs::remove_file(spec_path(meta_path));
+    let _ = fs::remove_file(log_path(meta_path));
+}
+
+fn cleanup_owned_files(meta_path: &Path, pid: u32) {
+    if read_metadata(meta_path).is_some_and(|current| current.pid == pid) {
+        let _ = fs::remove_file(meta_path);
+        let _ = fs::remove_file(spec_path(meta_path));
+    }
+    if stop_matches_pid(&stop_path(meta_path), pid) {
+        let _ = fs::remove_file(stop_path(meta_path));
+    }
+}
+
+fn stop_matches_pid(path: &Path, pid: u32) -> bool {
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()) {
+        return false;
+    }
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .is_some_and(|value| value == pid)
 }
 
 /// 从环境变量解析空闲回收时长；`0` 表示禁用，非法值回退默认 1 小时。
@@ -306,18 +356,14 @@ pub fn load_forward_target(
 /// 锁等待超时、旧转发器停止失败、子进程启动或就绪超时时返回错误。
 pub fn ensure_forwarder(cache_dir: &Path, request: &ForwarderRequest) -> Result<ForwarderMetadata> {
     let meta_path = metadata_path(cache_dir, &request.session);
-    let _guard = crate::lock::acquire_lock_with(
-        &meta_path,
-        "session 转发器",
-        LOCK_WAIT_TIMEOUT,
-        STALE_LOCK_AFTER,
-    )?;
+    let _guard = crate::lock::acquire_lock_with(&meta_path, "session 转发器", LOCK_WAIT_TIMEOUT)?;
     if let Some(mut metadata) = read_metadata(&meta_path) {
         if metadata_process_alive(&metadata) {
             if metadata.abw_version == env!("CARGO_PKG_VERSION")
-                && metadata_matches(&metadata, request)
+                && reuse_compatible(&metadata, request)
+                && probe_forwarder_health(metadata.port)
             {
-                metadata.last_used_at = now_secs();
+                update_metadata_from_request(&mut metadata, request);
                 write_metadata(&meta_path, &metadata)?;
                 return Ok(metadata);
             }
@@ -339,12 +385,20 @@ pub fn ensure_forwarder(cache_dir: &Path, request: &ForwarderRequest) -> Result<
         abw_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     write_spec(&spec_path, &spec)?;
-    let mut child = spawn_forwarder_process(&spec_path)?;
+    let log_path = log_path(&meta_path);
+    let mut child = match spawn_forwarder_process(&spec_path, &log_path) {
+        Ok(child) => child,
+        Err(err) => {
+            cleanup_files(&meta_path);
+            return Err(err);
+        }
+    };
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
         if let Some(metadata) = read_metadata(&meta_path)
             && metadata.pid == child.id()
             && metadata_process_alive(&metadata)
+            && probe_forwarder_health(metadata.port)
         {
             let _ = fs::remove_file(&spec_path);
             return Ok(metadata);
@@ -372,19 +426,49 @@ pub fn ensure_forwarder(cache_dir: &Path, request: &ForwarderRequest) -> Result<
     }
 }
 
-fn spawn_forwarder_process(spec_path: &Path) -> Result<Child> {
+fn probe_forwarder_health(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, HEALTH_TIMEOUT) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(HEALTH_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HEALTH_TIMEOUT));
+    if stream.write_all(crate::tunnel::FORWARDER_HEALTH_MARKER).is_err() {
+        return false;
+    }
+    let mut byte = [0_u8; 1];
+    matches!(stream.read(&mut byte), Ok(0))
+}
+
+fn spawn_forwarder_process(spec_path: &Path, log_path: &Path) -> Result<Child> {
     let exe = std::env::current_exe().context("获取 abw 可执行文件路径失败")?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let log = options
+        .open(log_path)
+        .with_context(|| format!("创建转发器日志失败: {}", log_path.display()))?;
     let mut command = Command::new(exe);
     command
         .arg(INTERNAL_FORWARDER_CMD)
         .arg(spec_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::from(log));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+        command.creation_flags(0x0000_0200 | 0x0000_0008);
     }
     command.spawn().context("启动 session 转发器子进程失败")
 }
@@ -399,12 +483,7 @@ pub fn stop_session_forwarder(cache_dir: &Path, session: &str) -> Result<bool> {
     if !meta_path.exists() && !stop_path(&meta_path).exists() && !spec_path(&meta_path).exists() {
         return Ok(false);
     }
-    let _guard = crate::lock::acquire_lock_with(
-        &meta_path,
-        "session 转发器",
-        LOCK_WAIT_TIMEOUT,
-        STALE_LOCK_AFTER,
-    )?;
+    let _guard = crate::lock::acquire_lock_with(&meta_path, "session 转发器", LOCK_WAIT_TIMEOUT)?;
     let Some(metadata) = read_metadata(&meta_path) else {
         cleanup_files(&meta_path);
         return Ok(false);
@@ -436,12 +515,7 @@ pub fn stop_all_forwarders(cache_dir: &Path) -> Result<usize> {
         if path.extension() != Some(std::ffi::OsStr::new("json")) || name.ends_with(".spec.json") {
             continue;
         }
-        let _guard = crate::lock::acquire_lock_with(
-            &path,
-            "session 转发器",
-            LOCK_WAIT_TIMEOUT,
-            STALE_LOCK_AFTER,
-        )?;
+        let _guard = crate::lock::acquire_lock_with(&path, "session 转发器", LOCK_WAIT_TIMEOUT)?;
         if let Some(metadata) = read_metadata(&path) {
             stop_forwarder_locked(&path, &metadata)?;
             stopped += 1;
@@ -458,9 +532,9 @@ fn stop_forwarder_locked(meta_path: &Path, metadata: &ForwarderMetadata) -> Resu
         crate::sync::write_atomic(&stop, &format!("{}\n", metadata.pid))
             .with_context(|| format!("写入停止标记失败: {}", stop.display()))?;
         if !wait_process_gone(metadata, STOP_TIMEOUT) {
-            terminate_process(metadata.pid, false);
+            terminate_process(metadata, false)?;
             if !wait_process_gone(metadata, FORCE_STOP_TIMEOUT) {
-                terminate_process(metadata.pid, true);
+                terminate_process(metadata, true)?;
                 let _ = wait_process_gone(metadata, FORCE_STOP_TIMEOUT);
             }
         }
@@ -486,28 +560,64 @@ fn wait_process_gone(metadata: &ForwarderMetadata, timeout: Duration) -> bool {
 }
 
 #[cfg(unix)]
-fn terminate_process(pid: u32, force: bool) {
+fn terminate_process(metadata: &ForwarderMetadata, force: bool) -> Result<()> {
+    if !metadata_process_alive(metadata) {
+        return Ok(());
+    }
     let signal = if force { "-KILL" } else { "-TERM" };
-    let _ = Command::new("kill")
-        .args([signal, &pid.to_string()])
+    let pgid = format!("-{}", metadata.pid);
+    let program = if Path::new("/bin/kill").exists() { "/bin/kill" } else { "kill" };
+    let output = Command::new(program)
+        .args([signal, "--", &pgid])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| format!("发送停止信号失败（pid {}）", metadata.pid))?;
+    if output.status.success() || !metadata_process_alive(metadata) {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "发送停止信号失败（pid {}，退出码 {:?}）: {}",
+            metadata.pid,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 }
 
 #[cfg(windows)]
-fn terminate_process(pid: u32, force: bool) {
+fn terminate_process(metadata: &ForwarderMetadata, force: bool) -> Result<()> {
+    if !metadata_process_alive(metadata) {
+        return Ok(());
+    }
     let mut command = Command::new("taskkill");
-    command.args(["/PID", &pid.to_string()]);
+    command.args(["/PID", &metadata.pid.to_string(), "/T"]);
     if force {
         command.arg("/F");
     }
-    let _ = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let output = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| format!("发送停止信号失败（pid {}）", metadata.pid))?;
+    if output.status.success() || !metadata_process_alive(metadata) {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "发送停止信号失败（pid {}，退出码 {:?}）: {}",
+            metadata.pid,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn terminate_process(_pid: u32, _force: bool) {}
+fn terminate_process(_metadata: &ForwarderMetadata, _force: bool) -> Result<()> {
+    Ok(())
+}
 
 /// 内部子进程入口：读取启动规格，绑定 loopback 端口，写元数据并常驻转发。
 ///
@@ -528,7 +638,6 @@ pub fn run_forwarder_process(spec_file: &Path) -> Result<()> {
     }
     let meta_path = metadata_path_from_spec(spec_file);
     let stop = stop_path(&meta_path);
-    let _ = fs::remove_file(&stop);
 
     // 启动时先校验配置能解析当前目标；失败则不留下死元数据。
     if let Err(err) = load_forward_target(&spec.hub_uid, &spec.target_node, spec.target_port) {
@@ -569,25 +678,36 @@ pub fn run_forwarder_process(spec_file: &Path) -> Result<()> {
         let _ = fs::remove_file(spec_file);
 
         let hub_uid = spec.hub_uid.clone();
-        let target_node = spec.target_node.clone();
+        let initial_target_node = spec.target_node.clone();
         let target_port = spec.target_port;
-        let loader: PersistentTargetLoader =
-            Arc::new(move || load_forward_target(&hub_uid, &target_node, target_port));
+        let meta_for_loader = meta_path.clone();
+        let loader: PersistentTargetLoader = Arc::new(move || {
+            let target_node = read_metadata(&meta_for_loader)
+                .filter(|current| current.pid == std::process::id())
+                .map_or_else(|| initial_target_node.clone(), |current| current.target_node);
+            load_forward_target(&hub_uid, &target_node, target_port)
+        });
         let idle_timeout = idle_timeout_from_env();
-        let result =
-            crate::tunnel::serve_persistent_local_forwarder(listener, loader, idle_timeout, &stop)
-                .await;
-        if let Some(current) = read_metadata(&meta_path)
-            && current.pid == pid
-            && current.port == port
-        {
-            let _ = fs::remove_file(&meta_path);
+        if idle_timeout.is_zero() {
+            crate::tunnel::log(
+                "abw-forward",
+                "警告：ABX_FORWARD_IDLE_SECS=0 已禁用空闲回收，转发器将常驻直到 close 或元数据失效",
+            );
         }
-        let _ = fs::remove_file(&stop);
+        let result = crate::tunnel::serve_persistent_local_forwarder(
+            listener,
+            loader,
+            idle_timeout,
+            &stop,
+            &meta_path,
+        )
+        .await;
+        cleanup_owned_files(&meta_path, pid);
         result
     });
     if outcome.is_err() {
-        cleanup_files(&meta_path);
+        cleanup_owned_files(&meta_path, std::process::id());
+        let _ = fs::remove_file(spec_file);
     }
     outcome
 }
@@ -667,22 +787,23 @@ mod tests {
     }
 
     #[test]
-    fn metadata_matches_requires_stable_target() {
+    fn reuse_compatibility_ignores_late_discovery_fields() {
         let metadata = sample_metadata();
         let request = sample_request();
-        assert!(metadata_matches(&metadata, &request));
+        assert!(reuse_compatible(&metadata, &request));
 
         let mut changed = request.clone();
         changed.node_uid = Some("uother".to_string());
-        assert!(!metadata_matches(&metadata, &changed));
+        assert!(!reuse_compatible(&metadata, &changed));
 
+        // ws_path 迟到解析/Chrome 重新写出路径不重建转发器，只原地更新元数据。
         let mut changed = request.clone();
         changed.chrome_ws_path = Some("/devtools/browser/v".to_string());
-        assert!(!metadata_matches(&metadata, &changed));
+        assert!(reuse_compatible(&metadata, &changed));
 
         let mut changed = request.clone();
         changed.target_port = 9223;
-        assert!(!metadata_matches(&metadata, &changed));
+        assert!(!reuse_compatible(&metadata, &changed));
 
         // ListChrome 失败时：同 hub、端口、选择器可保守复用。
         let mut failed = request.clone();
@@ -690,11 +811,47 @@ mod tests {
         failed.node_uid = None;
         failed.target_node = "mac".to_string();
         failed.chrome_ws_path = None;
-        assert!(metadata_matches(&metadata, &failed));
+        assert!(reuse_compatible(&metadata, &failed));
 
         let mut failed_other = failed.clone();
         failed_other.node_selector = "other".to_string();
-        assert!(!metadata_matches(&metadata, &failed_other));
+        assert!(!reuse_compatible(&metadata, &failed_other));
+    }
+
+    #[test]
+    fn update_metadata_upgrades_late_uid_and_ws_path() {
+        let mut metadata = sample_metadata();
+        metadata.node_uid = None;
+        metadata.node_selector = "mac".to_string();
+        metadata.target_node = "mac".to_string();
+        metadata.chrome_ws_path = None;
+        let request = sample_request();
+        assert!(reuse_compatible(&metadata, &request));
+        update_metadata_from_request(&mut metadata, &request);
+        assert_eq!(metadata.node_uid.as_deref(), Some("unode"));
+        assert_eq!(metadata.target_node, "unode");
+        assert_eq!(metadata.chrome_ws_path.as_deref(), Some("/devtools/browser/u"));
+
+        // 探测失败不覆盖已解析的稳定字段。
+        let mut failed = request.clone();
+        failed.probe_known = false;
+        failed.node_uid = None;
+        failed.chrome_ws_path = None;
+        failed.target_node = "mac".to_string();
+        update_metadata_from_request(&mut metadata, &failed);
+        assert_eq!(metadata.node_uid.as_deref(), Some("unode"));
+        assert_eq!(metadata.chrome_ws_path.as_deref(), Some("/devtools/browser/u"));
+    }
+
+    #[test]
+    fn stop_marker_is_bound_to_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = dir.path().join("x.stop");
+        fs::write(&stop, "123\n").unwrap();
+        assert!(stop_matches_pid(&stop, 123));
+        assert!(!stop_matches_pid(&stop, 124));
+        fs::write(&stop, "").unwrap();
+        assert!(!stop_matches_pid(&stop, 123));
     }
 
     #[test]
