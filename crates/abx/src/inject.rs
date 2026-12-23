@@ -33,7 +33,8 @@ pub struct InjectedEntry {
 pub struct SkippedEntry {
     /// session 名。
     pub session: String,
-    /// 跳过原因（`disabled` / `external` / `inactive`）。
+    /// 跳过原因：`unregistered`（活跃但未登记）、`disabled`、`external`、
+    /// `source-unavailable`（已知 source 本次加载失败）、`other-source`（不属于本次 source）。
     pub reason: String,
 }
 
@@ -179,6 +180,9 @@ pub struct ManagedInjectOpts<'a> {
     pub cookies: &'a [StateCookie],
     /// 当前 watcher/inject 对应的规范化 source key（None 为默认 source）。
     pub cookie_source: Option<&'a str>,
+    /// 该 source 是否就是当前默认 source：为 `true` 时，注册表里未记录 `cookieSource`
+    /// 的旧 session（升级前按默认 source 启动）也应被视为归属本 source。
+    pub legacy_matches_source: bool,
     /// 查询 session 的 cdp-url。
     pub querier: &'a dyn SessionQuerier,
     /// 实际执行注入的注入器。
@@ -218,62 +222,80 @@ pub struct AllSourceCookies {
     pub known_sources: Vec<Option<String>>,
 }
 
+/// 单个 source 的加载结果：部分失败不阻断其他 source。
+struct GroupLoad {
+    /// 成功读取到的分组；失败时为 `None`。
+    group: Option<SourceCookieGroup>,
+    /// 是否重建了该 source 的 state。
+    rebuilt: bool,
+    /// 失败原因（写入报告的 `errors`）。
+    error: Option<ErrorEntry>,
+}
+
 /// 加载所有 source（默认/旧 `None` 组 + 每个显式 source uid）的 cookie。
 ///
-/// # Errors
-///
-/// 只有底层路径解析之外的不可恢复错误才返回；单个 source 失败会记入 `errors`。
-pub fn load_all_source_cookies(loaded: &LoadedConfig, no_sync: bool) -> Result<AllSourceCookies> {
+/// 单个 source 的路径解析、同步或读取失败都只记入 [`AllSourceCookies::errors`]，
+/// 不影响其他 source；调用方按报告里的 `errors` 决定告警或退出码。
+#[must_use]
+pub fn load_all_source_cookies(loaded: &LoadedConfig, no_sync: bool) -> AllSourceCookies {
     let mut out = AllSourceCookies::default();
     out.known_sources.push(None);
-    let load_group = |source: Option<&str>,
-                      target: String|
-     -> Result<(Option<SourceCookieGroup>, bool, Option<ErrorEntry>)> {
-        let options = crate::cookie_sync::sync_options_for_source(loaded, source, false)?;
+    let load_group = |source: Option<&str>, target: String| -> GroupLoad {
+        let options = match crate::cookie_sync::sync_options_for_source(loaded, source, false) {
+            Ok(options) => options,
+            Err(err) => {
+                return GroupLoad {
+                    group: None,
+                    rebuilt: false,
+                    error: Some(ErrorEntry { target, error: format!("{err:#}") }),
+                };
+            }
+        };
         let rebuilt = if no_sync {
             false
         } else {
             match sync(&options) {
                 Ok(outcome) => outcome.rebuilt,
                 Err(err) => {
-                    return Ok((
-                        None,
-                        false,
-                        Some(ErrorEntry { target, error: format!("{err:#}") }),
-                    ));
+                    return GroupLoad {
+                        group: None,
+                        rebuilt: false,
+                        error: Some(ErrorEntry { target, error: format!("{err:#}") }),
+                    };
                 }
             }
         };
         match read_state_cookies(&options.state_path) {
-            Ok(cookies) => Ok((
-                Some(SourceCookieGroup { cookie_source: source.map(str::to_string), cookies }),
+            Ok(cookies) => GroupLoad {
+                group: Some(SourceCookieGroup {
+                    cookie_source: source.map(str::to_string),
+                    cookies,
+                }),
                 rebuilt,
-                None,
-            )),
-            Err(err) => Ok((None, false, Some(ErrorEntry { target, error: format!("{err:#}") }))),
+                error: None,
+            },
+            Err(err) => GroupLoad {
+                group: None,
+                rebuilt: false,
+                error: Some(ErrorEntry { target, error: format!("{err:#}") }),
+            },
         }
     };
-    let (legacy, rebuilt, error) = load_group(None, "state".to_string())?;
-    out.rebuilt |= rebuilt;
-    if let Some(group) = legacy {
-        out.groups.push(group);
-    }
-    if let Some(error) = error {
-        out.errors.push(error);
-    }
-    let statuses = crate::cookie_sync::collect_source_statuses(loaded, &crate::system::RealSystem);
-    for status in statuses {
-        out.known_sources.push(Some(status.id.clone()));
-        let (group, rebuilt, error) = load_group(Some(&status.id), format!("state:{}", status.id))?;
-        out.rebuilt |= rebuilt;
-        if let Some(group) = group {
+    let record = |out: &mut AllSourceCookies, loaded: GroupLoad| {
+        out.rebuilt |= loaded.rebuilt;
+        if let Some(group) = loaded.group {
             out.groups.push(group);
         }
-        if let Some(error) = error {
+        if let Some(error) = loaded.error {
             out.errors.push(error);
         }
+    };
+    record(&mut out, load_group(None, "state".to_string()));
+    for status in crate::cookie_sync::collect_source_statuses(loaded, &crate::system::RealSystem) {
+        out.known_sources.push(Some(status.id.clone()));
+        record(&mut out, load_group(Some(&status.id), format!("state:{}", status.id)));
     }
-    Ok(out)
+    out
 }
 
 /// `inject_managed_sessions_all` 的输入参数。
@@ -362,7 +384,9 @@ pub async fn inject_managed_sessions(
             report.skipped.push(SkippedEntry { session: name, reason: reason.to_string() });
             continue;
         }
-        if entry.cookie_source.as_deref() != opts.cookie_source {
+        if entry.cookie_source.as_deref() != opts.cookie_source
+            && !(opts.legacy_matches_source && entry.cookie_source.is_none())
+        {
             report.skipped.push(SkippedEntry { session: name, reason: "other-source".to_string() });
             continue;
         }
@@ -395,17 +419,22 @@ pub async fn inject_all_managed(
     let result = if let Some(source) = source {
         let cookies = load_state_cookies_for_source(loaded, no_sync, Some(source))?;
         let cookie_source = crate::cookie_sync::normalized_source_key(loaded, Some(source))?;
+        // 升级前的旧 session 未记录 cookieSource（当时等价于默认 source）；显式指定当前默认
+        // source 时它们仍然归属本 source，不能判成 other-source 漏注。
+        let legacy_matches_source =
+            crate::cookie_sync::default_source(loaded).as_deref() == Some(source);
         let opts = ManagedInjectOpts {
             active_sessions: &active,
             cookies: &cookies,
             cookie_source: cookie_source.as_deref(),
+            legacy_matches_source,
             querier,
             injector,
             dry_run,
         };
         inject_managed_sessions(&mut registry, &opts, &mut report).await
     } else {
-        let loaded_sources = load_all_source_cookies(loaded, no_sync)?;
+        let loaded_sources = load_all_source_cookies(loaded, no_sync);
         report.errors.extend(loaded_sources.errors.iter().cloned());
         let opts = ManagedInjectAllOpts {
             active_sessions: &active,

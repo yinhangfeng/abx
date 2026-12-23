@@ -13,8 +13,9 @@ use abx::agent_browser::{AgentBrowser, SessionQuerier};
 use abx::config::LoadedConfig;
 use abx::registry::RegistryStore;
 use abx_core::paths::Paths;
+use abx_core::registry::{Registry, SessionEntry, SessionKind};
 use abx_core::wrapper::{
-    FLAG_AUTO_CONNECT, FLAG_CDP, FLAG_STATE, LaunchMode, Plan, PlanInput, RemoteSpec, SessionScope,
+    FLAG_AUTO_CONNECT, FLAG_CDP, FLAG_STATE, Plan, PlanInput, RemoteSpec, SessionScope,
     WrapperArgs, build_plan, build_profile_bootstrap_argv, has_flag, has_session_flag,
     is_close_all_command, is_close_command, is_info_command, is_truthy, is_valid_hub_selector,
     is_valid_source_uid, parse_args, resolve_session_name, strip_state_injection,
@@ -44,6 +45,12 @@ Cookie 来源（跨节点快照）:
                             启动前加载最新 Cookie 快照，运行中由 `abx watch` 增量更新；
                             远端同名 Cookie 覆盖本地，本地独有的 Cookie 与非 Cookie 数据保留。
                             不向 agent-browser 透传 `node:` 参数，实际传入 `--profile <路径>`。
+                            profile 独占：同一活跃 session 必须复用同一 profile；占用冲突、
+                            切换 profile 或改用 --state 接管会被拒绝（退出码 2）；无法确认
+                            活跃 session（session list 失败）时 fail-closed 退出 2。
+                            未指定 --session 时按 agent-browser 默认 session 记录归属。
+                            注意：`--profile node:` 曾表示一次性 --state，旧脚本请改用
+                            `--state node:<SOURCE_UID>`。
                             以上两个参数二选一，省略时不注入任何远端 Cookie（不再默认使用
                             首个 source）。本机 Chrome profile 请使用原生 --profile <name|path>
                             （如 `abw --profile Default --session s ...`，原样透传）或原生
@@ -170,15 +177,6 @@ enum CookieChoice {
     Profile(String),
     /// 未指定节点选择器、显式 `--no-cookie-sync` 或环境变量禁用：不注入。
     Off,
-}
-
-impl CookieChoice {
-    fn source(&self) -> Option<&str> {
-        match self {
-            Self::State(source) | Self::Profile(source) => Some(source),
-            Self::Off => None,
-        }
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -390,65 +388,54 @@ fn main() -> ExitCode {
         auto_session.as_deref(),
         disable_cookie_default,
     );
+    // profile 模式必须对「实际挂载的 session」做归属与占用校验，否则缺省 session 下
+    // 托管 profile 既不落注册表（watcher 无法增量注入），也不参与占用冲突检测。
+    // agent-browser 缺省 session 名就是 `default`，与 target_session 的兜底一致。
+    if plan.bootstrap_profile && plan.session.is_none() {
+        plan.session = Some(target_session.clone());
+        plan.register = true;
+    }
     let registry_store = RegistryStore::new(loaded.paths.registry_path());
+    // 注册表只读一次：占用校验、元数据保留与写入共用同一份快照，避免多次读盘之间
+    // 数据不一致。读失败时保留 None（只告警），由 profile 相关校验 fail-closed 兜底。
+    let registry_snapshot = match registry_store.load() {
+        Ok(registry) => Some(registry),
+        Err(err) => {
+            eprintln!("abw: 警告：读取 session 注册表失败: {err:#}");
+            None
+        }
+    };
+    let existing_entry = plan
+        .session
+        .as_deref()
+        .and_then(|session| registry_snapshot.as_ref()?.get(session).cloned());
     // state/profile 托管模式，以及已记录为托管 profile 的 session 都需要探测活跃状态：
     // 后者用于避免活跃 profile session 的普通后续命令把 profile 归属元数据清掉。
-    let has_recorded_profile = plan.session.as_deref().is_some_and(|session| {
-        registry_store
-            .load()
-            .ok()
-            .and_then(|registry| registry.get(session).cloned())
-            .is_some_and(|entry| entry.profile.is_some())
-    });
+    let has_recorded_profile = existing_entry.as_ref().is_some_and(|entry| entry.profile.is_some());
     let needs_active_probe = plan.inject_state || plan.bootstrap_profile || has_recorded_profile;
     let active_sessions = if needs_active_probe { browser.list_sessions().ok() } else { None };
-    let session_active = |session: &str| {
+    let session_active = plan.session.as_deref().is_some_and(|session| {
         active_sessions.as_ref().is_some_and(|sessions| sessions.iter().any(|s| s == session))
-    };
-    if let Some(session) = plan.session.as_deref() {
-        let existing =
-            registry_store.load().ok().and_then(|registry| registry.get(session).cloned());
-        if session_active(session) {
-            if let Some(expected_profile) = profile_tag.as_deref() {
-                if existing.as_ref().and_then(|entry| entry.profile.as_deref())
-                    != Some(expected_profile)
-                {
-                    eprintln!(
-                        "abw: session `{session}` 已在运行，但不是以托管 profile `{expected_profile}` 启动；请先 close 或使用新的 --session"
-                    );
-                    return ExitCode::from(2);
-                }
-                plan.bootstrap_profile = false;
-            } else if plan.inject_state
-                && existing.as_ref().and_then(|entry| entry.profile.as_deref()).is_some()
-            {
-                let owner = existing
-                    .as_ref()
-                    .and_then(|entry| entry.profile.as_deref())
-                    .unwrap_or_default();
-                eprintln!(
-                    "abw: session `{session}` 已在运行且使用托管 profile `{owner}`；请继续使用 --profile 或先 close"
-                );
-                return ExitCode::from(2);
-            } else if plan.inject_state {
+    });
+    if let Some(session) = plan.session.clone() {
+        let action = check_session_ownership(
+            &session,
+            profile_tag.as_deref(),
+            plan.inject_state,
+            registry_snapshot.as_ref(),
+            active_sessions.as_deref(),
+        );
+        match action {
+            Ok(OwnershipAction::Proceed) => {}
+            Ok(OwnershipAction::ReuseActiveProfile) => plan.bootstrap_profile = false,
+            Ok(OwnershipAction::StripState) => {
                 // 同一 session 已在运行时不要重复传 --state：agent-browser 会重置当前页面。
                 plan.argv = strip_state_injection(&plan.argv, &state_path_text);
                 plan.inject_state = false;
             }
-        } else if let Some(expected_profile) = profile_tag.as_deref()
-            && let Some(active) = &active_sessions
-            && let Ok(registry) = registry_store.load()
-        {
-            for (name, entry) in registry.entries() {
-                if name != session
-                    && entry.profile.as_deref() == Some(expected_profile)
-                    && active.iter().any(|active_name| active_name == name)
-                {
-                    eprintln!(
-                        "abw: profile `{expected_profile}` 已被活跃 session `{name}` 占用；请复用该 session 或改用 --state node:<source-uid>"
-                    );
-                    return ExitCode::from(2);
-                }
+            Err(message) => {
+                eprintln!("abw: {message}");
+                return ExitCode::from(2);
             }
         }
     }
@@ -456,7 +443,10 @@ fn main() -> ExitCode {
     if plan.refresh_state
         && let Some(options) = &snapshot_options
     {
-        let source = choice.as_ref().and_then(CookieChoice::source).unwrap_or_default();
+        let source = match &choice {
+            Some(CookieChoice::State(source) | CookieChoice::Profile(source)) => source.as_str(),
+            _ => "（未指定）",
+        };
         match abx::sync::sync(options) {
             Ok(outcome) => {
                 if !outcome.sidecar_exists {
@@ -496,7 +486,7 @@ fn main() -> ExitCode {
         let state_ready = snapshot_ready && state_path.exists();
         if state_ready {
             let bootstrap_argv = build_profile_bootstrap_argv(&plan.argv, &state_path_text);
-            if let Err(err) = browser.run_quiet(&bootstrap_argv) {
+            if let Err(err) = browser.run_quiet(&bootstrap_argv, PROFILE_BOOTSTRAP_TIMEOUT) {
                 if parsed.strict_cookie_sync {
                     eprintln!("abw: profile `{profile_path}` Cookie 初始化失败: {err:#}");
                     return ExitCode::from(1);
@@ -516,17 +506,26 @@ fn main() -> ExitCode {
         if plan.register
             && let Some(session) = &plan.session
         {
-            // 活跃托管 profile session 的归属元数据不因后续普通命令、显式 state
-            // 或 --no-cookie-sync 被清掉；否则会丢失该 session 的 profile 占用记录。
-            let preserve_profile_metadata = session_active(session);
+            // 活跃（或活跃状态未知）的托管 profile session：归属元数据不因后续普通命令
+            // 被清掉，否则会丢失 profile 占用记录与 watcher 的注入归属。
+            let preserve_profile_metadata = existing_entry.as_ref().is_some_and(|entry| {
+                entry.profile.is_some() && (session_active || active_sessions.is_none())
+            });
+            let meta = effective_registry_meta(
+                &plan,
+                registry_cookie_source.as_deref(),
+                profile_tag.as_deref(),
+                existing_entry.as_ref(),
+                preserve_profile_metadata,
+                parsed.no_cookie_sync,
+            );
             update_registry(
                 &loaded,
                 session,
-                plan.mode,
-                registry_cookie_source.as_deref(),
-                profile_tag.as_deref(),
-                preserve_profile_metadata,
-                session_scope_fallback,
+                &meta,
+                session_scope_fallback
+                    || existing_entry.as_ref().is_some_and(|entry| entry.session_scope_fallback),
+                !session_scope_fallback,
             );
         } else if session_scope_fallback {
             mark_scope_fallback(&loaded, session_scope.map_or("unknown", SessionScope::as_str));
@@ -896,6 +895,12 @@ fn validate_available_cookie_source(loaded: &LoadedConfig, source: &str) -> Resu
     ))
 }
 
+/// 确认（必要时创建）托管 profile 目录并返回其绝对路径（已 canonicalize）。
+///
+/// 托管 profile 会承载 Chrome 登录态数据，因此：
+/// - 只接受真实目录，拒绝符号链接（创建前后各校验一次，避免检查-使用之间被替换）；
+/// - 权限只收紧不放宽：已是 `0700` 时不再改写，组/其他用户可访问时才收紧；
+/// - 最终路径必须仍落在 `<data_dir>/profiles/node/<uid>` 之下。
 fn ensure_node_profile_dir(paths: &Paths, uid: &str) -> Result<PathBuf, String> {
     if !is_valid_source_uid(uid) {
         return Err(format!("无效的 source uid `{uid}`，不能创建托管 profile"));
@@ -927,13 +932,31 @@ fn ensure_node_profile_dir(paths: &Paths, uid: &str) -> Result<PathBuf, String> 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
-                |err| format!("设置托管 profile 目录 `{}` 权限失败: {err}", path.display()),
-            )?;
+
+            let mode = std::fs::symlink_metadata(path)
+                .map_err(|err| format!("检查托管 profile 目录 `{}` 失败: {err}", path.display()))?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode & 0o077 != 0 {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |err| format!("设置托管 profile 目录 `{}` 权限失败: {err}", path.display()),
+                )?;
+            }
         }
     }
-    std::fs::canonicalize(&dir)
-        .map_err(|err| format!("解析托管 profile 路径 `{}` 失败: {err}", dir.display()))
+    let canonical_root = std::fs::canonicalize(&root)
+        .map_err(|err| format!("解析托管 profile 根目录 `{}` 失败: {err}", root.display()))?;
+    let canonical = std::fs::canonicalize(&dir)
+        .map_err(|err| format!("解析托管 profile 路径 `{}` 失败: {err}", dir.display()))?;
+    if canonical.parent() != Some(canonical_root.as_path()) {
+        return Err(format!(
+            "托管 profile 路径 `{}` 不在 `{}` 之下，拒绝使用",
+            canonical.display(),
+            canonical_root.display()
+        ));
+    }
+    Ok(canonical)
 }
 
 /// `abw nodes` 的解析结果。
@@ -1328,6 +1351,10 @@ fn derive_scoped_session(browser: &AgentBrowser, scope: SessionScope) -> (Option
 /// 推导 session id 的等待上限（agent-browser 挂起时不阻塞 abw 启动）。
 const SESSION_ID_DERIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// profile bootstrap（`state load` 预启动）的等待上限：需要拉起 Chrome 并加载 Cookie，
+/// 比只读查询宽松，但仍必须有上限，避免 daemon 卡住时 `abw` 永久挂起。
+const PROFILE_BOOTSTRAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// agent-browser 推导出的 session id 校验：允许 `.`（域/路径样式）与大小写，
 /// 仅要求非空、限长、ASCII 安全字符且不能以 `-`/`.` 开头（避免被当作选项或路径）。
 fn is_valid_scoped_session_id(id: &str) -> bool {
@@ -1362,44 +1389,138 @@ fn make_plan(
     build_plan(&input)
 }
 
+/// 托管 profile / 已运行 session 的归属校验结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnershipAction {
+    /// 正常继续（必要时执行 bootstrap）。
+    Proceed,
+    /// session 已活跃且 profile 一致：复用，不重复 bootstrap。
+    ReuseActiveProfile,
+    /// session 已活跃且是 `--state` 模式：不要重复注入 `--state`（会重置当前页面）。
+    StripState,
+}
+
+/// 启动前校验 session 与托管 profile 的归属关系。
+///
+/// # Errors
+///
+/// profile 模式在「活跃状态未知」或「注册表不可读」时 fail-closed 返回错误：此时无法证明
+/// 没有其他进程正在使用同一 profile 目录，而 Chrome 对同一 user-data-dir 的并发启动会
+/// 直接失败甚至损坏 profile。
+fn check_session_ownership(
+    session: &str,
+    profile_tag: Option<&str>,
+    inject_state: bool,
+    registry: Option<&Registry>,
+    active_sessions: Option<&[String]>,
+) -> Result<OwnershipAction, String> {
+    let existing = registry.and_then(|registry| registry.get(session));
+    let active = active_sessions.map(|list| list.iter().any(|name| name == session));
+    match active {
+        // 探测失败：profile 模式无法确认占用，必须 fail-closed。
+        None if profile_tag.is_some() => Err(
+            "无法确认 session 活跃状态（agent-browser session list 失败）；为避免托管 profile 被并发复用已中止，可重试或改用 --state node:<source-uid>"
+                .to_string(),
+        ),
+        // 非 profile 模式保持旧降级行为（只影响是否重复注入 --state）。
+        None => Ok(OwnershipAction::Proceed),
+        Some(true) => {
+            if let Some(expected) = profile_tag {
+                return match existing.and_then(|entry| entry.profile.as_deref()) {
+                    Some(owner) if owner == expected => Ok(OwnershipAction::ReuseActiveProfile),
+                    _ => Err(format!(
+                        "session `{session}` 已在运行，但不是以托管 profile `{expected}` 启动；请先 close 或使用新的 --session"
+                    )),
+                };
+            }
+            if let Some(owner) = existing.and_then(|entry| entry.profile.as_deref())
+                && inject_state
+            {
+                return Err(format!(
+                    "session `{session}` 已在运行且使用托管 profile `{owner}`；请继续使用 --profile 或先 close"
+                ));
+            }
+            if inject_state {
+                return Ok(OwnershipAction::StripState);
+            }
+            Ok(OwnershipAction::Proceed)
+        }
+        Some(false) => {
+            let Some(expected) = profile_tag else {
+                return Ok(OwnershipAction::Proceed);
+            };
+            let registry = registry.ok_or_else(|| {
+                "读取 session 注册表失败，无法确认托管 profile 是否已被其他 session 占用".to_string()
+            })?;
+            let active = active_sessions.unwrap_or_default();
+            for (name, entry) in registry.entries() {
+                if name != session
+                    && entry.profile.as_deref() == Some(expected)
+                    && active.iter().any(|active_name| active_name == name)
+                {
+                    return Err(format!(
+                        "profile `{expected}` 已被活跃 session `{name}` 占用；请复用该 session 或改用 --state node:<source-uid>"
+                    ));
+                }
+            }
+            Ok(OwnershipAction::Proceed)
+        }
+    }
+}
+
+/// 一次启动要写进注册表的最终归属元数据。
+struct RegistryMeta<'a> {
+    kind: SessionKind,
+    cookie_sync: bool,
+    cookie_source: Option<&'a str>,
+    profile: Option<&'a str>,
+}
+
+/// 计算本次启动应写入注册表的元数据。
+///
+/// 保留旧归属元数据时只继承 `profile` / `cookieSource`（归属事实），`kind` 与
+/// `cookieSync` 仍按当前启动方式修正：显式 `--no-cookie-sync` 必须把 `cookieSync`
+/// 置为 false，否则 watcher 会继续向用户明确关闭同步的 session 注入。
+fn effective_registry_meta<'a>(
+    plan: &Plan,
+    cookie_source: Option<&'a str>,
+    profile: Option<&'a str>,
+    existing: Option<&'a SessionEntry>,
+    preserve_profile_metadata: bool,
+    disable_cookie_sync: bool,
+) -> RegistryMeta<'a> {
+    let (kind, cookie_sync) = plan.mode.registry_entry();
+    match existing {
+        Some(entry) if preserve_profile_metadata && entry.profile.is_some() => RegistryMeta {
+            kind: if disable_cookie_sync { SessionKind::Managed } else { entry.kind },
+            cookie_sync: entry.cookie_sync && !disable_cookie_sync,
+            cookie_source: entry.cookie_source.as_deref(),
+            profile: entry.profile.as_deref(),
+        },
+        _ => RegistryMeta { kind, cookie_sync, cookie_source, profile },
+    }
+}
+
 fn update_registry(
     loaded: &LoadedConfig,
     session: &str,
-    mode: LaunchMode,
-    cookie_source: Option<&str>,
-    profile: Option<&str>,
-    preserve_profile_metadata: bool,
-    session_scope_fallback: bool,
+    meta: &RegistryMeta<'_>,
+    session_fallback: bool,
+    clear_registry_fallback: bool,
 ) {
     let store = RegistryStore::new(loaded.paths.registry_path());
-    let (kind, cookie_sync) = mode.registry_entry();
     let now = u64::try_from(abx::sync::unix_now()).unwrap_or(0);
     if let Err(err) = store.update(|registry| {
-        if preserve_profile_metadata
-            && let Some(existing) = registry.get(session).cloned()
-            && existing.profile.is_some()
-        {
-            registry.set_with_source_profile_meta(
-                session,
-                existing.kind,
-                existing.cookie_sync,
-                existing.cookie_source.as_deref(),
-                existing.profile.as_deref(),
-                session_scope_fallback || existing.session_scope_fallback,
-                now,
-            );
-        } else {
-            registry.set_with_source_profile_meta(
-                session,
-                kind,
-                cookie_sync,
-                cookie_source,
-                profile,
-                session_scope_fallback,
-                now,
-            );
-        }
-        if !session_scope_fallback {
+        registry.set_with_source_profile_meta(
+            session,
+            meta.kind,
+            meta.cookie_sync,
+            meta.cookie_source,
+            meta.profile,
+            session_fallback,
+            now,
+        );
+        if clear_registry_fallback {
             registry.clear_scope_fallback();
         }
         Ok(())

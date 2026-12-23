@@ -99,6 +99,21 @@ pub fn is_valid_source_uid(uid: &str) -> bool {
         && uid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// 记录一次节点选择器取值；重复指定不同 uid 时报冲突。
+fn record_node_selector(
+    slot: &mut Option<String>,
+    flag: &str,
+    uid: String,
+) -> Result<(), WrapperError> {
+    if slot.as_deref().is_some_and(|prev| prev != uid) {
+        return Err(WrapperError::ConflictingFlags(format!(
+            "不能重复指定不同的 {flag} node:<source-uid>"
+        )));
+    }
+    *slot = Some(uid);
+    Ok(())
+}
+
 /// `--node` 的取值：节点 id + 可选远端 Chrome 端口。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSpec {
@@ -359,47 +374,27 @@ pub fn parse_args(argv: &[String]) -> Result<WrapperArgs, WrapperError> {
             && NodeNamespace::is_namespaced(next)
         {
             let uid = NodeNamespace::parse_uid(next)?;
-            if parsed.state_node.as_deref().is_some_and(|prev| prev != uid) {
-                return Err(WrapperError::ConflictingFlags(
-                    "不能重复指定不同的 --state node:<source-uid>".to_string(),
-                ));
-            }
-            parsed.state_node = Some(uid);
+            record_node_selector(&mut parsed.state_node, FLAG_STATE, uid)?;
             i += 2;
             continue;
         } else if let Some(value) = arg.strip_prefix("--state=")
             && NodeNamespace::is_namespaced(value)
         {
             let uid = NodeNamespace::parse_uid(value)?;
-            if parsed.state_node.as_deref().is_some_and(|prev| prev != uid) {
-                return Err(WrapperError::ConflictingFlags(
-                    "不能重复指定不同的 --state node:<source-uid>".to_string(),
-                ));
-            }
-            parsed.state_node = Some(uid);
+            record_node_selector(&mut parsed.state_node, FLAG_STATE, uid)?;
         } else if arg == FLAG_PROFILE
             && let Some(next) = argv.get(i + 1)
             && NodeNamespace::is_namespaced(next)
         {
             let uid = NodeNamespace::parse_uid(next)?;
-            if parsed.profile_node.as_deref().is_some_and(|prev| prev != uid) {
-                return Err(WrapperError::ConflictingFlags(
-                    "不能重复指定不同的 --profile node:<source-uid>".to_string(),
-                ));
-            }
-            parsed.profile_node = Some(uid);
+            record_node_selector(&mut parsed.profile_node, FLAG_PROFILE, uid)?;
             i += 2;
             continue;
         } else if let Some(value) = arg.strip_prefix("--profile=")
             && NodeNamespace::is_namespaced(value)
         {
             let uid = NodeNamespace::parse_uid(value)?;
-            if parsed.profile_node.as_deref().is_some_and(|prev| prev != uid) {
-                return Err(WrapperError::ConflictingFlags(
-                    "不能重复指定不同的 --profile node:<source-uid>".to_string(),
-                ));
-            }
-            parsed.profile_node = Some(uid);
+            record_node_selector(&mut parsed.profile_node, FLAG_PROFILE, uid)?;
         } else if arg == FLAG_NODE {
             let Some(next) = argv.get(i + 1) else {
                 return Err(WrapperError::InvalidNode(String::new()));
@@ -626,7 +621,12 @@ pub fn is_info_command(pass: &[String]) -> bool {
     first.as_str() == "session" && before.get(1).is_some_and(|arg| arg.as_str() == "id")
 }
 
-/// 位于命令之前、且会消费下一个参数的 agent-browser 全局选项（用于定位子命令名）。
+/// 位于命令之前、且会消费下一个参数的 agent-browser 全局选项（用于定位子命令名，
+/// 也用于 profile bootstrap 复制全局 launch 配置）。
+///
+/// 清单按 `agent-browser --help`（0.45.1）的 Authentication / Options 两段核对：
+/// 只收录真正会消费取值的**全局**选项；`--timeout` 一类仅属于子命令（`webmcp invoke`、
+/// `flow run` 等）的选项不在其中，避免把子命令取值误当全局 launch 配置。
 const VALUE_TAKING_GLOBAL_FLAGS: &[&str] = &[
     "--session",
     "--session-name",
@@ -652,7 +652,6 @@ const VALUE_TAKING_GLOBAL_FLAGS: &[&str] = &[
     "--model",
     "--max-output",
     "--max-sessions",
-    "--timeout",
     "--idle-timeout",
     "--screenshot-dir",
     "--screenshot-format",
@@ -674,17 +673,24 @@ const VALUE_TAKING_GLOBAL_FLAGS: &[&str] = &[
     "-p",
 ];
 
+/// 取值为可选的全局选项（`--restore [name]`）：裸写合法，紧跟的非选项 token 视为取值。
+const OPTIONAL_VALUE_GLOBAL_FLAGS: &[&str] = &["--restore"];
+
 /// 提取 agent-browser 的子命令名（`--` 之前第一个位置参数，跳过已知带值全局选项）。
 #[must_use]
 pub fn command_name(pass: &[String]) -> Option<&str> {
     let mut iter = before_double_dash(pass).peekable();
     while let Some(arg) = iter.next() {
         let text = arg.as_str();
-        if text == "--" {
-            break;
-        }
         if text.starts_with('-') {
             if !text.contains('=') && VALUE_TAKING_GLOBAL_FLAGS.contains(&text) {
+                let _ = iter.next();
+            } else if !text.contains('=')
+                && OPTIONAL_VALUE_GLOBAL_FLAGS.contains(&text)
+                && iter.peek().is_some_and(|value| !value.starts_with('-'))
+            {
+                // 可选值选项（如 `--restore [name]`）只在紧跟非选项 token 时消费它，
+                // 否则会把真正的子命令（如 `close`）误判成取值。
                 let _ = iter.next();
             }
             continue;
@@ -911,10 +917,14 @@ pub fn build_plan(input: &PlanInput<'_>) -> Plan {
         plan.bootstrap_profile = true;
         return plan;
     }
+    // 不变量：`profile_node` 已选中时 `profile_path` 必然存在——`abw` 只在解析出托管
+    // profile 路径后才把该值传入，信息命令与 close 命令在上面的分支已经返回。
+    // 走到这里说明调用方违反了该不变量，不做隐式降级以外的事情（保持显式 Disabled）。
     build(pass.clone(), false, false, LaunchMode::Disabled)
 }
 
-/// 不消费取值、但会影响 agent-browser 会话/启动配置的全局布尔选项。
+/// 不消费取值、但会影响 agent-browser 会话/启动配置的全局布尔选项（同上按
+/// `agent-browser --help` 0.45.1 的 Options 段核对）。
 const BOOLEAN_GLOBAL_FLAGS: &[&str] = &[
     "--headed",
     "--webgpu",
@@ -931,6 +941,7 @@ const BOOLEAN_GLOBAL_FLAGS: &[&str] = &[
     "--confirm-interactive",
     "--no-auto-dialog",
     "--relaunch",
+    "--annotate",
     "--json",
     "--debug",
     "--verbose",
@@ -952,13 +963,12 @@ pub fn build_profile_bootstrap_argv(argv: &[String], state_path: &str) -> Vec<St
     let mut iter = before_double_dash(argv).peekable();
     while let Some(arg) = iter.next() {
         let text = arg.as_str();
-        if text == "--" {
-            break;
-        }
         if !text.starts_with('-') {
             continue;
         }
         if VALUE_TAKING_GLOBAL_FLAGS.contains(&text) {
+            // 取值可能以 `-` 开头（如负值），因此无条件吞掉下一个 token；
+            // 只有 `--` 之前的内容会被扫描，不会越界到透传段。
             options.push(arg.clone());
             if let Some(value) = iter.next() {
                 options.push(value.clone());
@@ -966,9 +976,20 @@ pub fn build_profile_bootstrap_argv(argv: &[String], state_path: &str) -> Vec<St
             continue;
         }
         if let Some((name, _)) = text.split_once('=')
-            && VALUE_TAKING_GLOBAL_FLAGS.contains(&name)
+            && (VALUE_TAKING_GLOBAL_FLAGS.contains(&name)
+                || OPTIONAL_VALUE_GLOBAL_FLAGS.contains(&name))
         {
             options.push(arg.clone());
+            continue;
+        }
+        if OPTIONAL_VALUE_GLOBAL_FLAGS.contains(&text) {
+            // `--restore [name]`：与 agent-browser 的贪婪解析保持一致，
+            // 紧跟的非选项 token 视为 restore key。
+            options.push(arg.clone());
+            let takes_value = iter.peek().is_some_and(|value| !value.starts_with('-'));
+            if takes_value && let Some(value) = iter.next() {
+                options.push(value.clone());
+            }
             continue;
         }
         if BOOLEAN_GLOBAL_FLAGS.contains(&text) {
@@ -1198,6 +1219,96 @@ mod tests {
     }
 
     #[test]
+    fn profile_bootstrap_argv_carries_optional_and_boolean_global_flags() {
+        // `--restore [name]` 是可选值全局选项：裸写与带值都必须进入 bootstrap，
+        // 否则预启动 session 的 restore key 会与用户命令不一致。
+        let with_name = args(&[
+            "--profile",
+            "/p",
+            "--session",
+            "s1",
+            "--restore",
+            "mykey",
+            "open",
+            "https://x",
+        ]);
+        assert_eq!(
+            build_profile_bootstrap_argv(&with_name, "/s.json"),
+            args(&[
+                "--profile",
+                "/p",
+                "--session",
+                "s1",
+                "--restore",
+                "mykey",
+                "state",
+                "load",
+                "/s.json"
+            ])
+        );
+
+        // 裸写 `--restore` 后面紧跟另一个全局选项时，不得把该选项吞成 restore key。
+        let bare = args(&["--profile", "/p", "--restore", "--headed", "open", "https://x"]);
+        assert_eq!(
+            build_profile_bootstrap_argv(&bare, "/s.json"),
+            args(&["--profile", "/p", "--restore", "--headed", "state", "load", "/s.json"])
+        );
+
+        // 等号写法的全局布尔/可选值选项同样保留。
+        let equals = args(&["--profile", "/p", "--restore=k1", "--annotate", "screenshot"]);
+        assert_eq!(
+            build_profile_bootstrap_argv(&equals, "/s.json"),
+            args(&["--profile", "/p", "--restore=k1", "--annotate", "state", "load", "/s.json"])
+        );
+
+        // 子命令私有选项（`--timeout` 仅属 webmcp/flow）不属于全局 launch 配置，不得混入；
+        // `--capture` 是全局选项，必须保留并带上取值。
+        let command_only = args(&[
+            "--profile",
+            "/p",
+            "open",
+            "https://x",
+            "--timeout",
+            "5000",
+            "--capture",
+            "flow",
+        ]);
+        assert_eq!(
+            build_profile_bootstrap_argv(&command_only, "/s.json"),
+            args(&["--profile", "/p", "--capture", "flow", "state", "load", "/s.json"])
+        );
+    }
+
+    #[test]
+    fn profile_node_with_auto_session_inserts_after_profile_value() {
+        let parsed = parse_args(&args(&[
+            "--profile",
+            "node:mac-2",
+            "--session-scope",
+            "cwd",
+            "open",
+            "https://x",
+        ]))
+        .unwrap();
+        let mut inp = input(&parsed, "/s.json");
+        inp.profile_path = Some("/p");
+        inp.auto_session = Some("abw-cwd-abc123");
+        let plan = build_plan(&inp);
+        assert_eq!(
+            plan.argv,
+            args(&["--profile", "/p", "--session", "abw-cwd-abc123", "open", "https://x"])
+        );
+        assert_eq!(plan.session.as_deref(), Some("abw-cwd-abc123"));
+        assert!(plan.bootstrap_profile);
+
+        // bootstrap 同样必须带上自动推导的 session，否则会预启动另一个 session。
+        assert_eq!(
+            build_profile_bootstrap_argv(&plan.argv, "/s.json"),
+            args(&["--profile", "/p", "--session", "abw-cwd-abc123", "state", "load", "/s.json"])
+        );
+    }
+
+    #[test]
     fn session_scope_auto_session_is_injected_but_explicit_session_wins() {
         let parsed = parse_args(&args(&[
             "--state",
@@ -1300,6 +1411,10 @@ mod tests {
             (args(&["--enable", "close", "open", "https://x"]), false, false),
             (args(&["--screenshot-dir", "close", "open", "https://x"]), false, false),
             (args(&["--input-mode", "close", "open", "https://x"]), false, false),
+            // 可选值全局选项 `--restore [name]`：带值时必须跳过取值再找子命令。
+            (args(&["--restore", "k1", "close"]), true, false),
+            (args(&["--restore=k1", "close"]), true, false),
+            (args(&["--restore", "close"]), false, false),
         ];
         for (pass, close, all) in cases {
             assert_eq!(is_close_command(&pass), close, "pass={pass:?}");

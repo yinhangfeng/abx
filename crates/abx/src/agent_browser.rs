@@ -111,21 +111,52 @@ impl AgentBrowser {
     ///
     /// 进程无法启动、超时或退出码非 0 时返回错误。
     pub fn run_output_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<String> {
+        self.run_bounded(args, timeout, true)
+    }
+
+    /// 执行子进程但不向 stdout 输出任何内容（用于 profile bootstrap，避免污染用户命令输出）。
+    ///
+    /// 与 [`Self::run_output_with_timeout`] 一样受 `timeout` 约束：agent-browser 卡在
+    /// daemon 启动或等确认时不能把 `abw` 永久挂住。
+    ///
+    /// # Errors
+    ///
+    /// 进程无法启动、超时或退出码非 0 时返回错误（附 stderr 摘要）。
+    pub fn run_quiet(&self, args: &[String], timeout: Duration) -> Result<()> {
+        self.run_bounded(args, timeout, false).map(|_| ())
+    }
+
+    /// 统一的带超时子进程执行：`capture_stdout` 为 true 时返回 stdout，否则丢弃。
+    fn run_bounded<S: AsRef<std::ffi::OsStr>>(
+        &self,
+        args: &[S],
+        timeout: Duration,
+        capture_stdout: bool,
+    ) -> Result<String> {
+        let command_text = args
+            .iter()
+            .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut child = Command::new(&self.path)
             .args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdout(if capture_stdout { Stdio::piped() } else { Stdio::null() })
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("执行 agent-browser 失败: {}", self.path.display()))?;
-        let stdout_pipe = child.stdout.take().context("读取 agent-browser stdout 失败")?;
+        let stdout_reader = if capture_stdout {
+            let pipe = child.stdout.take().context("读取 agent-browser stdout 失败")?;
+            Some(std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut reader = std::io::BufReader::new(pipe);
+                let _ = reader.read_to_end(&mut buf);
+                buf
+            }))
+        } else {
+            None
+        };
         let stderr_pipe = child.stderr.take().context("读取 agent-browser stderr 失败")?;
-        let stdout_reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut reader = std::io::BufReader::new(stdout_pipe);
-            let _ = reader.read_to_end(&mut buf);
-            buf
-        });
         let stderr_reader = std::thread::spawn(move || {
             let mut buf = Vec::new();
             let mut reader = std::io::BufReader::new(stderr_pipe);
@@ -140,53 +171,28 @@ impl AgentBrowser {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
+                if let Some(reader) = stdout_reader {
+                    let _ = reader.join();
+                }
                 let _ = stderr_reader.join();
                 return Err(anyhow!(
-                    "agent-browser {} 执行超时（{}s）",
-                    args.join(" "),
+                    "agent-browser {command_text} 执行超时（{}s）",
                     timeout.as_secs_f64()
                 ));
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let stdout = stdout_reader.join().unwrap_or_default();
+        let stdout = stdout_reader.and_then(|reader| reader.join().ok()).unwrap_or_default();
         let stderr = stderr_reader.join().unwrap_or_default();
         if !status.success() {
             let stderr = String::from_utf8_lossy(&stderr);
             return Err(anyhow!(
-                "agent-browser {} 退出码 {:?}: {}",
-                args.join(" "),
+                "agent-browser {command_text} 退出码 {:?}: {}",
                 status.code(),
                 truncate(stderr.trim(), 300)
             ));
         }
         Ok(String::from_utf8_lossy(&stdout).into_owned())
-    }
-
-    /// 执行子进程但不向 stdout 输出任何内容（用于 profile bootstrap，避免污染用户命令输出）。
-    ///
-    /// # Errors
-    ///
-    /// 进程无法启动或退出码非 0 时返回错误（附 stderr 摘要）。
-    pub fn run_quiet(&self, args: &[String]) -> Result<()> {
-        let output = Command::new(&self.path)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .with_context(|| format!("执行 agent-browser 失败: {}", self.path.display()))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!(
-                "agent-browser {} 退出码 {:?}: {}",
-                args.join(" "),
-                output.status.code(),
-                truncate(stderr.trim(), 300)
-            ));
-        }
-        Ok(())
     }
 
     /// 取 `agent-browser --version` 输出（用于 doctor）。

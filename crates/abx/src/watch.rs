@@ -55,7 +55,7 @@ async fn tick_all(
     querier: &dyn SessionQuerier,
     injector: &dyn CookieInjector,
 ) -> Result<TickReport> {
-    let loaded_sources = load_all_source_cookies(loaded, false)?;
+    let loaded_sources = load_all_source_cookies(loaded, false);
     let mut tick_report = TickReport {
         dry_run,
         state_rebuilt: loaded_sources.rebuilt,
@@ -138,10 +138,13 @@ pub async fn tick_for_source(
             return Ok(tick_report);
         }
     };
+    let legacy_matches_source =
+        crate::cookie_sync::default_source(loaded).as_deref() == Some(source);
     let opts = ManagedInjectOpts {
         active_sessions: &active,
         cookies: &cookies,
         cookie_source: cookie_source.as_deref(),
+        legacy_matches_source,
         querier,
         injector,
         dry_run,
@@ -522,6 +525,19 @@ mod tests {
         assert_eq!(sessions, vec!["mac-session", "s3"]);
         assert!(
             report.report.skipped.iter().any(|s| s.session == "s1" && s.reason == "other-source")
+        );
+
+        // --source <当前默认 uid> 时，升级前未记录 cookieSource 的旧 session（s1/s2）仍归属
+        // 该 source：它们用的是 `<cache>/state.json`，正是该 source 的快照。
+        let injector = FakeInjector::default();
+        let report =
+            tick_for_source(&loaded, Some("mac-1"), false, &querier, &injector).await.unwrap();
+        let mut sessions: Vec<&str> =
+            report.report.injected.iter().filter_map(|e| e.session.as_deref()).collect();
+        sessions.sort_unstable();
+        assert_eq!(sessions, vec!["s1", "s2"], "{:?}", report.report.skipped);
+        assert!(
+            report.report.skipped.iter().any(|s| s.session == "s3" && s.reason == "other-source")
         );
     }
 

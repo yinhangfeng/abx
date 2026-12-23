@@ -566,7 +566,19 @@ fn write_fake_browser(path: &Path) {
 
     fs::write(
         path,
-        "#!/bin/sh\nif [ -n \"$FAKE_ARGV\" ]; then printf '%s\\n' \"$@\" > \"$FAKE_ARGV\"; fi\nif [ -n \"$FAKE_SLEEP\" ]; then sleep \"$FAKE_SLEEP\"; fi\nexit \"${FAKE_EXIT:-0}\"\n",
+        "#!/bin/sh\n\
+if [ \"$1\" = \"session\" ] && [ \"$2\" = \"list\" ]; then\n\
+  if [ -n \"$FAKE_LIST_FAIL\" ]; then printf 'boom\\n' >&2; exit 1; fi\n\
+  if [ -n \"$FAKE_LIST_ACTIVE\" ]; then\n\
+    printf '{\"success\":true,\"data\":{\"sessions\":[\"%s\"]}}\\n' \"$FAKE_LIST_ACTIVE\"\n\
+  else\n\
+    printf '{\"success\":true,\"data\":{\"sessions\":[]}}\\n'\n\
+  fi\n\
+  exit 0\n\
+fi\n\
+if [ -n \"$FAKE_ARGV\" ]; then printf '%s\\n' \"$@\" > \"$FAKE_ARGV\"; fi\n\
+if [ -n \"$FAKE_SLEEP\" ]; then sleep \"$FAKE_SLEEP\"; fi\n\
+exit \"${FAKE_EXIT:-0}\"\n",
     )
     .unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -609,6 +621,7 @@ fn write_recording_fake_browser(path: &Path) {
         path,
         "#!/bin/sh\n\
 if [ \"$1\" = \"session\" ] && [ \"$2\" = \"list\" ]; then\n\
+  if [ -n \"$FAKE_LIST_FAIL\" ]; then printf 'boom\\n' >&2; exit 1; fi\n\
   if [ -n \"$FAKE_ACTIVE_SESSION\" ]; then\n\
     printf '{\"success\":true,\"data\":{\"sessions\":[\"%s\"]}}\\n' \"$FAKE_ACTIVE_SESSION\"\n\
   else\n\
@@ -676,10 +689,14 @@ fn mark_default_source(home: &Path, source_id: &str) {
 }
 
 #[cfg(unix)]
-#[expect(clippy::unwrap_used, reason = "测试辅助函数：准备/读取数据失败即 panic")]
 fn read_argv(home: &Path) -> Vec<String> {
     let path = home.join("argv.txt");
-    fs::read_to_string(path).unwrap().lines().map(str::to_string).collect()
+    // 文件不存在表示「没有调用过用户命令」（例如 strict 失败提前退出）。
+    match fs::read_to_string(path) {
+        Ok(text) => text.lines().map(str::to_string).collect(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => panic!("读取 argv.txt 失败: {err}"),
+    }
 }
 
 #[cfg(unix)]
@@ -989,6 +1006,173 @@ fn abw_profile_node_reuses_active_session_and_rejects_conflicts() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(read_browser_calls(home.path()), Vec::<Vec<String>>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_profile_node_without_session_registers_default_session() {
+    let home = tempfile::tempdir().unwrap();
+    write_node_config(home.path(), "sink");
+    let fake = home.path().join("fake-agent-browser");
+    write_recording_fake_browser(&fake);
+    create_source_sidecar(home.path(), "mac-1", &[(".example.com", "sid", "one", 1)]);
+    mark_default_source(home.path(), "mac-1");
+
+    // 未显式 --session、未设置 AGENT_BROWSER_SESSION / --session-scope：实际挂到 agent-browser
+    // 的 `default` session，必须与显式 session 一样写注册表，否则 watcher 无法增量注入。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .args(["--profile", "node:mac-1", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["default"]["profile"], "node:mac-1");
+    assert_eq!(registry["sessions"]["default"]["cookieSource"], "mac-1");
+    assert_eq!(registry["sessions"]["default"]["cookieSync"], true);
+    assert_eq!(registry["sessions"]["default"]["kind"], "managed");
+
+    // 同一 profile 被活跃的 default session 占用时，另一个 session 必须被拒绝。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ACTIVE_SESSION", "default")
+        .args(["--profile", "node:mac-1", "--session", "other", "open"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("已被活跃 session `default` 占用"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_profile_node_fails_closed_when_session_list_unavailable() {
+    let home = tempfile::tempdir().unwrap();
+    write_node_config(home.path(), "sink");
+    let fake = home.path().join("fake-agent-browser");
+    write_recording_fake_browser(&fake);
+    create_source_sidecar(home.path(), "mac-1", &[(".example.com", "sid", "one", 1)]);
+    mark_default_source(home.path(), "mac-1");
+
+    // 无法确认活跃 session 时，不允许对托管 profile 并发启动（Chrome 同一 user-data-dir
+    // 并发会直接失败甚至损坏 profile），必须 fail-closed。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_LIST_FAIL", "1")
+        .args(["--profile", "node:mac-1", "--session", "s1", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("无法确认 session 活跃状态"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(read_browser_calls(home.path()), Vec::<Vec<String>>::new());
+
+    // 非 profile 模式的旧降级行为保持不变：探测失败只影响是否重复注入 --state。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_LIST_FAIL", "1")
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--state", "node:mac-1", "--session", "s2", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_profile_node_plain_and_disabled_commands_keep_ownership_metadata() {
+    let home = tempfile::tempdir().unwrap();
+    write_node_config(home.path(), "sink");
+    let fake = home.path().join("fake-agent-browser");
+    write_recording_fake_browser(&fake);
+    create_source_sidecar(home.path(), "mac-1", &[(".example.com", "sid", "one", 1)]);
+    mark_default_source(home.path(), "mac-1");
+
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .args(["--profile", "node:mac-1", "--session", "s1", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // 显式 --no-cookie-sync：归属元数据保留（仍是同一个托管 profile），
+    // 但 cookieSync 必须置 false，否则 watcher 会继续向用户明确关闭同步的 session 注入。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ACTIVE_SESSION", "s1")
+        .args(["--session", "s1", "--no-cookie-sync", "snapshot"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s1"]["profile"], "node:mac-1");
+    assert_eq!(registry["sessions"]["s1"]["cookieSource"], "mac-1");
+    assert_eq!(registry["sessions"]["s1"]["cookieSync"], false);
+    assert_eq!(registry["sessions"]["s1"]["kind"], "managed");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_profile_node_equals_form_registers_managed_profile() {
+    let home = tempfile::tempdir().unwrap();
+    write_node_config(home.path(), "sink");
+    let fake = home.path().join("fake-agent-browser");
+    write_recording_fake_browser(&fake);
+    create_source_sidecar(home.path(), "mac-1", &[(".example.com", "sid", "one", 1)]);
+    mark_default_source(home.path(), "mac-1");
+
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--profile=node:mac-1", "--session", "s1", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let profile_dir = home.path().join(".local/share/abx/profiles/node/mac-1");
+    let canonical = fs::canonicalize(&profile_dir).unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        read_argv(home.path()),
+        vec![
+            "--profile".to_string(),
+            canonical,
+            "--session".to_string(),
+            "s1".to_string(),
+            "open".to_string(),
+            "https://x".to_string(),
+        ]
+    );
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s1"]["profile"], "node:mac-1");
+    assert_eq!(registry["sessions"]["s1"]["cookieSource"], "mac-1");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_info_commands_with_node_selector_stay_pure() {
+    let home = tempfile::tempdir().unwrap();
+    write_node_config(home.path(), "sink");
+    let fake = home.path().join("fake-agent-browser");
+    write_recording_fake_browser(&fake);
+
+    // 信息命令不校验 source 可用性、不刷新/创建 state、不建托管 profile 目录、不写注册表。
+    for args in [
+        vec!["--profile", "node:missing", "skills", "get", "core"],
+        vec!["--state", "node:missing", "session", "id"],
+        vec!["--profile", "node:mac-1", "--help"],
+    ] {
+        let out = abw(home.path()).env("ABX_AGENT_BROWSER", &fake).args(&args).output().unwrap();
+        assert!(out.status.success(), "{args:?} stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(!home.path().join(".local/share/abx/profiles").exists());
+    assert!(!home.path().join(".cache/abx/sessions.json").exists());
+    assert!(!home.path().join(".cache/abx/states").exists());
 }
 
 #[cfg(unix)]
