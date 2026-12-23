@@ -3510,15 +3510,30 @@ fn read_cdp_value(path: &Path) -> String {
     argv[idx + 1].to_string()
 }
 
+/// 连接并回显一次。`abx connect` / `--node` 的本地监听可能先于上游隧道就绪，
+/// 首次读写会 `ConnectionReset`，因此在超时内重试，避免把启动竞态当成功能失败。
 #[cfg(unix)]
-#[expect(clippy::unwrap_used, reason = "端到端测试：准备/断言失败即 panic")]
 fn echo_roundtrip(port: u16, payload: &[u8]) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    stream.write_all(payload).unwrap();
-    let mut buf = vec![0_u8; payload.len()];
-    stream.read_exact(&mut buf).unwrap();
-    assert_eq!(&buf, payload);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let attempt = (|| -> std::io::Result<Vec<u8>> {
+            let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200))?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.write_all(payload)?;
+            let mut buf = vec![0_u8; payload.len()];
+            stream.read_exact(&mut buf)?;
+            Ok(buf)
+        })();
+        match attempt {
+            Ok(buf) if buf == payload => return,
+            Ok(buf) => panic!("回显内容不匹配（127.0.0.1:{port}）: {buf:?}"),
+            Err(err) if Instant::now() >= deadline => {
+                panic!("回显超时（127.0.0.1:{port}）: {err}");
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -4301,13 +4316,7 @@ fn hub_auto_migrates_and_acts_as_client_for_nodes_and_connect() {
             .unwrap(),
     );
     wait_port_open(local_addr.parse().unwrap(), Duration::from_secs(5), "abx connect 本地监听");
-    let mut stream = TcpStream::connect(("127.0.0.1", local_port)).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    stream.write_all(b"hub-connect").unwrap();
-    let mut buf = [0_u8; 11];
-    stream.read_exact(&mut buf).unwrap();
-    assert_eq!(&buf, b"hub-connect");
-    drop(stream);
+    echo_roundtrip(local_port, b"hub-connect");
     drop(connect_child);
 
     // 客户端命令不会改写已迁移的 hub 配置（幂等）。
