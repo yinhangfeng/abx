@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abx"
-version = "0.2.0-alpha.19"
+version = "0.2.0-alpha.20"
 dependencies = [
  "abx-core",
  "anyhow",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "abx-core"
-version = "0.2.0-alpha.19"
+version = "0.2.0-alpha.20"
 dependencies = [
  "serde",
  "serde_json",
