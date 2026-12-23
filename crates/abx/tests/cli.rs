@@ -4563,6 +4563,134 @@ fn abw_state_node_rejects_switching_source_on_active_session() {
 
 #[cfg(unix)]
 #[test]
+fn abw_state_node_rejects_unknown_source_on_active_session() {
+    let home = tempfile::tempdir().unwrap();
+    write_node_config(home.path(), "sink");
+    let fake = home.path().join("fake-agent-browser");
+    write_recording_fake_browser(&fake);
+    create_source_sidecar(home.path(), "mac-1", &[(".example.com", "sid", "abc", 1)]);
+    mark_default_source(home.path(), "mac-1");
+
+    // 外部目标建立的活跃 session：注册表没有 cookieSource，不能把它“认领”为 mac-1。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--remote", "9222", "--session", "s9", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .env("FAKE_ACTIVE_SESSION", "s9")
+        .args(["--state", "node:mac-1", "--session", "s9", "snapshot"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("未记录其 Cookie 来源"), "{stderr}");
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s9"]["kind"], "external", "{registry}");
+    assert_eq!(registry["sessions"]["s9"]["cookieSync"], false, "{registry}");
+    assert!(registry["sessions"]["s9"].get("cookieSource").is_none(), "{registry}");
+
+    // 完全没有注册记录的活跃 session（旧版本 / 普通命令启动）同样拒绝。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--session", "su", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .env("FAKE_ACTIVE_SESSION", "su")
+        .args(["--state", "node:mac-1", "--session", "su", "snapshot"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("未记录其 Cookie 来源"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let registry = read_registry(home.path());
+    assert!(registry["sessions"].get("su").is_none(), "{registry}");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_no_cookie_sync_keeps_external_kind_when_active() {
+    let home = tempfile::tempdir().unwrap();
+    write_node_config(home.path(), "sink");
+    let fake = home.path().join("fake-agent-browser");
+    write_recording_fake_browser(&fake);
+
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--remote", "9222", "--session", "s8", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .env("FAKE_ACTIVE_SESSION", "s8")
+        .args(["--no-cookie-sync", "--session", "s8", "snapshot"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s8"]["kind"], "external", "{registry}");
+    assert_eq!(registry["sessions"]["s8"]["cookieSync"], false, "{registry}");
+}
+
+#[cfg(unix)]
+#[test]
+fn abw_active_profile_session_rejects_switching_to_external_target() {
+    let home = tempfile::tempdir().unwrap();
+    write_node_config(home.path(), "sink");
+    let fake = home.path().join("fake-agent-browser");
+    write_recording_fake_browser(&fake);
+    create_source_sidecar(home.path(), "mac-1", &[(".example.com", "sid", "abc", 1)]);
+    mark_default_source(home.path(), "mac-1");
+
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .args(["--profile", "node:mac-1", "--session", "s1", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // 活跃 session 仍占用托管 profile：不允许直接切到外部目标，否则 profile 占用
+    // 记录会被提前清空，别的 session 可能并发启动同一 user-data-dir。
+    let out = abw(home.path())
+        .env("ABX_AGENT_BROWSER", &fake)
+        .env("FAKE_ARGV", home.path().join("argv.txt"))
+        .env("FAKE_ACTIVE_SESSION", "s1")
+        .args(["--remote", "9222", "--session", "s1", "open", "https://x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("不能直接切换浏览器目标"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let registry = read_registry(home.path());
+    assert_eq!(registry["sessions"]["s1"]["kind"], "managed", "{registry}");
+    assert_eq!(registry["sessions"]["s1"]["cookieSync"], true, "{registry}");
+    assert_eq!(registry["sessions"]["s1"]["profile"], "node:mac-1", "{registry}");
+    assert_eq!(registry["sessions"]["s1"]["cookieSource"], "mac-1", "{registry}");
+}
+
+#[cfg(unix)]
+#[test]
 fn abw_state_node_without_session_registers_default() {
     let home = tempfile::tempdir().unwrap();
     write_node_config(home.path(), "sink");
