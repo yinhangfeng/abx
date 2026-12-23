@@ -9,7 +9,6 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -291,16 +290,12 @@ fn sync_json_reports_invalid_config_as_error_envelope() {
 
 #[expect(clippy::unwrap_used, reason = "测试辅助函数：分配端口失败即 panic")]
 fn free_port() -> u16 {
-    // 不要用 `bind(0)`：内核可能把同一个临时端口同时分给本进程的 echo server，
-    // 导致随后启动的 hub 绑定失败。这里在非临时端口段内顺序探测并进程内去重。
+    // 用内核分配临时端口，保证 nextest 的多测试进程之间也不会拿到同一个端口；
+    // 进程内再去重，避免先后两次拿到同一个刚释放的端口（hub/node 抢同一端口）。
     static ALLOCATED: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
-    static NEXT: AtomicU16 = AtomicU16::new(20_000);
     loop {
-        let port = NEXT.fetch_add(1, Ordering::Relaxed);
-        assert!(port <= 30_000, "测试端口段已耗尽");
-        let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) else {
-            continue;
-        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
         drop(listener);
         let mut guard = ALLOCATED.lock().unwrap();
         if guard.get_or_insert_with(HashSet::new).insert(port) {
