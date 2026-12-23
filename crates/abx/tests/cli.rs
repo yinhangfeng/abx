@@ -550,6 +550,19 @@ fn abw(home: &Path) -> Command {
     cmd
 }
 
+/// 只断言参数/配置校验的用例用这个：把 agent-browser 指向假可执行文件，避免在未安装
+/// agent-browser 的环境（CI runner）里在解析阶段就退出 127，掩盖真正的校验结果。
+#[cfg(unix)]
+fn abw_with_fake_browser(home: &Path) -> Command {
+    let fake = home.join("fake-agent-browser");
+    if !fake.exists() {
+        write_fake_browser(&fake);
+    }
+    let mut cmd = abw(home);
+    cmd.env("ABX_AGENT_BROWSER", &fake);
+    cmd
+}
+
 #[cfg(unix)]
 #[expect(clippy::unwrap_used, reason = "测试辅助函数：准备配置文件失败即 panic")]
 fn write_node_config(home: &Path, cookie_sync: &str) {
@@ -2814,6 +2827,7 @@ fn abw_skill_uninstall_preserves_unmanaged_file() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "USER OWN SKILL");
 }
 
+#[cfg(unix)]
 #[test]
 fn abw_help_and_node_requires_hub_config() {
     let out = Command::new(env!("CARGO_BIN_EXE_abw")).arg("--help").output().unwrap();
@@ -2831,7 +2845,10 @@ fn abw_help_and_node_requires_hub_config() {
     assert!(skill_help.contains("--force"), "{skill_help}");
 
     let home = tempfile::tempdir().unwrap();
-    let out = abw(home.path()).args(["--node", "mac-1", "open", "https://x"]).output().unwrap();
+    let out = abw_with_fake_browser(home.path())
+        .args(["--node", "mac-1", "open", "https://x"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("abx node hub add"), "{stderr}");
@@ -4304,6 +4321,7 @@ fn hub_auto_migrates_and_acts_as_client_for_nodes_and_connect() {
     drop(echo_thread);
 }
 
+#[cfg(unix)]
 #[test]
 fn abw_query_and_node_require_config_with_exit_code_two() {
     let home = tempfile::tempdir().unwrap();
@@ -4325,7 +4343,7 @@ fn abw_query_and_node_require_config_with_exit_code_two() {
     let missing_key = abw(home.path()).args(["nodes", "--json"]).output().unwrap();
     assert_eq!(missing_key.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&missing_key.stderr).contains("node_key"));
-    let node_missing_key = abw(home.path())
+    let node_missing_key = abw_with_fake_browser(home.path())
         .args(["--node", "win11/leaf", "open", "https://example.com"])
         .output()
         .unwrap();
