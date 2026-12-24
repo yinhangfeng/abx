@@ -115,7 +115,7 @@ npm install -g agent-browser
 从 0.2.0 起同时发布到 crates.io，`cargo install abx` 会安装 `abx` 与 `abw` 两个二进制：
 
 ```bash
-cargo install abx --version 0.2.0-alpha.23 --locked
+cargo install abx --version 0.2.0-alpha.25 --locked
 abx --version
 abw --version
 ```
@@ -352,7 +352,7 @@ just test         # cargo nextest run --workspace --all-features
 just lint
 ```
 
-当前测试 226 个（`abx-core` 66、`abx` 单元 121、CLI 集成 39）。npm 打包演练（无需登录，仅 dry-run）：
+当前测试 356 个（`abx-core` 80、`abx` lib 183、`abx` bin 2、CLI 集成 89、uid 边界 2）。npm 打包演练（无需登录，仅 dry-run）：
 
 ```bash
 cd npm/abx-cli && npm pack --dry-run

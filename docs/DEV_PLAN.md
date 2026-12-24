@@ -484,5 +484,13 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] P3：移除 pending 匹配的 `unreachable!()`；`CookieRefreshFailed` 透传；节点选择器歧义报错；`Target` Debug 脱敏 token；CLI `--node` 空值即参数错误、`status` 时间改 UTC；启动顺序改为先注册 watcher 再首推。
 - [x] 测试：357 项全绿（abx lib 184、bin 2、CLI 89、abx-core 80、uid 边界 2）；新增 nonce 重放、事件过滤、签名同尺寸变更、动态能力、TTL 非法值、CLI 空选择器/错误 envelope、退避 7 档断言。
 - [x] 文档：README / DESIGN / PRD / ADR 0027 / 0028 / SKILL 同步。
-- [ ] Win11（WSL）同 commit 双端验证：fmt/clippy/test/nextest/typos/taplo/`cargo deny check`。
-- [ ] 打 tag `v0.2.0-alpha.24`、发布并校验 npm/GitHub Release。
+- [x] Win11（WSL）同 commit 双端验证：fmt/clippy/test/nextest/typos/taplo/`cargo deny check`。
+- [x] 打 tag `v0.2.0-alpha.24`、发布并校验 npm/GitHub Release/crates.io。
+
+### v0.2.0-alpha.25 init 不再安装 abw（2026-12-24）
+
+- [x] `abx init` 只安装 skill，不再复制或软链 `~/.local/bin/abw`；`abw` 与 `abx` 统一由安装渠道提供。
+- [x] 删除仅供旧安装逻辑使用的 `ensure_abw_installed` / `install_abw_link` 及 `System::{copy_file, read_link, symlink_if_absent}`。
+- [x] 新增 `init_does_not_touch_local_abw`；全量测试 356 项全绿（abx lib 183、bin 2、CLI 89、abx-core 80、uid 边界 2）。
+- [x] 文档：DESIGN 移除 `~/.local/bin/abw` 条目，DEV_PLAN 同步。
+- [ ] 打 tag `v0.2.0-alpha.25`、发布并校验 npm/GitHub Release/crates.io。
