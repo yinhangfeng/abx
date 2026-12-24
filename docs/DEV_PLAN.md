@@ -493,4 +493,4 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] 删除仅供旧安装逻辑使用的 `ensure_abw_installed` / `install_abw_link` 及 `System::{copy_file, read_link, symlink_if_absent}`。
 - [x] 新增 `init_does_not_touch_local_abw`；全量测试 356 项全绿（abx lib 183、bin 2、CLI 89、abx-core 80、uid 边界 2）。
 - [x] 文档：DESIGN 移除 `~/.local/bin/abw` 条目，DEV_PLAN 同步。
-- [ ] 打 tag `v0.2.0-alpha.25`、发布并校验 npm/GitHub Release/crates.io。
+- [x] 打 tag `v0.2.0-alpha.25`、发布并校验 npm/GitHub Release/crates.io。
