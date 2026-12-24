@@ -115,6 +115,7 @@ fn abx_help_lists_subcommands() {
         "init",
         "uninstall",
         "sync",
+        "cookie",
         "watch",
         "inject",
         "agentcookie",
@@ -126,6 +127,19 @@ fn abx_help_lists_subcommands() {
         "connect",
     ] {
         assert!(stdout.contains(sub), "help 缺少子命令 {sub}: {stdout}");
+    }
+}
+
+#[test]
+fn abx_cookie_pull_help_lists_flags() {
+    let out = Command::new(env!("CARGO_BIN_EXE_abx"))
+        .args(["cookie", "pull", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for flag in ["--node", "--hub", "--no-sync", "--json"] {
+        assert!(stdout.contains(flag), "cookie pull help 缺少 {flag}: {stdout}");
     }
 }
 

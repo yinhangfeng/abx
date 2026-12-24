@@ -542,6 +542,20 @@ fn main() -> ExitCode {
             }
         }
     }
+    if plan.refresh_state
+        && let Some(CookieChoice::State(source) | CookieChoice::Profile(source)) = &choice
+    {
+        match auto_pull_source(&loaded, source, parsed.strict_cookie_sync) {
+            Ok(()) => {}
+            Err(err) => {
+                if parsed.strict_cookie_sync {
+                    eprintln!("abw: 自动补拉 cookie 快照失败: {err}");
+                    return ExitCode::from(1);
+                }
+                eprintln!("abw: 警告：自动补拉 cookie 快照失败（使用本地快照）: {err}");
+            }
+        }
+    }
     let mut snapshot_ready = true;
     if plan.refresh_state
         && let Some(options) = &snapshot_options
@@ -1412,13 +1426,15 @@ fn run_list_cookie_sources(loaded: &LoadedConfig, json: bool) -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
-    println!("SOURCE_UID           ABX_DEFAULT  UPDATED_AT  SIDECAR");
+    println!("SOURCE_UID           ABX_DEFAULT  UPDATED_AT  SNAPSHOT_AT  COOKIES  SIDECAR");
     for status in &statuses {
         println!(
-            "{:<20} {:<12} {:<11} {}",
+            "{:<20} {:<12} {:<11} {:<12} {:<8} {}",
             status.id,
             if status.default { "yes" } else { "no" },
             status.updated_at.map_or_else(|| "-".to_string(), |ts| ts.to_string()),
+            status.snapshot_at.map_or_else(|| "-".to_string(), |ts| ts.to_string()),
+            status.cookies.map_or_else(|| "-".to_string(), |n| n.to_string()),
             status.sidecar_db.display(),
         );
     }
@@ -1521,6 +1537,52 @@ fn is_valid_scoped_session_id(id: &str) -> bool {
         && id != "."
         && id != ".."
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// 按 TTL 自动补拉 source 快照；未过期时不做任何网络请求。
+fn auto_pull_source(loaded: &LoadedConfig, source_uid: &str, strict: bool) -> Result<(), String> {
+    let max_age = std::env::var("ABX_COOKIE_MAX_AGE_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(abx::cookie_pull::DEFAULT_MAX_AGE_SECS);
+    if loaded.config.node.hubs.is_empty()
+        && loaded.config.node.role != Some(abx_core::NodeRole::Hub)
+    {
+        // 普通 node 没有任何 hub 时不存在可补拉的远端 source；保持纯离线行为。
+        // hub 角色使用 self-uplink，不依赖 [[node.hubs]]。
+        return Ok(());
+    }
+    if !abx::cookie_pull::is_stale(loaded, source_uid, max_age) {
+        return Ok(());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("初始化补拉运行时失败: {err}"))?;
+    let result = runtime.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            abx::cookie_pull::refresh_source(loaded, source_uid, None),
+        )
+        .await
+    });
+    match result {
+        Ok(Ok(report)) => {
+            eprintln!(
+                "abw: 已自动补拉 source `{}`（{} 条，经由 hub `{}`）",
+                report.source_uid, report.cookies, report.hub
+            );
+            Ok(())
+        }
+        Ok(Err(err)) => Err(format!("{err:#}")),
+        Err(_) => {
+            if strict {
+                Err("自动补拉超时（3s）".to_string())
+            } else {
+                Err("自动补拉超时（3s），继续使用本地快照".to_string())
+            }
+        }
+    }
 }
 
 fn make_plan(

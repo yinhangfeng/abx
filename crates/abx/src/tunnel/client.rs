@@ -107,7 +107,7 @@ pub async fn discover_hub(hub_addr: SocketAddr) -> Result<(String, String)> {
         .context("等待 hub 身份信息超时")?
         .context("读取 hub 身份信息失败")?;
     match response {
-        Some(NodeMessage::HubInfoOk { node_id, node_uid }) => {
+        Some(NodeMessage::HubInfoOk { node_id, node_uid, .. }) => {
             super::enroll::validate_node_id(&node_id)
                 .map_err(|err| anyhow!("hub 返回的显示名无效: {err}"))?;
             super::enroll::validate_node_uid(&node_uid)
@@ -119,6 +119,74 @@ pub async fn discover_hub(hub_addr: SocketAddr) -> Result<(String, String)> {
             Err(anyhow!("hub 返回了意外消息（可能版本过旧，请两端升级到同一版本）: {other:?}"))
         }
         None => Err(anyhow!("hub 在返回身份信息后关闭了连接")),
+    }
+}
+
+/// 查询 hub 声明的控制面能力；旧 hub 返回空列表。
+///
+/// # Errors
+///
+/// hub 不可达、返回错误或响应字段非法时返回错误。
+pub async fn hub_capabilities(hub_addr: SocketAddr) -> Result<Vec<String>> {
+    let mut socket = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr))
+        .await
+        .context("连接 hub 超时")?
+        .with_context(|| format!("连接 hub {hub_addr} 失败"))?;
+    configure_tcp_keepalive(&socket, "node->hub");
+    let req_id = write_request(&mut socket, &NodeMessage::HubInfo).await?;
+    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_reply(&mut socket, &req_id))
+        .await
+        .context("等待 hub 能力信息超时")?
+        .context("读取 hub 能力信息失败")?;
+    match response {
+        Some(NodeMessage::HubInfoOk { capabilities, .. }) => Ok(capabilities),
+        Some(NodeMessage::Error { message, .. }) => Err(anyhow!("hub 拒绝查询能力: {message}")),
+        Some(other) => Err(anyhow!("hub 返回了意外消息: {other:?}")),
+        None => Err(anyhow!("hub 在返回能力信息后关闭了连接")),
+    }
+}
+
+/// 请求 hub 让指定 cookie source 立即补推快照。
+///
+/// # Errors
+///
+/// hub 不可达、身份校验失败、source 离线/未授权或补推失败时返回错误。
+pub async fn request_cookie_refresh(
+    hub_addr: SocketAddr,
+    token: &str,
+    source_node: &str,
+    node_key: &str,
+    target_node: &str,
+) -> Result<(usize, i64)> {
+    let mut socket = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr))
+        .await
+        .context("连接 hub 超时")?
+        .with_context(|| format!("连接 hub {hub_addr} 失败"))?;
+    configure_tcp_keepalive(&socket, "cookie-pull");
+    let req_id = write_request(
+        &mut socket,
+        &NodeMessage::CookieRefresh {
+            token: token.to_string(),
+            source_node: source_node.to_string(),
+            node_key: node_key.to_string(),
+            target_node: target_node.to_string(),
+        },
+    )
+    .await?;
+    let response = tokio::time::timeout(Duration::from_secs(70), read_reply(&mut socket, &req_id))
+        .await
+        .context("等待 cookie 补拉超时")?
+        .context("读取 cookie 补拉结果失败")?;
+    match response {
+        Some(NodeMessage::CookieRefreshOk { cookies, generated_at, .. }) => {
+            Ok((cookies, generated_at))
+        }
+        Some(NodeMessage::Error { message, .. }) => Err(anyhow!("hub 拒绝补拉: {message}")),
+        Some(NodeMessage::CookieRefreshFailed { message, .. }) => {
+            Err(anyhow!("source 补推失败: {message}"))
+        }
+        Some(other) => Err(anyhow!("hub 返回了意外消息: {other:?}")),
+        None => Err(anyhow!("hub 在补拉后关闭了连接")),
     }
 }
 

@@ -336,10 +336,11 @@ where
             fixed_tokens,
         )));
     }
-    // cookie source 后台推送循环（按配置 cookie_sync=source 生效；每次循环实时读取配置）
-    if let (Some(home), Some(path)) = (cookie_home.clone(), config_path.clone()) {
-        tokio::spawn(crate::cookie_sync::run_source_worker(home, path));
-    }
+    // cookie source 事件 watcher（按配置 cookie_sync=source 生效；每次循环实时读取配置）
+    let source_refresh = match (cookie_home.clone(), config_path.clone()) {
+        (Some(home), Some(path)) => Some(crate::cookie_watch::spawn_source_worker(home, path)),
+        _ => None,
+    };
     let relay_limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut hub_tasks = Vec::new();
     for (index, target) in targets.into_iter().enumerate() {
@@ -353,6 +354,7 @@ where
         let node_uid = node_uid.clone();
         let policy = initial_policy.clone();
         let grants = Arc::clone(&state);
+        let source_refresh = source_refresh.clone();
         hub_tasks.push(tokio::spawn(async move {
             maintain_hub_connection(
                 target.uid,
@@ -370,6 +372,7 @@ where
                 config_path,
                 policy,
                 grants,
+                source_refresh,
             )
             .await;
         }));
@@ -534,6 +537,7 @@ async fn maintain_hub_connection(
     config_path: Option<PathBuf>,
     policy: ChromePolicy,
     grants: Arc<NodeState>,
+    source_refresh: Option<crate::cookie_watch::SourceWorkerHandle>,
 ) {
     let scope = format!("node {node_id} → hub {hub_name}");
     let mut backoff = RECONNECT_MIN;
@@ -598,6 +602,7 @@ async fn maintain_hub_connection(
                             config_path.clone(),
                             policy.clone(),
                             Arc::clone(&grants),
+                            source_refresh.clone(),
                         )
                         .await
                     }
@@ -621,6 +626,7 @@ async fn maintain_hub_connection(
                 config_path.clone(),
                 policy.clone(),
                 Arc::clone(&grants),
+                source_refresh.clone(),
             )
             .await
         };
@@ -729,6 +735,7 @@ async fn hub_session(
     config_path: Option<PathBuf>,
     policy: ChromePolicy,
     grants: Arc<NodeState>,
+    source_refresh: Option<crate::cookie_watch::SourceWorkerHandle>,
 ) -> Result<()> {
     let mut socket = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr))
         .await
@@ -744,6 +751,7 @@ async fn hub_session(
             node_key: node_key.to_string(),
             listen_port,
             advertise,
+            capabilities: vec![abx_core::NODE_CAP_COOKIE_REFRESH.to_string()],
         },
     )
     .await?;
@@ -948,6 +956,45 @@ async fn hub_session(
                             chrome_ws_path,
                             message,
                         });
+                    }
+                    Some(NodeMessage::CookieRefreshRequest {
+                        request_id,
+                        requester_uid,
+                        requester_node_id,
+                        hub_uid,
+                    }) => {
+                        let tx = outbound_tx.clone();
+                        match source_refresh.clone() {
+                            Some(handle) => {
+                                tokio::spawn(async move {
+                                    let outcome = handle
+                                        .request_refresh(crate::cookie_watch::RefreshRequest {
+                                            requester_uid,
+                                            requester_node_id,
+                                            hub_uid,
+                                        })
+                                        .await;
+                                    let msg = match outcome {
+                                        Ok(outcome) => NodeMessage::CookieRefreshOk {
+                                            request_id,
+                                            cookies: outcome.cookies,
+                                            generated_at: outcome.generated_at,
+                                        },
+                                        Err(err) => NodeMessage::CookieRefreshFailed {
+                                            request_id,
+                                            message: format!("{err:#}"),
+                                        },
+                                    };
+                                    let _ = tx.send(msg);
+                                });
+                            }
+                            None => {
+                                let _ = outbound_tx.send(NodeMessage::CookieRefreshFailed {
+                                    request_id,
+                                    message: "本节点未运行 cookie source worker".to_string(),
+                                });
+                            }
+                        }
                     }
                     Some(NodeMessage::Ping) => {
                         let _ = outbound_tx.send(NodeMessage::Pong);

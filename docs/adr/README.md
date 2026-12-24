@@ -30,3 +30,5 @@
 | [0024](0024-remove-abw-local-cookie-export.md) | 移除 `abw` 本机 Chrome Cookie 导出/注入，保留跨节点快照同步 | 已接受（参数/默认行为部分由 0025 修订） |
 | [0025](0025-abw-profile-node-namespace.md) | `abw` 用 `node:<source-uid>` 区分远端 `--state` 快照与托管 `--profile`，取消隐式默认 source | 已接受 |
 | [0026](0026-abw-cdp-node-scheme.md) | `abw` 删除 `--remote` / `--node`，节点 Chrome 改用 `--cdp node://...`，停止自动注入 `--pin-tab` | 已接受 |
+| [0027](0027-cookie-source-event-watcher.md) | cookie source 改为事件驱动的 fs watcher（对齐 agentcookie） | 已接受 |
+| [0028](0028-cookie-pull-control-plane.md) | sink 主动补拉（pull）走控制面，`abw` 按 TTL 自动补拉 | 已接受 |

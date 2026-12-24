@@ -475,6 +475,20 @@ pub fn approved_key_hash(path: &Path, identity: &str) -> Result<Option<String>> 
         .map(|r| r.key_hash.clone()))
 }
 
+/// 返回已批准节点的当前显示名；未登记/未批准时返回 None。
+///
+/// # Errors
+///
+/// 注册表读写失败时返回错误。
+pub fn approved_display_name(path: &Path, identity: &str) -> Result<Option<String>> {
+    let registry = load(path)?;
+    Ok(registry
+        .nodes
+        .iter()
+        .find(|r| record_matches_identity(r, identity) && r.status == EnrollmentStatus::Approved)
+        .map(|r| r.node_id.clone()))
+}
+
 /// 批准一个待审批节点（也支持重新批准已吊销节点）。`selector` 可为 uid 或当前显示名。
 ///
 /// # Errors

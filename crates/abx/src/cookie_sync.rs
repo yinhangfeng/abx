@@ -3,24 +3,28 @@
 //!
 //! agentcookie 只作为本机读取器，不再配置 source/sink 守护进程或 `shared_secret`。
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
-use abx_core::config::{COOKIE_SINK_PORT, Config, CookieSyncMode};
+#[cfg(test)]
+use abx_core::config::CookieSyncMode;
+use abx_core::config::{COOKIE_SINK_PORT, Config};
 use abx_core::state::{CHROME_EPOCH_OFFSET_SECS, SidecarRow};
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::collections::{BTreeMap, BTreeSet};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::config::LoadedConfig;
 use crate::sync::{unix_now, write_atomic};
 use crate::system::System;
+#[cfg(test)]
 use crate::templates::DEFAULT_CHROME_DB_REL;
 
 /// 原生 cookie 同步协议版本。
@@ -29,10 +33,11 @@ pub const COOKIE_SYNC_VERSION: u32 = 1;
 pub const MAX_COOKIE_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// source 输出状态文件名（位于 `<cache_dir>`）。
 pub const COOKIE_SOURCE_STATE_FILE: &str = "cookie-source-state.json";
+/// sink 侧快照元数据文件名（位于 `~/.agentcookie/sources/<uid>/`）。
+pub const COOKIE_SNAPSHOT_META_FILE: &str = "meta.json";
 /// 钥匙串未授权时给用户的一次性授权提示。
 pub const KEYCHAIN_AUTH_HINT: &str = "请在 macOS 终端运行 `abx agentcookie setup` 完成一次钥匙串授权（会提示输入登录密码），授权后后台会自动恢复同步";
 /// source 后台推送轮询间隔。
-const SOURCE_SCAN_INTERVAL: Duration = Duration::from_secs(3);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(20);
 const SINK_IO_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -604,6 +609,17 @@ pub fn write_source_sidecar(
         }
         std::fs::rename(&tmp, &path)
             .with_context(|| format!("替换 sidecar 失败: {}", path.display()))?;
+        let previous = read_snapshot_meta(home, source_id);
+        let previous_hash = previous.map_or_else(String::new, |meta| meta.snapshot_hash);
+        let meta = CookieSnapshotMeta {
+            source_uid: source_id.to_string(),
+            // 普通 push 不带 source 的导出时间；只有 pull 的 CookieRefreshOk 能给出精确值。
+            generated_at: None,
+            received_at: now_unix_secs,
+            cookies: cookies.len(),
+            snapshot_hash: previous_hash,
+        };
+        let _ = write_snapshot_meta(home, source_id, &meta);
         Ok(())
     })();
     if let Err(err) = result {
@@ -611,6 +627,78 @@ pub fn write_source_sidecar(
         return Err(err);
     }
     Ok(path)
+}
+
+/// sink 侧快照元数据：`generatedAt` 由 pull 精确写入，普通 push 只有 `receivedAt`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieSnapshotMeta {
+    /// source 稳定 uid。
+    pub source_uid: String,
+    /// 快照生成时间（Unix 秒）；普通 push 缺省。
+    #[serde(default)]
+    pub generated_at: Option<i64>,
+    /// sink 最近一次成功收到快照的时间（Unix 秒）。
+    pub received_at: i64,
+    /// 快照 cookie 条数。
+    #[serde(default)]
+    pub cookies: usize,
+    /// 快照内容 hash（可选，便于诊断）。
+    #[serde(default)]
+    pub snapshot_hash: String,
+}
+
+/// 某个 source 的元数据路径。
+#[must_use]
+pub fn snapshot_meta_path(home: &Path, source_id: &str) -> PathBuf {
+    source_sidecar_path(home, source_id).with_file_name(COOKIE_SNAPSHOT_META_FILE)
+}
+
+/// 读取某个 source 的快照元数据；不存在或非法时返回 None。
+#[must_use]
+pub fn read_snapshot_meta(home: &Path, source_id: &str) -> Option<CookieSnapshotMeta> {
+    let text = std::fs::read_to_string(snapshot_meta_path(home, source_id)).ok()?;
+    serde_json::from_str(text.trim()).ok()
+}
+
+/// 写入快照元数据（原子写、0600）。
+///
+/// # Errors
+///
+/// 序列化或原子写失败时返回错误。
+pub fn write_snapshot_meta(home: &Path, source_id: &str, meta: &CookieSnapshotMeta) -> Result<()> {
+    validate_source_id(source_id)?;
+    let path = snapshot_meta_path(home, source_id);
+    let dir = path.parent().context("meta 路径缺少父目录")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("创建目录失败: {}", dir.display()))?;
+    restrict_dir(dir);
+    let json = serde_json::to_string(meta).context("序列化 cookie meta 失败")?;
+    write_atomic(&path, &format!("{json}\n"))
+}
+
+/// 把 pull 返回的精确生成时间补写进 meta；不存在时创建。
+///
+/// # Errors
+///
+/// 写 meta 失败时返回错误。
+pub fn update_snapshot_meta_generated_at(
+    home: &Path,
+    source_id: &str,
+    generated_at: i64,
+    cookies: usize,
+) -> Result<()> {
+    let received_at = unix_now();
+    let mut meta = read_snapshot_meta(home, source_id).unwrap_or(CookieSnapshotMeta {
+        source_uid: source_id.to_string(),
+        generated_at: None,
+        received_at,
+        cookies,
+        snapshot_hash: String::new(),
+    });
+    meta.generated_at = Some(generated_at);
+    meta.received_at = received_at;
+    meta.cookies = cookies;
+    write_snapshot_meta(home, source_id, &meta)
 }
 
 /// 读取默认 source 与磁盘上各 source 的摘要，供 `abx status` 展示。
@@ -621,8 +709,12 @@ pub struct CookieSourceStatus {
     pub id: String,
     /// 是否为默认 source。
     pub default: bool,
-    /// 最后一次快照时间（文件 mtime，Unix 秒）。
+    /// 最后一次收到快照的时间（meta.receivedAt，回退文件 mtime）。
     pub updated_at: Option<i64>,
+    /// pull 精确快照生成时间（普通 push 为空）。
+    pub snapshot_at: Option<i64>,
+    /// 快照 cookie 条数。
+    pub cookies: Option<usize>,
     /// sidecar 文件路径。
     pub sidecar_db: PathBuf,
 }
@@ -659,9 +751,15 @@ pub fn try_collect_source_statuses(
         .into_iter()
         .map(|id| {
             let sidecar = source_sidecar_path(home, &id);
+            let meta = read_snapshot_meta(home, &id);
             CookieSourceStatus {
                 default: default.as_deref() == Some(id.as_str()),
-                updated_at: sys.modified(&sidecar),
+                updated_at: meta
+                    .as_ref()
+                    .map(|meta| meta.received_at)
+                    .or_else(|| sys.modified(&sidecar)),
+                snapshot_at: meta.as_ref().and_then(|meta| meta.generated_at),
+                cookies: meta.as_ref().map(|meta| meta.cookies),
                 sidecar_db: sidecar,
                 id,
             }
@@ -949,7 +1047,7 @@ pub async fn push_snapshot_to(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn push_snapshot_to_with_legacy(
+pub(crate) async fn push_snapshot_to_with_legacy(
     hub_addr: SocketAddr,
     token: &str,
     target_node: &str,
@@ -1137,6 +1235,7 @@ fn collect_decrypt_tokens(config_path: Option<&Path>, fixed_tokens: &[String]) -
 // source 后台 worker
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 #[derive(Default)]
 struct SourceCache {
     last_export_mtime: Option<SystemTime>,
@@ -1146,63 +1245,16 @@ struct SourceCache {
     retry_export: bool,
 }
 
-async fn push_snapshot_for_worker(
-    hub_addr: SocketAddr,
-    token: &str,
-    target_node: &str,
-    source_id: &str,
-    legacy_source_id: Option<&str>,
-    cookies: &[ExportedCookie],
-) -> Result<bool> {
-    push_snapshot_to_with_legacy(
-        hub_addr,
-        token,
-        target_node,
-        COOKIE_SINK_PORT,
-        source_id,
-        legacy_source_id,
-        cookies,
-    )
-    .await
-}
-
-/// source 侧后台推送循环：轮询本机 Chrome DB 变化 → `agentcookie export` → 推送给启用的目标。
-///
-/// 每轮重读配置，按当前 peer 出站授权与 hub 的审批状态选择目标。
-pub async fn run_source_worker(home: PathBuf, config_path: PathBuf) {
-    let mut cache = SourceCache::default();
-    let mut last_error_log: Option<Instant> = None;
-    loop {
-        if let Err(err) = source_worker_tick(
-            &home,
-            &config_path,
-            &mut cache,
-            export_local_cookies,
-            push_snapshot_for_worker,
-        )
-        .await
-        {
-            let should_log =
-                last_error_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
-            if should_log {
-                let message = if is_keychain_auth_error(&err) {
-                    format!("需要钥匙串授权，后台导出已暂停: {err:#}（{KEYCHAIN_AUTH_HINT}）")
-                } else {
-                    format!("同步失败: {err:#}")
-                };
-                crate::tunnel::log("cookie-source", &message);
-                last_error_log = Some(Instant::now());
-            }
-        }
-        tokio::time::sleep(SOURCE_SCAN_INTERVAL).await;
-    }
-}
-
+#[cfg(test)]
 fn source_state_cache_dir(home: &Path) -> PathBuf {
     abx_core::paths::Paths::resolve(home, |key| std::env::var(key).ok()).cache_dir
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "历史轮询路径的回归测试仍覆盖 export/推送组合，保留一个 tick 便于断言"
+)]
 async fn source_worker_tick(
     home: &Path,
     config_path: &Path,

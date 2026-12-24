@@ -459,3 +459,15 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] 配套：macOS `~/.abx` 日志目录；旧配置补 managed 标记；`init --as hub` 清空旧 hub；`abw --cdp node://` 参数冲突互斥（退出码 2）；`NodeSpec` 收紧；`connect` 默认 `127.0.0.1:0`；doctor 缺 hub 提示；`abw` 测试 env 清理。
 - [x] 回归测试：全路径鉴权拒绝、鉴权限速、advertise 校验、畸形/超长输入、白名单拒绝、快速失败、中继身份校验、Ping/Pong、并发/半关闭、转发线程、hub 重启重连、`abw --cdp node://` CLI 端到端、NodeSpec 反例、init macOS 日志目录/旧配置标记/hub 角色、doctor 缺 hub 提示。测试总数 209（abx-core 61、abx 单元 111、CLI 集成 37）。
 - [x] 文档同步：新增 ADR 0008，更新 PRD（F3/F11/F12/CLI 总览/非功能）、README、DESIGN §3.11–3.12、DEV_PLAN。
+
+### v0.2.0-alpha.23 cookie watcher 与 pull（2026-12-24）
+
+- [x] source 变化检测改为 `notify` 监听 Cookies 父目录（`Cookies`/`-wal`/`-journal`/`-shm`），500ms debounce、30 秒最小推送间隔、30 秒 baseline、每目标 30s→60s→…→30m 退避、watcher 失败降级 3 秒轮询。
+- [x] 启动立即 export + push；export 前后各取 DB 签名，导出期间再变化设置 `retry_export`；非 source 节点不启动 watcher。
+- [x] sink 主动补拉：hub 能力 `cookie_refresh_v1`、`CookieRefresh` / `CookieRefreshRequest` / `CookieRefreshOk` / `CookieRefreshFailed` 控制面，复用 9998 push 与加密/ACK。
+- [x] `abx cookie pull --node <source-uid> [--hub] [--no-sync] [--json]`；成功后更新 `meta.generatedAt` 并重建 state。
+- [x] `abw --state/--profile node:<uid>` 按 `ABX_COOKIE_MAX_AGE_SECS`（默认 120 秒）自动补拉，3 秒超时，`--strict-cookie-sync` 失败退出 1；未配置 hub 时跳过；不新增 `--fresh`。
+- [x] `HubInfoOk` / `Register` 增加 `#[serde(default)] capabilities`，不升 `NODE_PROTOCOL_VERSION`；旧 hub/source/sink 兼容。
+- [x] `CookieSourceStatus` 增加 `snapshot_at` / `cookies`；`abw cookie-sources` / `abx status` 展示。
+- [x] 测试：协议 roundtrip/旧字段兼容、hub 路由成功/失败、peer uid/显示名匹配、TTL/meta、CLI help；全量 `cargo test --workspace`。
+- [x] 文档：ADR 0027 / 0028，README / DESIGN / PRD / SKILL。

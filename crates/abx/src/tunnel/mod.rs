@@ -26,10 +26,10 @@ use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use client::{
-    PersistentForwardTarget, PersistentTargetLoader, discover_hub, list_chrome_nodes, open_tunnel,
-    open_tunnel_with_identity, resolve_node_identity, serve_local_forwarder,
-    serve_local_forwarder_with_identity, serve_persistent_local_forwarder, spawn_forwarder_thread,
-    spawn_forwarder_thread_with_identity,
+    PersistentForwardTarget, PersistentTargetLoader, discover_hub, hub_capabilities,
+    list_chrome_nodes, open_tunnel, open_tunnel_with_identity, request_cookie_refresh,
+    resolve_node_identity, serve_local_forwarder, serve_local_forwarder_with_identity,
+    serve_persistent_local_forwarder, spawn_forwarder_thread, spawn_forwarder_thread_with_identity,
 };
 pub use hub::run_hub;
 pub use node::{NodeHubRuntime, run_node};

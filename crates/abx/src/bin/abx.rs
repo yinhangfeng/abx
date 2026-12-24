@@ -159,6 +159,26 @@ enum NodeAction {
     },
 }
 
+/// `abx cookie` 子命令。
+#[derive(Debug, Subcommand)]
+enum CookieAction {
+    /// 请求 source 立即补推快照（pull 语义，数据仍走现有 push 通道）。
+    Pull {
+        /// source 节点选择器（稳定 uid 或显示名）。
+        #[arg(long, value_name = "NODE")]
+        node: String,
+        /// 指定 hub（uid、显示名或地址；多 hub 时可省略，按配置顺序尝试）。
+        #[arg(long, value_name = "HUB")]
+        hub: Option<String>,
+        /// 只更新 sidecar/meta，不重建 state。
+        #[arg(long)]
+        no_sync: bool,
+        /// 输出 JSON envelope。
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// abx 子命令。
 #[derive(Debug, Subcommand)]
 enum Command {
@@ -249,6 +269,11 @@ enum Command {
         /// 输出 JSON envelope。
         #[arg(long)]
         json: bool,
+    },
+    /// 管理跨节点 Cookie 快照（pull）。
+    Cookie {
+        #[command(subcommand)]
+        action: CookieAction,
     },
     /// 常驻监听 sidecar 变化，并给 managed session 增量重注入 cookie。
     Watch {
@@ -348,6 +373,11 @@ fn main() -> ExitCode {
             cmd_connect(node, remote, local, hub, once)
         }
         Command::Sync { source, force, json } => cmd_sync(source.as_deref(), force, json),
+        Command::Cookie { action } => match action {
+            CookieAction::Pull { node, hub, no_sync, json } => {
+                cmd_cookie_pull(&node, hub.as_deref(), no_sync, json)
+            }
+        },
         Command::Init { r#as, dry_run, node_id, listen, advertise, cookie_sync } => {
             cmd_init(InitCli { r#as, dry_run, node_id, listen, advertise, cookie_sync })
         }
@@ -1753,6 +1783,60 @@ fn cmd_connect(
     }
 }
 
+fn cmd_cookie_pull(node: &str, hub: Option<&str>, no_sync: bool, json: bool) -> ExitCode {
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(json, &err),
+    };
+    let runtime = match async_runtime() {
+        Ok(runtime) => runtime,
+        Err(err) => return report_error(json, &anyhow::anyhow!(err)),
+    };
+    let report = match runtime.block_on(abx::cookie_pull::refresh_source(&loaded, node, hub)) {
+        Ok(report) => report,
+        Err(err) => return report_error(json, &err),
+    };
+    let mut state_path = None;
+    if !no_sync {
+        let options = match abx::cookie_sync::sync_options_for_source(
+            &loaded,
+            Some(&report.source_uid),
+            false,
+        ) {
+            Ok(options) => options,
+            Err(err) => return report_error(json, &err),
+        };
+        match abx::sync::sync(&options) {
+            Ok(outcome) => {
+                state_path = Some(outcome.state_path);
+            }
+            Err(err) => return report_error(json, &err),
+        }
+    }
+    if json {
+        let envelope = serde_json::json!({
+            "ok": true,
+            "data": {
+                "sourceUid": report.source_uid,
+                "cookies": report.cookies,
+                "generatedAt": report.generated_at,
+                "hub": report.hub,
+                "statePath": state_path,
+            }
+        });
+        println!("{envelope}");
+    } else {
+        println!(
+            "已补拉 source `{}`：{} 条 cookie，快照生成于 {}，经由 hub `{}`",
+            report.source_uid, report.cookies, report.generated_at, report.hub
+        );
+        if let Some(path) = state_path {
+            println!("已重建 state：{}", path.display());
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_sync(source: Option<&str>, force: bool, json: bool) -> ExitCode {
     let loaded = match abx::config::load() {
         Ok(loaded) => loaded,
@@ -2090,10 +2174,12 @@ fn cmd_status(json: bool) -> ExitCode {
         );
         for source in &report.cookie_sources {
             println!(
-                "  source {}{}: updated_at={} db={}",
+                "  source {}{}: updated_at={} snapshot_at={} cookies={} db={}",
                 source.id,
                 if source.default { "（默认）" } else { "" },
                 source.updated_at.map_or_else(|| "-".to_string(), |t| t.to_string()),
+                source.snapshot_at.map_or_else(|| "-".to_string(), |t| t.to_string()),
+                source.cookies.map_or_else(|| "-".to_string(), |n| n.to_string()),
                 source.sidecar_db.display()
             );
         }

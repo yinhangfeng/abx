@@ -285,6 +285,94 @@ async fn read_message_rejects_oversized_bad_utf8_and_bad_json() {
 }
 
 #[tokio::test]
+async fn cookie_refresh_routes_to_online_source_and_returns_generated_at() {
+    let (hub_addr, hub_task) = start_hub("hub", "secret", vec![9222]).await;
+
+    // 伪装成一个已注册且声明 cookie_refresh_v1 的 source 节点。
+    let mut source_conn = TcpStream::connect(hub_addr).await.unwrap();
+    write_message(
+        &mut source_conn,
+        &NodeMessage::Register {
+            token: "secret".to_string(),
+            node_uid: String::new(),
+            node_id: "source".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
+            listen_port: 7940,
+            advertise: None,
+            capabilities: vec![abx_core::NODE_CAP_COOKIE_REFRESH.to_string()],
+        },
+    )
+    .await
+    .unwrap();
+    let registered = read_envelope(&mut source_conn).await.unwrap().unwrap();
+    assert!(matches!(registered.message, NodeMessage::RegisterOk { .. }));
+
+    let source_task = tokio::spawn(async move {
+        loop {
+            let Some(envelope) = read_envelope(&mut source_conn).await.unwrap() else { break };
+            if let NodeMessage::CookieRefreshRequest { request_id, .. } = envelope.message {
+                write_reply(
+                    &mut source_conn,
+                    envelope.req_id.as_deref(),
+                    &NodeMessage::CookieRefreshOk {
+                        request_id,
+                        cookies: 7,
+                        generated_at: 1_700_000_001,
+                    },
+                )
+                .await
+                .unwrap();
+                break;
+            }
+        }
+    });
+
+    let (cookies, generated_at) =
+        request_cookie_refresh(hub_addr, "secret", "leaf", TEST_NODE_KEY, "source").await.unwrap();
+    assert_eq!(cookies, 7);
+    assert_eq!(generated_at, 1_700_000_001);
+    source_task.await.unwrap();
+    hub_task.abort();
+}
+
+#[tokio::test]
+async fn cookie_refresh_reports_missing_worker_and_offline_target() {
+    let (hub_addr, hub_task) = start_hub("hub", "secret", vec![9222]).await;
+
+    let resp = raw_exchange(
+        hub_addr,
+        &NodeMessage::CookieRefresh {
+            token: "secret".to_string(),
+            source_node: "leaf".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
+            target_node: "hub".to_string(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&resp, NodeMessage::Error { message, .. } if message.contains("未运行 cookie source worker")),
+        "{resp:?}"
+    );
+
+    let resp = raw_exchange(
+        hub_addr,
+        &NodeMessage::CookieRefresh {
+            token: "secret".to_string(),
+            source_node: "leaf".to_string(),
+            node_key: TEST_NODE_KEY.to_string(),
+            target_node: "offline-node".to_string(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&resp, NodeMessage::Error { message, .. } if message.contains("不在线")),
+        "{resp:?}"
+    );
+
+    hub_task.abort();
+}
+
+#[tokio::test]
 async fn unknown_first_message_gets_error_and_garbage_is_closed() {
     let (hub_addr, hub_task) = start_hub("hub", "secret", vec![9222]).await;
     let resp = raw_exchange(hub_addr, &NodeMessage::ConnectOk).await;
@@ -317,6 +405,7 @@ async fn rejects_wrong_token_on_all_hub_and_node_paths() {
             listen_port: 1234,
             advertise: None,
             node_key: TEST_NODE_KEY.to_string(),
+            capabilities: Vec::new(),
         },
         NodeMessage::Lookup { token: "wrong".to_string(), node_id: "leaf".to_string() },
         NodeMessage::RelayOpen {
@@ -414,6 +503,7 @@ async fn rejects_invalid_advertise_on_register() {
                 listen_port: 7940,
                 advertise: Some(bad.to_string()),
                 node_key: TEST_NODE_KEY.to_string(),
+                capabilities: Vec::new(),
             },
         )
         .await;
@@ -576,6 +666,7 @@ async fn relay_join_must_match_target_node_identity() {
             listen_port: 1,
             advertise: Some("127.0.0.1:1".to_string()),
             node_key: TEST_NODE_KEY.to_string(),
+            capabilities: Vec::new(),
         },
     )
     .await
@@ -846,6 +937,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
             listen_port: 7940,
             advertise: None,
             node_key: key.clone(),
+            capabilities: Vec::new(),
         },
     )
     .await;
@@ -872,6 +964,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
             listen_port: 7940,
             advertise: None,
             node_key: key.clone(),
+            capabilities: Vec::new(),
         },
     )
     .await;
@@ -889,6 +982,7 @@ async fn enroll_requires_approval_and_revoked_node_is_rejected() {
             listen_port: 7940,
             advertise: None,
             node_key: key.clone(),
+            capabilities: Vec::new(),
         },
     )
     .await;
@@ -911,6 +1005,7 @@ async fn register_rejects_unapproved_node_even_with_valid_shared_token() {
             listen_port: 7940,
             advertise: None,
             node_key: TEST_NODE_KEY.to_string(),
+            capabilities: Vec::new(),
         },
     )
     .await;
@@ -1677,6 +1772,7 @@ async fn register_rejects_malformed_node_key_before_registry_lookup() {
             node_key: "short".to_string(),
             listen_port: 7940,
             advertise: None,
+            capabilities: Vec::new(),
         },
     )
     .await;

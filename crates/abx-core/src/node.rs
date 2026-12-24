@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 /// 当前节点控制协议版本。
 pub const NODE_PROTOCOL_VERSION: u8 = 3;
 
+/// 节点能力：支持通过控制面请求 cookie source 立即补推快照。
+pub const NODE_CAP_COOKIE_REFRESH: &str = "cookie_refresh_v1";
+
 /// Chrome 访问一次性授权 grant 的有效期（秒）。
 pub const GRANT_TTL_SECS: u64 = 30;
 
@@ -90,6 +93,9 @@ pub enum NodeMessage {
         node_id: String,
         /// hub 不可变稳定 uid。
         node_uid: String,
+        /// hub 支持的控制面能力（旧 hub 缺省为空）。
+        #[serde(default)]
+        capabilities: Vec<String>,
     },
     /// 新节点向 hub 申请加入（携带本地自动生成的节点密钥，无需预配置共享 token）。
     Enroll {
@@ -144,6 +150,9 @@ pub enum NodeMessage {
         listen_port: u16,
         /// 节点声明的直连地址（可选；缺省由 hub 使用来源 IP + `listen_port`）。
         advertise: Option<String>,
+        /// 节点支持的控制面能力（旧节点缺省为空）。
+        #[serde(default)]
+        capabilities: Vec<String>,
     },
     /// 注册成功。
     RegisterOk {
@@ -344,6 +353,46 @@ pub enum NodeMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
+    /// 发起节点向 hub 请求让某个 cookie source 立即补推快照。
+    CookieRefresh {
+        /// 共享令牌。
+        token: String,
+        /// 发起节点（requester）的稳定 uid。
+        source_node: String,
+        /// 按 hub 派生的发起节点身份密钥。
+        #[serde(default)]
+        node_key: String,
+        /// cookie source 节点选择器（uid 或显示名）。
+        target_node: String,
+    },
+    /// hub 向 source 节点转发补拉请求。
+    CookieRefreshRequest {
+        /// hub 生成的请求 id。
+        request_id: String,
+        /// 发起节点稳定 uid。
+        requester_uid: String,
+        /// 发起节点显示名（旧 peer 配置兼容）。
+        #[serde(default)]
+        requester_node_id: String,
+        /// 转发该请求的 hub 稳定 uid。
+        hub_uid: String,
+    },
+    /// source 节点完成补推。
+    CookieRefreshOk {
+        /// 对应 [`NodeMessage::CookieRefreshRequest`] 的请求 id。
+        request_id: String,
+        /// 快照 cookie 条数。
+        cookies: usize,
+        /// 快照生成时间（Unix 秒）。
+        generated_at: i64,
+    },
+    /// source 节点补推失败。
+    CookieRefreshFailed {
+        /// 对应 [`NodeMessage::CookieRefreshRequest`] 的请求 id。
+        request_id: String,
+        /// 失败原因。
+        message: String,
+    },
     /// 控制连接心跳请求。
     Ping,
     /// 控制连接心跳响应。
@@ -428,6 +477,61 @@ mod tests {
             assert!(json.contains(&format!("\"type\":\"{tag}\"")), "{json}");
             assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), msg);
         }
+    }
+
+    #[test]
+    fn cookie_refresh_messages_roundtrip_and_tolerate_old_capabilities() {
+        let refresh = NodeMessage::CookieRefresh {
+            token: "t".to_string(),
+            source_node: "u-sink".to_string(),
+            node_key: "key".to_string(),
+            target_node: "u-source".to_string(),
+        };
+        let json = serde_json::to_string(&refresh).unwrap();
+        assert!(json.contains("\"type\":\"cookie_refresh\""), "{json}");
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), refresh);
+
+        let request = NodeMessage::CookieRefreshRequest {
+            request_id: "r1".to_string(),
+            requester_uid: "u-sink".to_string(),
+            requester_node_id: "sink".to_string(),
+            hub_uid: "u-hub".to_string(),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains("\"type\":\"cookie_refresh_request\""), "{json}");
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), request);
+
+        let ok = NodeMessage::CookieRefreshOk {
+            request_id: "r1".to_string(),
+            cookies: 12,
+            generated_at: 1_700_000_000,
+        };
+        let json = serde_json::to_string(&ok).unwrap();
+        assert!(json.contains("\"type\":\"cookie_refresh_ok\""), "{json}");
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), ok);
+
+        let failed = NodeMessage::CookieRefreshFailed {
+            request_id: "r1".to_string(),
+            message: "denied".to_string(),
+        };
+        let json = serde_json::to_string(&failed).unwrap();
+        assert!(json.contains("\"type\":\"cookie_refresh_failed\""), "{json}");
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), failed);
+
+        // 旧 hub 的 HubInfoOk / 旧节点 Register 不带 capabilities，按空列表解析。
+        let info: NodeMessage =
+            serde_json::from_str(r#"{"type":"hub_info_ok","node_id":"hub","node_uid":"u-hub"}"#)
+                .unwrap();
+        assert!(
+            matches!(info, NodeMessage::HubInfoOk { capabilities, .. } if capabilities.is_empty())
+        );
+        let register: NodeMessage = serde_json::from_str(
+            r#"{"type":"register","token":"t","node_id":"mac-1","listen_port":7940,"advertise":null}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(register, NodeMessage::Register { capabilities, .. } if capabilities.is_empty())
+        );
     }
 
     #[test]

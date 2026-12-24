@@ -31,6 +31,7 @@ struct NodeEntry {
     direct_addr: Option<String>,
     tx: mpsc::UnboundedSender<NodeMessage>,
     conn_id: u64,
+    capabilities: Vec<String>,
 }
 
 struct PendingRelay {
@@ -56,6 +57,12 @@ struct PendingQuery {
     expires_at: Instant,
 }
 
+struct PendingCookieRefresh {
+    target_node: String,
+    tx: oneshot::Sender<Result<NodeMessage, String>>,
+    expires_at: Instant,
+}
+
 /// 未鉴权 `Enroll` 请求限速：每 IP 60 秒窗口最多 30 次，超限封禁 60 秒。
 const ENROLL_MAX_INVALID: u32 = 30;
 const ENROLL_MAX_REQUESTS: u32 = 240;
@@ -73,6 +80,8 @@ struct HubState {
     nodes: Mutex<HashMap<String, NodeEntry>>,
     pending_relays: Mutex<HashMap<String, PendingRelay>>,
     pending_queries: Mutex<HashMap<String, PendingQuery>>,
+    pending_cookie_refreshes: Mutex<HashMap<String, PendingCookieRefresh>>,
+    source_refresh: Option<crate::cookie_watch::SourceWorkerHandle>,
     auth: AuthLimiter,
     /// 统计格式非法的 Enroll 申请（严格限速）。
     enroll_limiter: AuthLimiter,
@@ -102,6 +111,7 @@ impl HubState {
         nodes_path: PathBuf,
         token_path: Option<PathBuf>,
         policy: ChromePolicy,
+        source_refresh: Option<crate::cookie_watch::SourceWorkerHandle>,
     ) -> Self {
         Self {
             hub_id,
@@ -113,6 +123,8 @@ impl HubState {
             nodes: Mutex::new(HashMap::new()),
             pending_relays: Mutex::new(HashMap::new()),
             pending_queries: Mutex::new(HashMap::new()),
+            pending_cookie_refreshes: Mutex::new(HashMap::new()),
+            source_refresh,
             auth: AuthLimiter::new(),
             enroll_limiter: AuthLimiter::with_limits(
                 ENROLL_MAX_INVALID,
@@ -137,6 +149,7 @@ impl HubState {
     async fn prune_expired_queries(&self) {
         let now = Instant::now();
         self.pending_queries.lock().await.retain(|_, entry| entry.expires_at > now);
+        self.pending_cookie_refreshes.lock().await.retain(|_, entry| entry.expires_at > now);
     }
 
     /// 清理已经超过等待期限的挂起中继（正常情况下由等待任务自身清理，作为兜底）。
@@ -282,6 +295,12 @@ where
         &allowed_ports,
     )
     .policy;
+    // cookie source 事件 watcher（按配置 cookie_sync=source 生效；每次循环实时读取配置）。
+    // hub 是一等节点：与 `abx node` 一致地支持本机 Chrome 作为 cookie source。
+    let source_refresh = match (cookie_home.clone(), token_path.clone()) {
+        (Some(home), Some(path)) => Some(crate::cookie_watch::spawn_source_worker(home, path)),
+        _ => None,
+    };
     let state = Arc::new(HubState::new(
         hub_id,
         hub_uid,
@@ -292,15 +311,8 @@ where
         nodes_path,
         token_path.clone(),
         initial_policy,
+        source_refresh,
     ));
-    // cookie source 后台推送循环（按配置 cookie_sync=source 生效；每次循环实时读取配置）。
-    // hub 是一等节点：与 `abx node` 一致地支持本机 Chrome 作为 cookie source。
-    let source_task = match (cookie_home.clone(), token_path.clone()) {
-        (Some(home), Some(path)) => {
-            Some(tokio::spawn(crate::cookie_sync::run_source_worker(home, path)))
-        }
-        _ => None,
-    };
     let mut sink_task = None;
     if sink_enabled && let Some(home) = cookie_home.clone() {
         let sink_listener = TcpListener::bind(("127.0.0.1", COOKIE_SINK_PORT))
@@ -347,9 +359,6 @@ where
     if let Some(task) = sink_task {
         task.abort();
     }
-    if let Some(task) = source_task {
-        task.abort();
-    }
     // 通知已注册节点断开控制连接，触发客户端重连（进程正常退出/测试优雅关闭时）。
     let _ = state.shutdown_tx.send(true);
     Ok(())
@@ -377,6 +386,7 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
             let msg = NodeMessage::HubInfoOk {
                 node_id: state.hub_id.clone(),
                 node_uid: state.hub_uid.clone(),
+                capabilities: vec![abx_core::NODE_CAP_COOKIE_REFRESH.to_string()],
             };
             let _ = write_reply(&mut socket, req_id, &msg).await;
         }
@@ -395,7 +405,15 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
             )
             .await;
         }
-        NodeMessage::Register { token, node_uid, node_id, node_key, listen_port, advertise } => {
+        NodeMessage::Register {
+            token,
+            node_uid,
+            node_id,
+            node_key,
+            listen_port,
+            advertise,
+            capabilities,
+        } => {
             if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
                 .await
             {
@@ -452,6 +470,7 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
                 listen_port,
                 advertise,
                 current_token,
+                capabilities,
             )
             .await;
         }
@@ -490,6 +509,20 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
                 return;
             };
             handle_list_chrome(&state, socket, req_id, &source.node_id).await;
+        }
+        NodeMessage::CookieRefresh { token, source_node, node_key, target_node } => {
+            if !authenticate(&state.auth, &current_token, peer.ip(), &token, req_id, &mut socket)
+                .await
+            {
+                return;
+            }
+            let Some(source) =
+                verify_source_identity(&state, &mut socket, peer, req_id, &source_node, &node_key)
+                    .await
+            else {
+                return;
+            };
+            handle_cookie_refresh(&state, socket, req_id, &source, target_node).await;
         }
         NodeMessage::RelayOpen {
             token,
@@ -683,6 +716,7 @@ async fn handle_register(
     listen_port: u16,
     advertise: Option<String>,
     session_token: String,
+    capabilities: Vec<String>,
 ) {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     let direct_addr = advertise
@@ -692,7 +726,7 @@ async fn handle_register(
     let conn_id = state.next_conn.fetch_add(1, Ordering::Relaxed);
     let previous = state.nodes.lock().await.insert(
         node_uid.clone(),
-        NodeEntry { direct_addr: direct_addr.clone(), tx: tx.clone(), conn_id },
+        NodeEntry { direct_addr: direct_addr.clone(), tx: tx.clone(), conn_id, capabilities },
     );
     if previous.is_some() {
         log(
@@ -770,6 +804,26 @@ async fn handle_register(
                             let _ = entry.tx.send(Ok(msg));
                         }
                     }
+                    Ok(Some(msg @ (NodeMessage::CookieRefreshOk { .. } | NodeMessage::CookieRefreshFailed { .. }))) => {
+                        last_seen = Instant::now();
+                        let request_id = match &msg {
+                            NodeMessage::CookieRefreshOk { request_id, .. }
+                            | NodeMessage::CookieRefreshFailed { request_id, .. } => request_id.clone(),
+                            _ => String::new(),
+                        };
+                        let mut pending = state.pending_cookie_refreshes.lock().await;
+                        if let Some(entry) = pending.get(&request_id)
+                            && entry.target_node == node_uid
+                            && let Some(entry) = pending.remove(&request_id)
+                        {
+                            let result = match msg {
+                                NodeMessage::CookieRefreshOk { .. } => Ok(msg),
+                                NodeMessage::CookieRefreshFailed { message, .. } => Err(message),
+                                _ => unreachable!(),
+                            };
+                            let _ = entry.tx.send(result);
+                        }
+                    }
                     Ok(Some(_)) => {
                         last_seen = Instant::now();
                     }
@@ -806,6 +860,7 @@ async fn handle_register(
     if removed {
         fail_pending_for_node(&state, &node_uid, "目标节点已离线").await;
         fail_pending_queries_for_node(&state, &node_uid).await;
+        fail_pending_cookie_refreshes_for_node(&state, &node_uid).await;
     }
     log(&scope, &format!("节点下线 {node_id}"));
 }
@@ -841,6 +896,20 @@ async fn fail_pending_queries_for_node(state: &HubState, node_id: &str) {
     }
 }
 
+async fn fail_pending_cookie_refreshes_for_node(state: &HubState, node_id: &str) {
+    let mut pending = state.pending_cookie_refreshes.lock().await;
+    let ids: Vec<String> = pending
+        .iter()
+        .filter(|(_, entry)| entry.target_node == node_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        if let Some(entry) = pending.remove(&id) {
+            let _ = entry.tx.send(Err("目标节点已离线".to_string()));
+        }
+    }
+}
+
 async fn fail_pending_for_node(state: &HubState, node_id: &str, message: &str) {
     let mut pending = state.pending_relays.lock().await;
     let ids: Vec<String> = pending
@@ -858,6 +927,7 @@ async fn fail_pending_for_node(state: &HubState, node_id: &str, message: &str) {
 /// 经 hub 校验后的发起节点身份与登记密钥摘要。
 struct VerifiedSource {
     node_id: String,
+    display_name: String,
     key_hash: String,
 }
 
@@ -934,6 +1004,7 @@ async fn verify_source_identity(
         return match check_hub_source_identity(peer.ip(), node_key, &state.hub_key_hash) {
             Ok(()) => Some(VerifiedSource {
                 node_id: state.hub_uid.clone(),
+                display_name: state.hub_id.clone(),
                 key_hash: state.hub_key_hash.clone(),
             }),
             Err((code, message)) => {
@@ -951,7 +1022,11 @@ async fn verify_source_identity(
     {
         Ok(()) => match enroll::approved_key_hash(&state.nodes_path, source_node) {
             Ok(Some(key_hash)) => {
-                Some(VerifiedSource { node_id: source_node.to_string(), key_hash })
+                let display_name = enroll::approved_display_name(&state.nodes_path, source_node)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| source_node.to_string());
+                Some(VerifiedSource { node_id: source_node.to_string(), display_name, key_hash })
             }
             Ok(None) => {
                 let _ = send_error_code(
@@ -986,7 +1061,7 @@ async fn handle_authorize(
     target_node: String,
     target_port: u16,
 ) {
-    let VerifiedSource { node_id: source_node, key_hash: source_key_hash } = source;
+    let VerifiedSource { node_id: source_node, key_hash: source_key_hash, .. } = source;
     if target_port == 0 {
         send_error(&mut socket, req_id, "target_port 无效").await;
         return;
@@ -1085,6 +1160,104 @@ async fn handle_authorize(
         Err(_) => {
             state.pending_queries.lock().await.remove(&request_id);
             send_error(&mut socket, req_id, "等待目标节点授权超时").await;
+        }
+    }
+}
+
+async fn handle_cookie_refresh(
+    state: &HubState,
+    mut socket: TcpStream,
+    req_id: Option<&str>,
+    source: &VerifiedSource,
+    target_node: String,
+) {
+    let (target_uid, target_display) = resolve_node_selector(state, &target_node);
+    if target_uid == state.hub_uid {
+        let Some(handle) = state.source_refresh.clone() else {
+            send_error(&mut socket, req_id, "hub 未运行 cookie source worker").await;
+            return;
+        };
+        let outcome = handle
+            .request_refresh(crate::cookie_watch::RefreshRequest {
+                requester_uid: source.node_id.clone(),
+                requester_node_id: source.display_name.clone(),
+                hub_uid: state.hub_uid.clone(),
+            })
+            .await;
+        let reply = match outcome {
+            Ok(outcome) => NodeMessage::CookieRefreshOk {
+                request_id: req_id.unwrap_or_default().to_string(),
+                cookies: outcome.cookies,
+                generated_at: outcome.generated_at,
+            },
+            Err(err) => NodeMessage::error(format!("{err:#}")),
+        };
+        let _ = write_reply(&mut socket, req_id, &reply).await;
+        return;
+    }
+    state.prune_expired_queries().await;
+    let target = {
+        let nodes = state.nodes.lock().await;
+        nodes.get(&target_uid).map(|entry| (entry.tx.clone(), entry.capabilities.clone()))
+    };
+    let Some((target_tx, capabilities)) = target else {
+        send_error(&mut socket, req_id, format!("目标节点不在线: {target_display}")).await;
+        return;
+    };
+    if !capabilities.iter().any(|cap| cap == abx_core::NODE_CAP_COOKIE_REFRESH) {
+        send_error(
+            &mut socket,
+            req_id,
+            format!("目标节点 `{target_display}` 版本过旧，不支持 cookie 补拉；请升级 source 节点"),
+        )
+        .await;
+        return;
+    }
+    let request_id = match random_stream_id() {
+        Ok(id) => id,
+        Err(err) => {
+            send_error(&mut socket, req_id, err.to_string()).await;
+            return;
+        }
+    };
+    let (tx, rx) = oneshot::channel();
+    state.pending_cookie_refreshes.lock().await.insert(
+        request_id.clone(),
+        PendingCookieRefresh {
+            target_node: target_uid.clone(),
+            tx,
+            expires_at: Instant::now() + HANDSHAKE_TIMEOUT.max(Duration::from_secs(65)),
+        },
+    );
+    if target_tx
+        .send(NodeMessage::CookieRefreshRequest {
+            request_id: request_id.clone(),
+            requester_uid: source.node_id.clone(),
+            requester_node_id: source.display_name.clone(),
+            hub_uid: state.hub_uid.clone(),
+        })
+        .is_err()
+    {
+        state.pending_cookie_refreshes.lock().await.remove(&request_id);
+        send_error(&mut socket, req_id, format!("目标节点控制连接不可用: {target_display}")).await;
+        return;
+    }
+    match tokio::time::timeout(Duration::from_secs(65), rx).await {
+        Ok(Ok(Ok(msg @ NodeMessage::CookieRefreshOk { .. }))) => {
+            let _ = write_reply(&mut socket, req_id, &msg).await;
+        }
+        Ok(Ok(Ok(other))) => {
+            send_error(&mut socket, req_id, format!("目标节点返回了意外消息: {other:?}")).await;
+        }
+        Ok(Ok(Err(message))) => {
+            let _ = send_error(&mut socket, req_id, message).await;
+        }
+        Ok(Err(_)) => {
+            let _ = send_error(&mut socket, req_id, "目标节点补拉请求已取消").await;
+        }
+        Err(_) => {
+            state.pending_cookie_refreshes.lock().await.remove(&request_id);
+            send_error(&mut socket, req_id, "等待目标节点补拉超时").await;
         }
     }
 }
@@ -1572,6 +1745,7 @@ mod tests {
             PathBuf::from("nodes.json"),
             None,
             ChromePolicy::default_allow(),
+            None,
         );
         let (expired_tx, expired_rx) = oneshot::channel();
         state.pending_relays.lock().await.insert(
