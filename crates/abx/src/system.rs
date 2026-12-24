@@ -42,31 +42,6 @@ pub trait System {
     /// 删除失败时返回错误。
     fn remove_file(&self, path: &Path) -> Result<()>;
 
-    /// 复制文件（自动创建目标父目录；Unix 下按 `mode` 设权限）。
-    ///
-    /// # Errors
-    ///
-    /// 读取源文件或写入目标失败时返回错误。
-    fn copy_file(&self, src: &Path, dst: &Path, mode: u32) -> Result<()>;
-
-    /// 返回符号链接记录的目标（即使已悬空）；普通文件或路径不存在时返回 `None`。
-    ///
-    /// # Errors
-    ///
-    /// 无法检查路径时返回错误。
-    fn read_link(&self, _path: &Path) -> Result<Option<PathBuf>> {
-        Ok(None)
-    }
-
-    /// 在空路径创建文件符号链接并按需创建父目录；已有任何条目时不替换，返回 `false`。
-    ///
-    /// # Errors
-    ///
-    /// 创建目录或链接失败时返回错误。
-    fn symlink_if_absent(&self, _src: &Path, _dst: &Path) -> Result<bool> {
-        Err(anyhow!("当前系统不支持创建符号链接"))
-    }
-
     /// 路径是否存在（文件或目录）。
     fn exists(&self, path: &Path) -> bool;
 
@@ -150,42 +125,8 @@ impl System for RealSystem {
         }
     }
 
-    fn copy_file(&self, src: &Path, dst: &Path, mode: u32) -> Result<()> {
-        let bytes =
-            std::fs::read(src).with_context(|| format!("读取源文件失败: {}", src.display()))?;
-        if let Some(parent) = dst.parent() {
-            ensure_private_dir(parent)?;
-        }
-        write_private_bytes(dst, &bytes, mode)
-            .with_context(|| format!("写入目标文件失败: {}", dst.display()))
-    }
-
     fn exists(&self, path: &Path) -> bool {
         path.exists()
-    }
-
-    fn read_link(&self, path: &Path) -> Result<Option<PathBuf>> {
-        use std::io::ErrorKind;
-        match std::fs::read_link(path) {
-            Ok(target) => Ok(Some(target)),
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => {
-                Ok(None)
-            }
-            Err(err) => Err(err).with_context(|| format!("检查链接失败: {}", path.display())),
-        }
-    }
-
-    #[cfg(unix)]
-    fn symlink_if_absent(&self, src: &Path, dst: &Path) -> Result<bool> {
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("创建目录失败: {}", parent.display()))?;
-        }
-        match std::os::unix::fs::symlink(src, dst) {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(err) => Err(err).with_context(|| format!("创建链接失败: {}", dst.display())),
-        }
     }
 
     fn list_dir(&self, dir: &Path) -> Result<Vec<String>> {

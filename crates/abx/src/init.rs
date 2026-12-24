@@ -1,5 +1,5 @@
 //! `abx init` 与 `abx uninstall` 的编排逻辑：生成配置、agentcookie 二进制、服务单元、
-//! LaunchAgent、abw 与 skill 安装，以及对应的撤销。
+//! `LaunchAgent` 与 skill 安装，以及对应的撤销。
 
 use std::path::{Path, PathBuf};
 
@@ -419,8 +419,8 @@ fn init_node_network(
         }
     }
 
-    // 4) abw 与 skill
-    install_abw_and_skill(loaded, home, sys, dry_run, summary)?;
+    // 4) skill
+    install_skill_report(loaded, sys, dry_run, summary);
     if is_hub {
         summary.action(format!(
             "其他节点加入: 在节点执行 abx init（默认即 node），再执行 abx node hub add <名称> {}（随后在本机执行 abx hub approve <节点id>）",
@@ -1128,18 +1128,6 @@ pub fn refresh_cookie_configuration(
     Ok(summary)
 }
 
-fn install_abw_and_skill(
-    loaded: &LoadedConfig,
-    home: &Path,
-    sys: &dyn System,
-    dry_run: bool,
-    summary: &mut InitSummary,
-) -> Result<()> {
-    ensure_abw_installed(home, sys, dry_run, summary)?;
-    install_skill_report(loaded, sys, dry_run, summary);
-    Ok(())
-}
-
 fn activate_systemd_units(
     unit_names: &[&str],
     sys: &dyn System,
@@ -1178,59 +1166,6 @@ fn activate_systemd_units(
             }
         }
     }
-}
-
-fn ensure_abw_installed(
-    home: &Path,
-    sys: &dyn System,
-    dry_run: bool,
-    summary: &mut InitSummary,
-) -> Result<()> {
-    let exe = sys.current_exe()?;
-    let sibling = exe.with_file_name(if cfg!(windows) { "abw.exe" } else { "abw" });
-    install_abw_link(&sibling, &home.join(".local/bin/abw"), sys, dry_run, summary)
-}
-
-fn install_abw_link(
-    sibling: &Path,
-    target: &Path,
-    sys: &dyn System,
-    dry_run: bool,
-    summary: &mut InitSummary,
-) -> Result<()> {
-    let conflict_hint = || {
-        format!(
-            "保留已有的 {}（可能是旧副本或其他安装的链接），未覆盖。用 type -a abw 检查 PATH；如需使用与当前 abx 配套的 {}，请调整 PATH，或确认归属、备份并移开旧入口后按原角色重跑 abx init。",
-            target.display(),
-            sibling.display()
-        )
-    };
-    let link = sys.read_link(target)?;
-    if sibling != target
-        && link.as_deref() != Some(sibling)
-        && (link.is_some() || sys.exists(target))
-    {
-        summary.warn(conflict_hint());
-        return Ok(());
-    }
-    if !sys.exists(sibling) {
-        summary.warn(format!(
-            "未在同目录找到 abw（{}），跳过安装；请从安装当前 abx 的渠道重新安装完整的 abx/abw 配套版本。",
-            sibling.display()
-        ));
-        return Ok(());
-    }
-    if sibling == target {
-        summary.action(format!("abw 已位于 abx 同目录，无需安装链接: {}", target.display()));
-    } else if link.as_deref() == Some(sibling) {
-        summary.action(format!("abw 已使用当前安装目录的版本: {}", sibling.display()));
-    } else if dry_run || sys.symlink_if_absent(sibling, target)? {
-        summary.action(format!("安装 abw 链接: {} → {}", target.display(), sibling.display()));
-    } else {
-        // 预检后路径被其他安装占用：symlink 本身不会替换它。
-        summary.warn(conflict_hint());
-    }
-    Ok(())
 }
 
 fn install_skill_report(
@@ -1451,7 +1386,6 @@ mod tests {
     #[derive(Default)]
     struct FakeSys {
         files: RefCell<BTreeMap<PathBuf, String>>,
-        links: RefCell<BTreeMap<PathBuf, PathBuf>>,
         dirs: RefCell<BTreeMap<PathBuf, Vec<String>>>,
         created_dirs: RefCell<Vec<PathBuf>>,
         commands: RefCell<Vec<String>>,
@@ -1480,16 +1414,6 @@ mod tests {
     }
 
     impl System for FakeSys {
-        fn symlink_if_absent(&self, src: &Path, dst: &Path) -> Result<bool> {
-            if self.exists(dst) || self.links.borrow().contains_key(dst) {
-                return Ok(false);
-            }
-            self.links.borrow_mut().insert(dst.to_owned(), src.to_owned());
-            Ok(true)
-        }
-        fn read_link(&self, path: &Path) -> Result<Option<PathBuf>> {
-            Ok(self.links.borrow().get(path).cloned())
-        }
         fn read_to_string(&self, path: &Path) -> Result<Option<String>> {
             Ok(self.get(path))
         }
@@ -1505,12 +1429,6 @@ mod tests {
                     entries.retain(|entry| entry != &name);
                 }
             }
-            Ok(())
-        }
-        fn copy_file(&self, src: &Path, dst: &Path, _mode: u32) -> Result<()> {
-            let content =
-                self.get(src).ok_or_else(|| anyhow!("源文件不存在: {}", src.display()))?;
-            self.seed(dst, &content);
             Ok(())
         }
         fn exists(&self, path: &Path) -> bool {
@@ -1576,57 +1494,16 @@ mod tests {
         sys.seed(&agentcookie::managed_binary_path(&loaded.paths), "#!/bin/sh\nexit 0\n");
     }
 
-    fn seed_abw(sys: &FakeSys) {
-        sys.seed(Path::new("/fake/bin/abw"), "binary");
-    }
-
     #[cfg(unix)]
     #[test]
-    fn fresh_abw_link_tracks_package_upgrades_without_reinit() {
+    fn init_does_not_touch_local_abw() {
         let home = tempfile::tempdir().unwrap();
-        let sibling = home.path().join("packaged-abw");
-        let target = home.path().join(".local/bin/abw");
-        let sys = crate::system::RealSystem;
-        std::fs::write(&sibling, b"v1").unwrap();
-        let mut summary = InitSummary::default();
-        install_abw_link(&sibling, &target, &sys, true, &mut summary).unwrap();
-        assert!(!home.path().join(".local").exists());
-        install_abw_link(&sibling, &target, &sys, false, &mut summary).unwrap();
-        assert_eq!(std::fs::read_link(&target).unwrap(), sibling);
-        let upgrade = home.path().join("new-abw");
-        std::fs::write(&upgrade, b"v2").unwrap();
-        std::fs::rename(upgrade, &sibling).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"v2");
-        install_abw_link(&sibling, &target, &sys, false, &mut summary).unwrap();
-        assert_eq!(summary.warnings, [] as [String; 0]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn abw_install_preserves_unknown_files_and_links_even_if_dangling() {
-        use std::os::unix::fs::symlink;
-        let home = tempfile::tempdir().unwrap();
-        let sibling = home.path().join("packaged-abw");
-        let user_file = home.path().join("user-abw");
-        let linked = home.path().join("linked-abw");
-        let dangling = home.path().join("dangling-abw");
-        let missing = home.path().join("missing");
-        let sys = crate::system::RealSystem;
-        std::fs::write(&sibling, b"v2").unwrap();
-        std::fs::write(&user_file, b"user copy").unwrap();
-        symlink(&user_file, &linked).unwrap();
-        symlink(&missing, &dangling).unwrap();
-        for path in [&user_file, &linked, &dangling] {
-            let mut summary = InitSummary::default();
-            install_abw_link(&sibling, path, &sys, false, &mut summary).unwrap();
-            assert!(summary.warnings.iter().any(|w| w.contains("type -a abw")));
-            // 并发占位（预检之后才出现的文件/链接）同样不可覆盖。
-            assert!(!sys.symlink_if_absent(&sibling, path).unwrap());
-        }
-        assert_eq!(std::fs::read_link(linked).unwrap(), user_file);
-        assert_eq!(std::fs::read_link(dangling).unwrap(), missing);
-        assert_eq!(std::fs::read(user_file).unwrap(), b"user copy");
-        assert!(!missing.exists());
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys::default();
+        let summary =
+            run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
+        assert!(!home.path().join(".local/bin/abw").exists());
+        assert!(!summary.actions.iter().any(|a| a.contains("abw")), "{:?}", summary.actions);
     }
 
     fn node_opts() -> InitOptions {
@@ -1668,7 +1545,6 @@ mod tests {
         let loaded = loaded_in(home.path());
         let sys = FakeSys::default();
         seed_agentcookie(&loaded, &sys);
-        seed_abw(&sys);
         let summary =
             run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
         let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
@@ -1687,7 +1563,6 @@ mod tests {
         let loaded = loaded_in(home.path());
         let sys = FakeSys { hostname: Some("linux-1".into()), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys);
-        seed_abw(&sys);
         let summary =
             run_init_with(&loaded, &node_opts(), &sys, &NoopDownloader, &|_| None).unwrap();
         let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
@@ -1733,7 +1608,6 @@ mod tests {
         });
         let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys);
-        seed_abw(&sys);
         let launch_dir = home.path().join("Library/LaunchAgents");
         let old_source = launch_dir.join(LAUNCH_AGENT_FILE);
         let old_target = launch_dir.join(format!("{LAUNCH_AGENT_LABEL}.n37.plist"));
@@ -1780,7 +1654,6 @@ mod tests {
         let loaded = loaded_in(home.path());
         let sys = FakeSys { is_macos: true, uid: Some(501), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys);
-        seed_abw(&sys);
         let launch_dir = home.path().join("Library/LaunchAgents");
         let old_sink = launch_dir.join(LAUNCH_AGENT_SINK_FILE);
         sys.seed(&old_sink, &format!("{PLIST_MARKER}\n<plist>old</plist>\n"));
@@ -1858,7 +1731,6 @@ mod tests {
         let loaded = loaded_in(home.path());
         let sys = FakeSys::default();
         seed_agentcookie(&loaded, &sys);
-        seed_abw(&sys);
         let mut opts = node_opts();
         opts.dry_run = true;
         let summary = run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
@@ -1874,7 +1746,6 @@ mod tests {
         let loaded = loaded_in(home.path());
         let sys = FakeSys { hostname: Some("my-hub".into()), ..FakeSys::default() };
         seed_agentcookie(&loaded, &sys);
-        seed_abw(&sys);
         let opts = InitOptions { role: Some("hub".into()), ..InitOptions::default() };
         run_init_with(&loaded, &opts, &sys, &NoopDownloader, &|_| None).unwrap();
         let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();

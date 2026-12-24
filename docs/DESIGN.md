@@ -50,7 +50,6 @@ crates/abx/        可执行 crate（IO / 进程 / 网络 / 服务）
 | `~/.agentcookie/sources/default` | sink 默认 source id（首个成功推送的 source，原子写入不再改变） | 0600 |
 | `~/.agentcookie/cookies-plain.db`（`ABX_SIDECAR_DB`） | 旧版单 sidecar（仅当 sink 尚无默认 source 时作为默认 source 回退；`ABX_SIDECAR_DB` 可覆盖默认 source 的 sidecar 路径） | — |
 | `~/.local/share/abx/bin/agentcookie-v1.11.0` | 托管 agentcookie 二进制 | 0700 |
-| `~/.local/bin/abw` | 初始化时在空路径创建链接，指向当前 abx 同目录的 abw；已有副本或其他链接保留 | 符号链接 |
 | `~/.config/agentcookie/blocklist.yaml` | source 本机 agentcookie 导出的过滤配置 | — |
 | `~/.cache/abx/states/<source_id>.json` | 显式节点选择器（`--state node:<uid>`、`--profile node:<uid>`）与非默认 source 的 storageState | 0600，目录 0700 |
 | `~/.local/share/abx/profiles/node/<source_id>`（`ABX_DATA_DIR`） | `abw --profile node:<uid>` 的托管持久 Chrome profile | 0700，拒绝符号链接/非目录 |

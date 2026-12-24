@@ -622,9 +622,6 @@ mod tests {
             }
             Ok(())
         }
-        fn copy_file(&self, _src: &Path, _dst: &Path, _mode: u32) -> Result<()> {
-            Ok(())
-        }
         fn exists(&self, path: &Path) -> bool {
             self.files.borrow().contains_key(path)
         }
