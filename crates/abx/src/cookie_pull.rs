@@ -8,11 +8,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow};
 
 use crate::config::LoadedConfig;
-use crate::cookie_sync::{read_snapshot_meta, update_snapshot_meta_generated_at};
+use crate::cookie_sync::{
+    read_snapshot_meta, source_sidecar_path, update_snapshot_meta_generated_at,
+};
 use crate::node_client::ClientUplink;
 
 /// `abw` 自动补拉的默认快照最大年龄（秒）。
 pub const DEFAULT_MAX_AGE_SECS: i64 = 120;
+
+/// 读取 `ABX_COOKIE_MAX_AGE_SECS`。非法、负数或溢出值回落到默认 120 秒；
+/// `0` 是有效值，表示每次启动都补拉。
+#[must_use]
+pub fn max_age_secs_from_env() -> i64 {
+    parse_max_age_secs(std::env::var("ABX_COOKIE_MAX_AGE_SECS").ok().as_deref())
+}
+
+fn parse_max_age_secs(raw: Option<&str>) -> i64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .and_then(|value| i64::try_from(value).ok())
+        .unwrap_or(DEFAULT_MAX_AGE_SECS)
+}
 
 /// 一次补拉的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +59,7 @@ pub fn snapshot_age_secs(loaded: &LoadedConfig, source_uid: &str) -> Option<i64>
 /// 快照是否超过 TTL；缺失视为过期。
 #[must_use]
 pub fn is_stale(loaded: &LoadedConfig, source_uid: &str, max_age_secs: i64) -> bool {
+    let max_age_secs = if max_age_secs < 0 { DEFAULT_MAX_AGE_SECS } else { max_age_secs };
     snapshot_age_secs(loaded, source_uid).is_none_or(|age| age >= max_age_secs)
 }
 
@@ -145,6 +161,15 @@ pub async fn refresh_source(
         .await;
         match result {
             Ok(Ok((cookies, generated_at))) => {
+                let sidecar = source_sidecar_path(&loaded.paths.home, &source_uid);
+                if !sidecar.exists() {
+                    errors.push(format!(
+                        "hub `{}`: source 返回成功但本地 sidecar 不存在: {}",
+                        uplink.name,
+                        sidecar.display()
+                    ));
+                    continue;
+                }
                 update_snapshot_meta_generated_at(
                     &loaded.paths.home,
                     &source_uid,
@@ -220,9 +245,23 @@ mod tests {
         let age = snapshot_age_secs(&loaded, "u-source").unwrap();
         assert!((8..=12).contains(&age), "{age}");
         assert!(!is_stale(&loaded, "u-source", 120));
+        assert!(!is_stale(&loaded, "u-source", -1));
         assert!(is_stale(&loaded, "u-source", 5));
         // TTL=0 时即使刚收到也视为过期，供每次启动都补拉。
         assert!(is_stale(&loaded, "u-source", 0));
+    }
+
+    #[test]
+    fn max_age_env_parsing_rejects_negative_and_invalid_values() {
+        assert_eq!(parse_max_age_secs(Some("0")), 0);
+        assert_eq!(parse_max_age_secs(Some("120")), 120);
+        assert_eq!(parse_max_age_secs(Some(" 3600 ")), 3600);
+        assert_eq!(parse_max_age_secs(Some("-1")), DEFAULT_MAX_AGE_SECS);
+        assert_eq!(parse_max_age_secs(Some("abc")), DEFAULT_MAX_AGE_SECS);
+        assert_eq!(parse_max_age_secs(Some("")), DEFAULT_MAX_AGE_SECS);
+        assert_eq!(parse_max_age_secs(None), DEFAULT_MAX_AGE_SECS);
+        // 超过 i64 的极大值同样回落默认，避免溢出后变成负数。
+        assert_eq!(parse_max_age_secs(Some("18446744073709551615")), DEFAULT_MAX_AGE_SECS);
     }
 
     #[test]

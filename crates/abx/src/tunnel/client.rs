@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use abx_core::{ChromeNodeInfo, NodeMessage};
 use anyhow::{Context, Result, anyhow};
@@ -16,8 +16,8 @@ use tokio::sync::Semaphore;
 
 use super::{
     DIRECT_CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, MAX_CONNECTIONS, RELAY_JOIN_TIMEOUT,
-    TCP_CONNECT_TIMEOUT, configure_tcp_keepalive, log, read_reply, resolve_socket_addr,
-    try_acquire_permit, write_request,
+    TCP_CONNECT_TIMEOUT, configure_tcp_keepalive, log, random_stream_id, read_reply,
+    resolve_socket_addr, try_acquire_permit, write_request,
 };
 
 #[derive(Debug)]
@@ -146,6 +146,13 @@ pub async fn hub_capabilities(hub_addr: SocketAddr) -> Result<Vec<String>> {
     }
 }
 
+/// 当前 Unix 秒，用于补拉控制帧的时效校验。
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+}
+
 /// 请求 hub 让指定 cookie source 立即补推快照。
 ///
 /// # Errors
@@ -170,6 +177,8 @@ pub async fn request_cookie_refresh(
             source_node: source_node.to_string(),
             node_key: node_key.to_string(),
             target_node: target_node.to_string(),
+            sent_at: unix_now(),
+            nonce: random_stream_id()?,
         },
     )
     .await?;

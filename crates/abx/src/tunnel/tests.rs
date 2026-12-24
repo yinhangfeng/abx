@@ -346,6 +346,11 @@ async fn cookie_refresh_reports_missing_worker_and_offline_target() {
             source_node: "leaf".to_string(),
             node_key: TEST_NODE_KEY.to_string(),
             target_node: "hub".to_string(),
+            sent_at: i64::try_from(
+                SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            )
+            .unwrap_or(i64::MAX),
+            nonce: random_stream_id().unwrap(),
         },
     )
     .await;
@@ -361,6 +366,11 @@ async fn cookie_refresh_reports_missing_worker_and_offline_target() {
             source_node: "leaf".to_string(),
             node_key: TEST_NODE_KEY.to_string(),
             target_node: "offline-node".to_string(),
+            sent_at: i64::try_from(
+                SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            )
+            .unwrap_or(i64::MAX),
+            nonce: random_stream_id().unwrap(),
         },
     )
     .await;
@@ -369,6 +379,30 @@ async fn cookie_refresh_reports_missing_worker_and_offline_target() {
         "{resp:?}"
     );
 
+    hub_task.abort();
+}
+
+#[tokio::test]
+async fn cookie_refresh_rejects_replayed_nonce() {
+    let (hub_addr, hub_task) = start_hub("hub", "secret", vec![9222]).await;
+    let frame = NodeMessage::CookieRefresh {
+        token: "secret".to_string(),
+        source_node: "leaf".to_string(),
+        node_key: TEST_NODE_KEY.to_string(),
+        target_node: "offline-node".to_string(),
+        sent_at: i64::try_from(
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        )
+        .unwrap_or(i64::MAX),
+        nonce: random_stream_id().unwrap(),
+    };
+    let first = raw_exchange(hub_addr, &frame).await;
+    assert!(matches!(&first, NodeMessage::Error { message, .. } if message.contains("不在线")));
+    let second = raw_exchange(hub_addr, &frame).await;
+    assert!(
+        matches!(&second, NodeMessage::Error { message, .. } if message.contains("nonce 已使用")),
+        "{second:?}"
+    );
     hub_task.abort();
 }
 

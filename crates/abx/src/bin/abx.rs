@@ -165,12 +165,12 @@ enum CookieAction {
     /// 请求 source 立即补推快照（pull 语义，数据仍走现有 push 通道）。
     Pull {
         /// source 节点选择器（稳定 uid 或显示名）。
-        #[arg(long, value_name = "NODE")]
+        #[arg(long, value_name = "NODE", value_parser = parse_node_selector)]
         node: String,
         /// 指定 hub（uid、显示名或地址；多 hub 时可省略，按配置顺序尝试）。
         #[arg(long, value_name = "HUB")]
         hub: Option<String>,
-        /// 只更新 sidecar/meta，不重建 state。
+        /// 只更新 meta，不重建 state/sidecar。
         #[arg(long)]
         no_sync: bool,
         /// 输出 JSON envelope。
@@ -727,6 +727,15 @@ fn unique_peer_name(node: &abx_core::config::NodeConfig, base: &str) -> String {
 }
 
 /// 规范化 `abx node hub add` 的地址：省略端口时补默认 hub 端口 7940。
+fn parse_node_selector(raw: &str) -> Result<String, String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        Err("source 节点选择器不能为空".to_string())
+    } else {
+        Ok(value.to_string())
+    }
+}
+
 fn normalize_hub_address(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1828,7 +1837,10 @@ fn cmd_cookie_pull(node: &str, hub: Option<&str>, no_sync: bool, json: bool) -> 
     } else {
         println!(
             "已补拉 source `{}`：{} 条 cookie，快照生成于 {}，经由 hub `{}`",
-            report.source_uid, report.cookies, report.generated_at, report.hub
+            report.source_uid,
+            report.cookies,
+            format_unix_utc(report.generated_at),
+            report.hub
         );
         if let Some(path) = state_path {
             println!("已重建 state：{}", path.display());
@@ -2177,8 +2189,8 @@ fn cmd_status(json: bool) -> ExitCode {
                 "  source {}{}: updated_at={} snapshot_at={} cookies={} db={}",
                 source.id,
                 if source.default { "（默认）" } else { "" },
-                source.updated_at.map_or_else(|| "-".to_string(), |t| t.to_string()),
-                source.snapshot_at.map_or_else(|| "-".to_string(), |t| t.to_string()),
+                source.updated_at.map_or_else(|| "-".to_string(), format_unix_utc),
+                source.snapshot_at.map_or_else(|| "-".to_string(), format_unix_utc),
                 source.cookies.map_or_else(|| "-".to_string(), |n| n.to_string()),
                 source.sidecar_db.display()
             );
@@ -2233,6 +2245,37 @@ fn cmd_status(json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// 把 Unix 秒格式化为 UTC 字符串；无效/负数直接显示原值。
+fn format_unix_utc(timestamp: i64) -> String {
+    if timestamp < 0 {
+        return timestamp.to_string();
+    }
+    let days = timestamp.div_euclid(86_400);
+    let seconds = timestamp.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds / 3_600;
+    let minute = (seconds % 3_600) / 60;
+    let second = seconds % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Howard Hinnant 的 `civil_from_days`：把 1970-01-01 起的 UTC 天数转成年月日。
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month, day)
+}
+
 fn print_file_status(label: &str, status: &abx::status::FileStatus) {
     if !status.exists {
         println!("{label}: 不存在（{}）", status.path.display());
@@ -2246,6 +2289,12 @@ fn print_file_status(label: &str, status: &abx::status::FileStatus) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_unix_timestamp_as_utc() {
+        assert_eq!(format_unix_utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_unix_utc(1_700_000_001), "2023-11-14 22:13:21 UTC");
+    }
 
     #[test]
     fn normalize_hub_address_adds_default_port_7940() {

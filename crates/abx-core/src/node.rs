@@ -364,6 +364,12 @@ pub enum NodeMessage {
         node_key: String,
         /// cookie source 节点选择器（uid 或显示名）。
         target_node: String,
+        /// 发送时间（Unix 秒），用于限制控制帧重放窗口。
+        #[serde(default)]
+        sent_at: i64,
+        /// 一次性随机 nonce（hex），hub 在时效窗口内去重。
+        #[serde(default)]
+        nonce: String,
     },
     /// hub 向 source 节点转发补拉请求。
     CookieRefreshRequest {
@@ -486,6 +492,8 @@ mod tests {
             source_node: "u-sink".to_string(),
             node_key: "key".to_string(),
             target_node: "u-source".to_string(),
+            sent_at: 1_700_000_000,
+            nonce: "0123456789abcdef0123456789abcdef".to_string(),
         };
         let json = serde_json::to_string(&refresh).unwrap();
         assert!(json.contains("\"type\":\"cookie_refresh\""), "{json}");

@@ -144,6 +144,29 @@ fn abx_cookie_pull_help_lists_flags() {
 }
 
 #[test]
+fn abx_cookie_pull_rejects_empty_node_as_usage_error() {
+    let out = Command::new(env!("CARGO_BIN_EXE_abx"))
+        .args(["cookie", "pull", "--node", ""])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "stderr={}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn abx_cookie_pull_failure_uses_error_envelope() {
+    let home = tempfile::tempdir().unwrap();
+    let out = abx(home.path())
+        .args(["cookie", "pull", "--node", "missing-source", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["ok"], false, "{stdout}");
+    assert!(value["error"].as_str().is_some_and(|err| !err.is_empty()), "{stdout}");
+}
+
+#[test]
 fn abx_version_prints_package_version() {
     let out = Command::new(env!("CARGO_BIN_EXE_abx")).arg("--version").output().unwrap();
     assert!(out.status.success());

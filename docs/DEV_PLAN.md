@@ -471,3 +471,18 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] `CookieSourceStatus` 增加 `snapshot_at` / `cookies`；`abw cookie-sources` / `abx status` 展示。
 - [x] 测试：协议 roundtrip/旧字段兼容、hub 路由成功/失败、peer uid/显示名匹配、TTL/meta、CLI help；全量 `cargo test --workspace`。
 - [x] 文档：ADR 0027 / 0028，README / DESIGN / PRD / SKILL。
+
+### v0.2.0-alpha.24 review 修复（2026-12-24）
+
+- [x] P1：`deny.toml` 允许 `notify 8.x` 的 `CC0-1.0`，恢复 CI 的 `cargo deny check`。
+- [x] watcher：baseline/fallback 统一受 30 秒最小推送间隔约束；运行中每 5 分钟重建，baseline 发现“DB 已变但无事件”时立即重建；事件文件名大小写不敏感并接受父目录事件；fs 通道改为有界 `mpsc`，风暴时丢弃多余通知。
+- [x] DB 签名加入首尾各 4 KiB 采样哈希，兜住同尺寸同 mtime 的内容改写。
+- [x] 能力声明：只有 `cookie_sync=source` 且 worker 已启动的节点才在 `Register` 声明 `cookie_refresh_v1`；每次重连重新计算。
+- [x] pull 控制面：同 target 在途请求原子合并；`CookieRefresh` 增加 `sent_at` + `nonce`，hub 校验 ±120 秒时效与 5 分钟 nonce 去重。
+- [x] `ABX_COOKIE_MAX_AGE_SECS` 按 `u64` 解析，负数/非数字/溢出回落 120 秒；`abw` 改用 `refresh_if_stale`，不再重复判断 TTL。
+- [x] pull 不再强制重导：refresh 绕过节流但复用 export 缓存（`force_all=false`）；`CookieRefreshOk` 后先确认 sidecar 存在再更新 `meta.generatedAt`。
+- [x] P3：移除 pending 匹配的 `unreachable!()`；`CookieRefreshFailed` 透传；节点选择器歧义报错；`Target` Debug 脱敏 token；CLI `--node` 空值即参数错误、`status` 时间改 UTC；启动顺序改为先注册 watcher 再首推。
+- [x] 测试：355 项全绿（abx lib 184、bin 2、CLI 89、abx-core 80）；新增 nonce 重放、事件过滤、签名同尺寸变更、动态能力、TTL 非法值、CLI 空选择器/错误 envelope、退避 7 档断言。
+- [x] 文档：README / DESIGN / PRD / ADR 0027 / 0028 / SKILL 同步。
+- [ ] Win11（WSL）同 commit 双端验证：fmt/clippy/test/nextest/typos/taplo/`cargo deny check`。
+- [ ] 打 tag `v0.2.0-alpha.24`、发布并校验 npm/GitHub Release。

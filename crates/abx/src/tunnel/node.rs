@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use abx_core::config::{COOKIE_SINK_PORT, ChromeAccessMode};
+use abx_core::config::{COOKIE_SINK_PORT, ChromeAccessMode, Config, CookieSyncMode};
 use abx_core::{ErrorCode, NodeMessage};
 use anyhow::{Context, Result, anyhow};
 use tokio::net::{TcpListener, TcpStream};
@@ -520,6 +520,30 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
     }
 }
 
+/// 只有本机确实是 `cookie_sync=source` 且已启动 source worker 时，才向 hub
+/// 声明 `cookie_refresh_v1`；sink-only 节点不应被 hub 误认为可补拉目标。
+fn node_capabilities(
+    config_path: Option<&std::path::Path>,
+    source_worker_ready: bool,
+) -> Vec<String> {
+    if !source_worker_ready {
+        return Vec::new();
+    }
+    let Some(path) = config_path else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(config) = Config::parse(&text) else {
+        return Vec::new();
+    };
+    if config.node.cookie_sync != CookieSyncMode::Source {
+        return Vec::new();
+    }
+    vec![abx_core::NODE_CAP_COOKIE_REFRESH.to_string()]
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn maintain_hub_connection(
     mut hub_uid: String,
@@ -543,6 +567,7 @@ async fn maintain_hub_connection(
     let mut backoff = RECONNECT_MIN;
     loop {
         let started = Instant::now();
+        let capabilities = node_capabilities(config_path.as_deref(), source_refresh.is_some());
         let current = token_state.read().map(|v| v.clone()).unwrap_or_default();
         let outcome = if current.trim().is_empty() {
             match enroll_with_hub(
@@ -603,6 +628,7 @@ async fn maintain_hub_connection(
                             policy.clone(),
                             Arc::clone(&grants),
                             source_refresh.clone(),
+                            capabilities.clone(),
                         )
                         .await
                     }
@@ -627,6 +653,7 @@ async fn maintain_hub_connection(
                 policy.clone(),
                 Arc::clone(&grants),
                 source_refresh.clone(),
+                capabilities.clone(),
             )
             .await
         };
@@ -736,6 +763,7 @@ async fn hub_session(
     policy: ChromePolicy,
     grants: Arc<NodeState>,
     source_refresh: Option<crate::cookie_watch::SourceWorkerHandle>,
+    capabilities: Vec<String>,
 ) -> Result<()> {
     let mut socket = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(hub_addr))
         .await
@@ -751,7 +779,7 @@ async fn hub_session(
             node_key: node_key.to_string(),
             listen_port,
             advertise,
-            capabilities: vec![abx_core::NODE_CAP_COOKIE_REFRESH.to_string()],
+            capabilities: capabilities.clone(),
         },
     )
     .await?;
@@ -1137,4 +1165,24 @@ async fn handle_relay_request(
         }
     }
     bridge_or_log(&mut hub, &mut target, &format!("node {node_id} 中继")).await;
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn cookie_refresh_capability_requires_source_role_and_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[node]\nid = \"source\"\ncookie_sync = \"source\"\n").unwrap();
+        assert_eq!(
+            node_capabilities(Some(&path), true),
+            vec![abx_core::NODE_CAP_COOKIE_REFRESH.to_string()]
+        );
+        assert_eq!(node_capabilities(Some(&path), false), Vec::<String>::new());
+        std::fs::write(&path, "[node]\nid = \"sink\"\ncookie_sync = \"sink\"\n").unwrap();
+        assert_eq!(node_capabilities(Some(&path), true), Vec::<String>::new());
+        assert_eq!(node_capabilities(None, true), Vec::<String>::new());
+    }
 }

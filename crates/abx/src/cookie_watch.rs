@@ -6,6 +6,8 @@
 //! 每次只写 sidecar，不需要像 agentcookie 那样通过全量 push 重建 pull cache。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -30,6 +32,9 @@ const FALLBACK_POLL: Duration = Duration::from_secs(3);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const BACKOFF_BASE: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+/// FSEvents/inotify 可能因目录重建、rename 换 inode 等原因静默失效；
+/// 周期性重建 watcher，避免只能依赖 30 秒 baseline 兜底。
+const WATCHER_REFRESH: Duration = Duration::from_secs(5 * 60);
 
 /// watcher 的节流参数；默认值对齐 agentcookie，可用环境变量调低便于调试。
 #[derive(Debug, Clone, Copy)]
@@ -140,7 +145,7 @@ pub fn spawn_source_worker(home: PathBuf, config_path: PathBuf) -> SourceWorkerH
     SourceWorkerHandle { tx }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Target {
     name: String,
     hub_uid: String,
@@ -148,6 +153,19 @@ struct Target {
     hub_address: String,
     token: String,
     identity: String,
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target")
+            .field("name", &self.name)
+            .field("hub_uid", &self.hub_uid)
+            .field("hub_name", &self.hub_name)
+            .field("hub_address", &self.hub_address)
+            .field("token", &"***")
+            .field("identity", &self.identity)
+            .finish()
+    }
 }
 
 impl Target {
@@ -160,6 +178,8 @@ impl Target {
 struct FileSignature {
     modified: Option<SystemTime>,
     len: u64,
+    /// 首尾各 4 KiB 的短哈希，用来兜住「同尺寸、同 mtime」的内容改写。
+    sample: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -219,6 +239,20 @@ async fn run_source_worker(
     let mut last_push_at: Option<tokio::time::Instant> = None;
     let mut last_error_log: Option<tokio::time::Instant> = None;
 
+    // 先注册 watcher，再做启动首推：首推期间到达的 Chrome 写入不会漏掉。
+    let (fs_tx, mut fs_rx) = mpsc::channel(16);
+    let mut watcher = start_watcher(&home, fs_tx.clone());
+    let mut last_watcher_refresh = tokio::time::Instant::now();
+    if watcher.is_none() {
+        crate::tunnel::log(
+            "cookie-source",
+            &format!(
+                "文件事件监听不可用，降级为 {} 秒轮询（baseline 仍保留）",
+                settings.fallback_poll.as_secs()
+            ),
+        );
+    }
+
     // 启动即推：不等待第一个 fs 事件或 baseline。
     match run_cycle(&home, &config_path, &mut cache, &mut states, None, true).await {
         Ok(report) => {
@@ -231,35 +265,28 @@ async fn run_source_worker(
         }
     }
 
-    let (fs_tx, mut fs_rx) = mpsc::unbounded_channel();
-    let mut watcher = start_watcher(&home, fs_tx.clone());
-    if watcher.is_none() {
-        crate::tunnel::log(
-            "cookie-source",
-            &format!(
-                "文件事件监听不可用，降级为 {} 秒轮询（baseline 仍保留）",
-                settings.fallback_poll.as_secs()
-            ),
-        );
-    }
     let mut baseline = tokio::time::interval(settings.baseline_tick);
     baseline.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     baseline.tick().await;
     let mut fallback = tokio::time::interval(settings.fallback_poll);
     fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     fallback.tick().await;
+    let mut last_baseline_at = tokio::time::Instant::now();
+    let mut last_fs_event_at: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
             command = commands.recv() => {
                 let Some(SourceCommand::Refresh { request, reply }) = command else { break };
+                // 补拉显式绕过最小推送间隔（用户/abw 需要立即刷新），
+                // 但复用 export 缓存：只有 DB 签名变化时才重新导出。
                 let result = match run_cycle(
                     &home,
                     &config_path,
                     &mut cache,
                     &mut states,
                     Some(&request),
-                    true,
+                    false,
                 )
                 .await
                 {
@@ -272,20 +299,36 @@ async fn run_source_worker(
                 let _ = reply.send(result);
             }
             _ = baseline.tick() => {
-                // baseline 每次都检查 DB 签名与失败退避，兜住 watcher 漏掉的事件。
-                match run_cycle(&home, &config_path, &mut cache, &mut states, None, false).await {
-                    Ok(report) => {
-                        if report.attempted_push {
-                            last_push_at = Some(tokio::time::Instant::now());
+                // baseline 每次检查 DB 签名与失败退避；如果签名已经变了但 fs 通道
+                // 没有事件，说明 watcher 可能静默失效，主动重建一次。
+                let missed_event = watcher.is_some()
+                    && !cache.retry_export
+                    && cache.db_signature.is_some_and(|signature| signature != db_signature(&home))
+                    && last_fs_event_at.is_none_or(|at| at < last_baseline_at);
+                if missed_event {
+                    crate::tunnel::log(
+                        "cookie-source",
+                        "DB 已变化但未收到文件事件，重建 watcher",
+                    );
+                    watcher = None;
+                }
+                last_baseline_at = tokio::time::Instant::now();
+                if !push_throttled(last_push_at, settings.min_push_interval) {
+                    match run_cycle(&home, &config_path, &mut cache, &mut states, None, false).await {
+                        Ok(report) => {
+                            if report.attempted_push {
+                                last_push_at = Some(tokio::time::Instant::now());
+                            }
                         }
+                        Err(err) => log_worker_error(&err, &mut last_error_log),
                     }
-                    Err(err) => log_worker_error(&err, &mut last_error_log),
                 }
             }
             Some(()) = fs_rx.recv() => {
+                last_fs_event_at = Some(tokio::time::Instant::now());
                 debounce_events(&mut fs_rx, settings.debounce).await;
                 // 最小推送间隔未到：留给 baseline 处理，避免 Chrome 连续写触发风暴。
-                if last_push_at.is_some_and(|at| at.elapsed() < settings.min_push_interval) {
+                if push_throttled(last_push_at, settings.min_push_interval) {
                     continue;
                 }
                 match run_cycle(&home, &config_path, &mut cache, &mut states, None, false).await {
@@ -298,6 +341,10 @@ async fn run_source_worker(
                 }
             }
             _ = fallback.tick(), if watcher.is_none() => {
+                // fallback 也是自动路径，同样受最小推送间隔约束。
+                if push_throttled(last_push_at, settings.min_push_interval) {
+                    continue;
+                }
                 match run_cycle(&home, &config_path, &mut cache, &mut states, None, false).await {
                     Ok(report) => {
                         if report.attempted_push {
@@ -308,11 +355,22 @@ async fn run_source_worker(
                 }
             }
         }
-        // watcher 可能在运行中失效；每轮 baseline 尝试恢复一次。
-        if watcher.is_none() {
+        // watcher 构造失败时持续重试；运行中的 watcher 每 5 分钟重建一次，
+        // 规避 FSEvents/inotify 静默失效后永久不再触发事件。
+        let now = tokio::time::Instant::now();
+        if watcher.is_none() || last_watcher_refresh.elapsed() >= WATCHER_REFRESH {
+            let had_watcher = watcher.is_some();
             watcher = start_watcher(&home, fs_tx.clone());
+            last_watcher_refresh = now;
+            if had_watcher && watcher.is_none() {
+                crate::tunnel::log("cookie-source", "watcher 重建失败，降级为 fallback 轮询");
+            }
         }
     }
+}
+
+fn push_throttled(last_push_at: Option<tokio::time::Instant>, interval: Duration) -> bool {
+    last_push_at.is_some_and(|at| at.elapsed() < interval)
 }
 
 fn log_worker_error(err: &anyhow::Error, last_error_log: &mut Option<tokio::time::Instant>) {
@@ -329,22 +387,34 @@ fn log_worker_error(err: &anyhow::Error, last_error_log: &mut Option<tokio::time
     *last_error_log = Some(tokio::time::Instant::now());
 }
 
-async fn debounce_events(rx: &mut mpsc::UnboundedReceiver<()>, debounce: Duration) {
+async fn debounce_events(rx: &mut mpsc::Receiver<()>, debounce: Duration) {
     while let Ok(Some(())) = tokio::time::timeout(debounce, rx.recv()).await {}
 }
 
-fn start_watcher(home: &Path, tx: mpsc::UnboundedSender<()>) -> Option<notify::RecommendedWatcher> {
+fn is_relevant_event_path(path: &Path, watched_dir: &Path) -> bool {
+    // 部分 FSEvents 只上报父目录路径；目录级事件交给 baseline 的签名检查兜底。
+    if path == watched_dir {
+        return true;
+    }
+    if !path.starts_with(watched_dir) {
+        return false;
+    }
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        ["Cookies", "Cookies-wal", "Cookies-journal", "Cookies-shm"]
+            .iter()
+            .any(|target| name.eq_ignore_ascii_case(target))
+    })
+}
+
+fn start_watcher(home: &Path, tx: mpsc::Sender<()>) -> Option<notify::RecommendedWatcher> {
     let db = home.join(DEFAULT_CHROME_DB_REL);
     let dir = db.parent()?.to_path_buf();
+    let watched_dir = dir.clone();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
         let Ok(event) = result else { return };
-        let relevant = event.paths.iter().any(|path| {
-            path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
-                matches!(name, "Cookies" | "Cookies-wal" | "Cookies-journal" | "Cookies-shm")
-            })
-        });
-        if relevant {
-            let _ = tx.send(());
+        if event.paths.iter().any(|path| is_relevant_event_path(path, &watched_dir)) {
+            // 有界通道：事件风暴时丢弃多余通知，500ms debounce 与 baseline 会合并。
+            let _ = tx.try_send(());
         }
     })
     .ok()?;
@@ -541,11 +611,15 @@ async fn run_cycle(
 }
 
 fn mark_failure(state: &mut TargetState) {
+    mark_failure_at(state, tokio::time::Instant::now());
+}
+
+fn mark_failure_at(state: &mut TargetState, now: tokio::time::Instant) {
     state.pushed_signature = None;
     state.failures = state.failures.saturating_add(1);
     let exponent = state.failures.saturating_sub(1).min(6);
     let delay = BACKOFF_BASE.saturating_mul(1_u32 << exponent).min(BACKOFF_MAX);
-    state.next_attempt = Some(tokio::time::Instant::now() + delay);
+    state.next_attempt = Some(now + delay);
 }
 
 fn find_refresh_target<'a>(targets: &'a [Target], request: &RefreshRequest) -> Result<&'a Target> {
@@ -628,7 +702,33 @@ fn db_signature(home: &Path) -> DbSignature {
 
 fn file_signature(path: &Path) -> Option<FileSignature> {
     let metadata = std::fs::metadata(path).ok()?;
-    Some(FileSignature { modified: metadata.modified().ok(), len: metadata.len() })
+    let len = metadata.len();
+    Some(FileSignature {
+        modified: metadata.modified().ok(),
+        len,
+        sample: sample_file_hash(path, len).unwrap_or(0),
+    })
+}
+
+/// 对文件首尾各 4 KiB 做短哈希。完整 hash 一个几十 MB 的 Cookies 库每 30 秒
+/// 都要读全量，成本过高；首尾采样可覆盖绝大多数「同尺寸改写」场景。
+fn sample_file_hash(path: &Path, len: u64) -> Option<u64> {
+    const SAMPLE: usize = 4096;
+    let sample_len = u64::try_from(SAMPLE).ok()?;
+    let tail_offset = i64::try_from(SAMPLE).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    len.hash(&mut hasher);
+    let head_len = usize::try_from(len.min(sample_len)).ok()?;
+    let mut buffer = [0_u8; SAMPLE];
+    file.read_exact(&mut buffer[..head_len]).ok()?;
+    buffer[..head_len].hash(&mut hasher);
+    if len > sample_len {
+        file.seek(SeekFrom::End(-tail_offset)).ok()?;
+        file.read_exact(&mut buffer).ok()?;
+        buffer.hash(&mut hasher);
+    }
+    Some(hasher.finish())
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -647,19 +747,41 @@ mod tests {
     #[test]
     fn backoff_grows_and_caps() {
         let mut state = TargetState::default();
-        for expected in [30u64, 60, 120, 240] {
-            mark_failure(&mut state);
+        // 固定 now，逐档断言 30/60/120/240/480/960/1800 秒。
+        let now = tokio::time::Instant::now();
+        for expected in [30u64, 60, 120, 240, 480, 960, 1800] {
+            mark_failure_at(&mut state, now);
             let at = state.next_attempt.unwrap();
-            let now = tokio::time::Instant::now();
-            let secs = at.saturating_duration_since(now).as_secs();
-            assert!(secs >= expected.saturating_sub(1) && secs <= expected + 1);
+            assert_eq!(at.saturating_duration_since(now).as_secs(), expected);
         }
-        for _ in 0..10 {
-            mark_failure(&mut state);
+        for _ in 0..5 {
+            mark_failure_at(&mut state, now);
+            let at = state.next_attempt.unwrap();
+            assert_eq!(at.saturating_duration_since(now).as_secs(), BACKOFF_MAX.as_secs());
         }
-        let at = state.next_attempt.unwrap();
-        let secs = at.saturating_duration_since(tokio::time::Instant::now()).as_secs();
-        assert!(secs <= BACKOFF_MAX.as_secs() + 1);
+    }
+
+    #[test]
+    fn event_filter_accepts_case_variants_and_directory_events() {
+        let dir = Path::new("/tmp/Chrome/Default");
+        assert!(is_relevant_event_path(&dir.join("Cookies"), dir));
+        assert!(is_relevant_event_path(&dir.join("cookies-WAL"), dir));
+        assert!(is_relevant_event_path(dir, dir));
+        assert!(!is_relevant_event_path(&dir.join("History"), dir));
+        assert!(!is_relevant_event_path(Path::new("/tmp/other/Cookies"), dir));
+    }
+
+    #[test]
+    fn file_signature_detects_same_size_content_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Cookies");
+        std::fs::write(&path, vec![b'a'; 8192]).unwrap();
+        let before = file_signature(&path).unwrap();
+        std::fs::write(&path, vec![b'b'; 8192]).unwrap();
+        let after = file_signature(&path).unwrap();
+        assert_eq!(before.len, after.len);
+        assert_ne!(before.sample, after.sample);
+        assert_ne!(before, after);
     }
 
     fn source_config(peer_uid: &str) -> Config {

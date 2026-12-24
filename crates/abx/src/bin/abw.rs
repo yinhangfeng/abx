@@ -1541,10 +1541,7 @@ fn is_valid_scoped_session_id(id: &str) -> bool {
 
 /// 按 TTL 自动补拉 source 快照；未过期时不做任何网络请求。
 fn auto_pull_source(loaded: &LoadedConfig, source_uid: &str, strict: bool) -> Result<(), String> {
-    let max_age = std::env::var("ABX_COOKIE_MAX_AGE_SECS")
-        .ok()
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .unwrap_or(abx::cookie_pull::DEFAULT_MAX_AGE_SECS);
+    let max_age = abx::cookie_pull::max_age_secs_from_env();
     if loaded.config.node.hubs.is_empty()
         && loaded.config.node.role != Some(abx_core::NodeRole::Hub)
     {
@@ -1552,28 +1549,27 @@ fn auto_pull_source(loaded: &LoadedConfig, source_uid: &str, strict: bool) -> Re
         // hub 角色使用 self-uplink，不依赖 [[node.hubs]]。
         return Ok(());
     }
-    if !abx::cookie_pull::is_stale(loaded, source_uid, max_age) {
-        return Ok(());
-    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|err| format!("初始化补拉运行时失败: {err}"))?;
+    // refresh_if_stale 内部会再判断一次 TTL，未过期时直接返回 None，不发起网络请求。
     let result = runtime.block_on(async {
         tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            abx::cookie_pull::refresh_source(loaded, source_uid, None),
+            abx::cookie_pull::refresh_if_stale(loaded, source_uid, max_age),
         )
         .await
     });
     match result {
-        Ok(Ok(report)) => {
+        Ok(Ok(Some(report))) => {
             eprintln!(
                 "abw: 已自动补拉 source `{}`（{} 条，经由 hub `{}`）",
                 report.source_uid, report.cookies, report.hub
             );
             Ok(())
         }
+        Ok(Ok(None)) => Ok(()),
         Ok(Err(err)) => Err(format!("{err:#}")),
         Err(_) => {
             if strict {

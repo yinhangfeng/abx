@@ -14,9 +14,11 @@ source 节点原来每 3 秒轮询 Chrome `Cookies` 数据库的 mtime。这个�
 ### 1. 用 `notify` 监听 Cookies 父目录
 
 - 监听目录而不是文件本身：Chrome 使用 rename-on-write，直接 watch 文件会在第一次替换后失效。
-- 只处理文件名 `Cookies`、`Cookies-wal`、`Cookies-journal`、`Cookies-shm` 的事件。
+- 只处理文件名 `Cookies`、`Cookies-wal`、`Cookies-journal`、`Cookies-shm` 的事件；文件名比较大小写不敏感。
+- 只上报父目录路径的目录级事件也会触发一次检查，由 debounce 后的 DB 签名兜底。
 - 事件到达后做 500ms debounce，合并 Chrome 的连续写入。
 - 监听器创建或 watch 失败时，降级为 3 秒 fallback poll；baseline 仍保留。
+- 运行中的 watcher 每 5 分钟重建一次；baseline 发现 DB 已变化但 fs 通道没有事件时也会主动重建，避免 FSEvents/inotify 静默失效。
 
 ### 2. 推送节流与 baseline
 
@@ -31,11 +33,11 @@ source 节点原来每 3 秒轮询 Chrome `Cookies` 数据库的 mtime。这个�
 
 默认值可用 `ABX_COOKIE_DEBOUNCE_MS` / `ABX_COOKIE_MIN_PUSH_SECS` / `ABX_COOKIE_BASELINE_SECS` / `ABX_COOKIE_FALLBACK_SECS` 调低（调试/测试用，生产不建议缩短）。
 
-baseline 每 30 秒重读配置、检查 DB 签名（`Cookies` + `-wal` + `-journal` + `-shm` 的 mtime + size）、补发失败 target 并处理退避到期。它不做无条件全量推送：abx sink 不重启 Chrome，不需要像 agentcookie 那样靠每 30 秒全量 push 重建 pull cache。
+baseline 每 30 秒重读配置、检查 DB 签名（`Cookies` + `-wal` + `-journal` + `-shm` 的 mtime + size + 首尾各 4 KiB 采样哈希）、补发失败 target 并处理退避到期。baseline 与 fallback 都是自动路径，统一受最小推送间隔约束；只有显式 pull 可以绕过节流。它不做无条件全量推送：abx sink 不重启 Chrome，不需要像 agentcookie 那样靠每 30 秒全量 push 重建 pull cache。
 
 ### 3. 导出前后各取一次 DB 签名
 
-export 期间数据库再变化时设置 `retry_export`，下一轮重新导出，避免长期落后于 Chrome 的真实状态。
+export 期间数据库再变化时设置 `retry_export`，下一轮重新导出，避免长期落后于 Chrome 的真实状态。签名加入首尾采样哈希，用于兜住「同尺寸、同 mtime」的内容改写；完整 hash 一个几十 MB 的 Cookies 库成本过高，采样是成本与漏检率之间的折中。
 
 ### 4. 不因“没有订阅者”停止
 
