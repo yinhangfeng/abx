@@ -494,3 +494,13 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] 新增 `init_does_not_touch_local_abw`；全量测试 356 项全绿（abx lib 183、bin 2、CLI 89、abx-core 80、uid 边界 2）。
 - [x] 文档：DESIGN 移除 `~/.local/bin/abw` 条目，DEV_PLAN 同步。
 - [x] 打 tag `v0.2.0-alpha.25`、发布并校验 npm/GitHub Release/crates.io。
+
+### v0.2.0-alpha.26 节点说明（2026-12-25）
+
+- [x] `[node].description` 随 `Enroll` / `Register` 同步到 hub 注册表；离线节点保留最后一次说明，hub 自身说明从配置实时读取。
+- [x] 新增 `abx init --description`、`abx node describe [<TEXT>] [--clear]`；说明限制 200 个 Unicode 字符、禁止控制字符，写配置后重启本机服务广播。
+- [x] `abw nodes` 增加 `DESCRIPTION` 列与 JSON `description`；`abx hub pending` / `abx hub nodes` / `abx status` 展示说明。
+- [x] 不提升 `NODE_PROTOCOL_VERSION`；旧节点缺字段为空、新字段对旧端忽略。
+- [x] 测试：全量 358 项全绿（abx-core 81、abx lib 184、bin 2、CLI 89、uid 边界 2）；新增配置校验、注册表说明更新与 `abw nodes` 端到端断言。
+- [x] 文档：README / DESIGN / SKILL / DEV_PLAN 同步。
+- [ ] 打 tag `v0.2.0-alpha.26`、发布并校验 npm/GitHub Release/crates.io。

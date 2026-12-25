@@ -2,7 +2,7 @@
 
 Agent Browser eXtension Kit：把一台机器上的 Chrome 登录态由 [agentcookie](https://github.com/mvanhorn/agentcookie) 在本机导出，经 abx 节点网络加密同步到其他机器，供 [agent-browser](https://github.com/vercel-labs/agent-browser) 复用；同时提供远程 Chrome、session 隔离与 skill 安装。
 
-> 当前发布：**v0.2.0-alpha.25**（预发布，接口仍可能调整）。v0.2 已实现 hub/node 节点网络、Cookie 同步、远程 Chrome 与 `abw --cdp node://`；`just check` 全链路通过。
+> 当前发布：**v0.2.0-alpha.26**（预发布，接口仍可能调整）。v0.2 已实现 hub/node 节点网络、Cookie 同步、远程 Chrome、节点说明与 `abw --cdp node://`；`just check` 全链路通过。
 >
 > 产品需求见 [docs/PRD.md](docs/PRD.md)，实现契约与架构见 [docs/DESIGN.md](docs/DESIGN.md)，开发计划见 [docs/DEV_PLAN.md](docs/DEV_PLAN.md)，决策记录见 [docs/adr/](docs/adr/)，开发约定见 [AGENTS.md](AGENTS.md)。
 
@@ -34,7 +34,7 @@ abw --version
 Cargo：
 
 ```bash
-cargo install abx --version 0.2.0-alpha.25 --locked
+cargo install abx --version 0.2.0-alpha.26 --locked
 ```
 
 需要 Rust 1.89+（edition 2024）与 C 编译器（构建 bundled rusqlite）。`agentcookie` 仅 Cookie source 节点需要，`abx init` 会自动下载并校验；sink 节点不下载、不运行 agentcookie。
@@ -335,7 +335,7 @@ chrome_access = "all"   # all | allowlist
 
 ## 排错
 
-- **升级后先跑 `abx doctor`**：核对 PATH 中实际命中的 `abw` 及版本。alpha.25 不会删除旧的 `~/.local/bin/abw`；用 `which -a abw` 检查所有入口，删掉旧副本或调整 PATH，不要直接覆盖来源不明的程序。
+- **升级后先跑 `abx doctor`**：核对 PATH 中实际命中的 `abw` 及版本。alpha.25 及更早版本不会删除旧的 `~/.local/bin/abw`；用 `which -a abw` 检查所有入口，删掉旧副本或调整 PATH，不要直接覆盖来源不明的程序。
 - **`service` warn**：容器/WSL 可能没有 systemd user bus；按提示手工执行 `systemctl --user daemon-reload` 和 `enable --now`。unit 内 PATH 是通用默认值，agent-browser 装在 nvm 等目录时需改 `Environment=PATH=...` 或设置 `ABX_AGENT_BROWSER`。
 - **`abx agentcookie` 退出 127**：source 节点运行 `abx init` 下载托管二进制，或设置 `ABX_AGENTCOOKIE`。sink 不需要 agentcookie。
 - **agentcookie 下载失败**：设置 `ABX_AGENTCOOKIE_MIRROR` / `ABX_AGENTCOOKIE_ASSET`，或手动放到 `~/.local/share/abx/bin/agentcookie-v1.11.0`。
@@ -356,7 +356,7 @@ just test         # cargo nextest run --workspace --all-features
 just lint
 ```
 
-当前测试 356 个（`abx-core` 80、`abx` lib 183、`abx` bin 2、CLI 集成 89、uid 边界 2）。npm 打包演练（无需登录，仅 dry-run）：
+当前测试 358 个（`abx-core` 81、`abx` lib 184、`abx` bin 2、CLI 集成 89、uid 边界 2）。npm 打包演练（无需登录，仅 dry-run）：
 
 ```bash
 cd npm/abx-cli && npm pack --dry-run
