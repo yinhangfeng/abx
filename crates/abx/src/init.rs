@@ -59,6 +59,8 @@ pub struct InitOptions {
     pub dry_run: bool,
     /// `hub` / `node` 角色的节点 id。
     pub node_id: Option<String>,
+    /// 节点自述说明（帮助 agent 选择 cookie source）。
+    pub description: Option<String>,
     /// `hub` / `node` 角色的监听地址。
     pub listen: Option<String>,
     /// `hub` / `node` 角色的直连公告地址。
@@ -341,6 +343,9 @@ fn init_node_network(
         node_cfg.id.as_deref().unwrap_or_default().trim(),
         node_cfg.listen
     ));
+    if !node_cfg.description.trim().is_empty() {
+        summary.action(format!("节点说明: {}", node_cfg.description.trim()));
+    }
     match cookie_sync {
         abx_core::config::CookieSyncMode::Source => {
             let enabled = node_cfg
@@ -442,6 +447,12 @@ fn build_node_config(
     summary: &mut InitSummary,
 ) -> Result<abx_core::config::NodeConfig> {
     let id = resolve_node_id(opts, current, is_hub, sys, summary);
+    let description = match opts.description.as_deref() {
+        Some(raw) => {
+            abx_core::config::validate_node_description(raw).map_err(|err| anyhow!(err))?
+        }
+        None => current.description.clone(),
+    };
     let token = resolve_node_token(current, is_hub, dry_run, summary)?;
     let node_key = resolve_node_key(current, dry_run, summary)?;
     let listen = resolve_node_listen(opts, current, is_hub);
@@ -472,6 +483,7 @@ fn build_node_config(
             abx_core::config::NodeRole::Node
         }),
         id: Some(id.trim().to_string()),
+        description,
         uid,
         listen,
         advertise,

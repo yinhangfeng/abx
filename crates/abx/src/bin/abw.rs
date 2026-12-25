@@ -159,6 +159,8 @@ abw nodes — 查询当前可连接的节点 Chrome
 
 COOKIE 列显示该节点在 sink 上是否有 Cookie 快照（yes (<age>) / -），
 可直接对应 `abw cookie-sources` 的 ID（即节点稳定 uid）。
+DESCRIPTION 列是节点自述说明，可用于判断该节点的 Cookie 适合哪个站点/账号；
+JSON 模式返回完整 description。
 ";
 
 const COOKIE_SOURCES_HELP: &str = "\
@@ -1125,6 +1127,17 @@ fn format_age(secs: i64) -> String {
     }
 }
 
+/// 人读表格中的说明列：按字符截断，避免一行过长；JSON 始终返回完整文本。
+fn truncate_description(value: &str, max_chars: usize) -> String {
+    let trimmed = value.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 /// `--json` 模式下错误也要输出 envelope：脚本不应在 stdout 上拿到空内容。
 fn nodes_error_envelope(message: &str) -> serde_json::Value {
     serde_json::json!({
@@ -1307,6 +1320,7 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
                         "hubUid": uplink.uid,
                         "nodeId": node.node_id,
                         "nodeUid": node.node_uid,
+                        "description": node.description,
                         "online": node.online,
                         "allowed": node.allowed,
                         "chromePort": node.chrome_port,
@@ -1347,7 +1361,7 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
             }
         } else {
             println!(
-                "HUB              NODE               ONLINE  ALLOWED  CHROME           COOKIE       MESSAGE"
+                "HUB              NODE               ONLINE  ALLOWED  CHROME           COOKIE       DESCRIPTION                              MESSAGE"
             );
             for entry in &entries {
                 let chrome = match (
@@ -1363,8 +1377,12 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
                         || "-".to_string(),
                         |ts| format!("yes ({})", format_age(now.saturating_sub(ts))),
                     );
+                let message =
+                    entry.get("message").and_then(serde_json::Value::as_str).unwrap_or("");
+                let description =
+                    entry.get("description").and_then(serde_json::Value::as_str).unwrap_or("");
                 println!(
-                    "{:<16} {:<18} {:<7} {:<8} {:<16} {:<12} {}",
+                    "{:<16} {:<18} {:<7} {:<8} {:<16} {:<12} {:<40} {}",
                     entry.get("hub").and_then(serde_json::Value::as_str).unwrap_or("-"),
                     entry.get("nodeId").and_then(serde_json::Value::as_str).unwrap_or("-"),
                     if entry.get("online").and_then(serde_json::Value::as_bool).unwrap_or(false) {
@@ -1379,7 +1397,12 @@ fn run_list_nodes(loaded: &LoadedConfig, query: &NodesQuery) -> ExitCode {
                     },
                     chrome,
                     cookie,
-                    entry.get("message").and_then(serde_json::Value::as_str).unwrap_or(""),
+                    if description.trim().is_empty() {
+                        "-".to_string()
+                    } else {
+                        truncate_description(description, 40)
+                    },
+                    message,
                 );
             }
         }

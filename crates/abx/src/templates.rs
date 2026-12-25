@@ -70,6 +70,8 @@ max = 3000\n\
 # role = \"node\"\n\
 # 节点显示名（可改名且网络内唯一；物理身份由 node_key 派生的不可变 uid 决定）\n\
 # id = \"mac-1\"\n\
+# 节点说明（展示给 agent / hub 管理员，帮助选择 cookie source；不要写敏感信息）\n\
+# description = \"Mac 工作机：Figma / Slack\"\n\
 # uid 由 node_key 自动派生（可省略，加载/迁移时补齐）；改名不影响 uid/密钥/审批\n\
 # uid = \"u...\"\n\
 listen = \"{listen}\"\n\
@@ -118,6 +120,9 @@ pub fn merge_node_config(existing: &str, node: &NodeConfig) -> String {
     }
     if let Some(id) = node.id.as_deref().filter(|v| !v.trim().is_empty()) {
         let _ = writeln!(section, "id = {}", toml_string(id));
+    }
+    if !node.description.trim().is_empty() {
+        let _ = writeln!(section, "description = {}", toml_string(node.description.trim()));
     }
     if let Some(uid) = node.uid.as_deref().filter(|v| !v.trim().is_empty()) {
         let _ = writeln!(section, "uid = {}", toml_string(uid));

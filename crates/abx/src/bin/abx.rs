@@ -142,6 +142,14 @@ enum NodeAction {
         /// 新的节点显示名（在 hub 网络内唯一，不能使用保留名 `hub`）。
         new_id: String,
     },
+    /// 查看或设置本机节点说明（展示给 agent / hub 管理员，帮助选择 cookie source）。
+    Describe {
+        /// 新的说明文本；省略时只查看当前说明。
+        text: Option<String>,
+        /// 清空说明。
+        #[arg(long, conflicts_with = "text")]
+        clear: bool,
+    },
     /// 管理 node 连接的 hub。
     Hub {
         #[command(subcommand)]
@@ -193,6 +201,9 @@ enum Command {
         /// 节点 id（缺省取配置 `[node].id` 或主机名）。
         #[arg(long = "id", value_name = "ID")]
         node_id: Option<String>,
+        /// 节点说明（展示在 `abw nodes` / `abx hub nodes`，帮助 agent 选择 cookie source）。
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
         /// 监听地址（hub 默认 0.0.0.0:7940，node 默认 127.0.0.1:7940）。
         #[arg(long, value_name = "HOST:PORT")]
         listen: Option<String>,
@@ -364,6 +375,7 @@ fn main() -> ExitCode {
         Command::Hub { action, id, listen, advertise } => cmd_hub(action, id, listen, advertise),
         Command::Node { action, id, listen, advertise } => match action {
             Some(NodeAction::Rename { new_id }) => cmd_node_rename(&new_id),
+            Some(NodeAction::Describe { text, clear }) => cmd_node_describe(text.as_deref(), clear),
             Some(NodeAction::Hub { action }) => cmd_node_hub(action),
             Some(NodeAction::Peer { action }) => cmd_node_peer(action),
             Some(NodeAction::ChromeAccess { mode }) => cmd_node_chrome_access(mode.as_deref()),
@@ -378,8 +390,16 @@ fn main() -> ExitCode {
                 cmd_cookie_pull(&node, hub.as_deref(), no_sync, json)
             }
         },
-        Command::Init { r#as, dry_run, node_id, listen, advertise, cookie_sync } => {
-            cmd_init(InitCli { r#as, dry_run, node_id, listen, advertise, cookie_sync })
+        Command::Init { r#as, dry_run, node_id, description, listen, advertise, cookie_sync } => {
+            cmd_init(InitCli {
+                r#as,
+                dry_run,
+                node_id,
+                description,
+                listen,
+                advertise,
+                cookie_sync,
+            })
         }
         Command::Uninstall { dry_run } => cmd_uninstall(dry_run),
         Command::Agentcookie { args } => cmd_agentcookie(&args),
@@ -542,11 +562,16 @@ fn cmd_hub_action(loaded: &LoadedConfig, action: HubAction) -> ExitCode {
                 println!("等待审批的节点（{} 个）:", pending.len());
                 for record in pending {
                     println!(
-                        "  {}  地址={}  监听端口={}  申请时间={}",
+                        "  {}  地址={}  监听端口={}  申请时间={}  说明={}",
                         record.node_id,
                         record.last_addr.as_deref().unwrap_or("-"),
                         record.listen_port,
-                        record.created_at
+                        record.created_at,
+                        if record.description.trim().is_empty() {
+                            "-"
+                        } else {
+                            record.description.as_str()
+                        }
                     );
                 }
                 println!("批准: abx hub approve <NODE_ID>");
@@ -564,11 +589,16 @@ fn cmd_hub_action(loaded: &LoadedConfig, action: HubAction) -> ExitCode {
                 println!("已登记节点（{} 个）:", registry.nodes.len());
                 for record in registry.nodes {
                     println!(
-                        "  {}  {}  地址={}  监听端口={}",
+                        "  {}  {}  地址={}  监听端口={}  说明={}",
                         record.node_id,
                         record.status.as_str(),
                         record.last_addr.as_deref().unwrap_or("-"),
-                        record.listen_port
+                        record.listen_port,
+                        if record.description.trim().is_empty() {
+                            "-"
+                        } else {
+                            record.description.as_str()
+                        }
                     );
                 }
             }
@@ -940,6 +970,53 @@ fn cmd_node_rename(new_id: &str) -> ExitCode {
         eprintln!("警告: 更新 cookie 配置失败: {err:#}");
     }
     restart_node_service_after_config_change(&sys, &loaded.paths.home);
+    ExitCode::SUCCESS
+}
+
+fn cmd_node_describe(text: Option<&str>, clear: bool) -> ExitCode {
+    let loaded = match abx::config::load_for_node_client() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    let current = loaded.config.node.description.trim().to_string();
+    if text.is_none() && !clear {
+        if current.is_empty() {
+            println!("节点说明未设置（可用 `abx node describe <TEXT>` 设置）");
+        } else {
+            println!("{current}");
+        }
+        return ExitCode::SUCCESS;
+    }
+    let value = if clear {
+        String::new()
+    } else {
+        match abx_core::config::validate_node_description(text.unwrap_or_default()) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!("abx node describe: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    if value == current {
+        println!("节点说明未变化");
+        return ExitCode::SUCCESS;
+    }
+    if let Err(err) = abx::config::update_node_config(&loaded.paths.config_path, |node| {
+        node.description.clone_from(&value);
+        Ok(())
+    }) {
+        return report_error(false, &err);
+    }
+    if value.is_empty() {
+        println!("已清空节点说明");
+    } else {
+        println!("已设置节点说明: {value}");
+    }
+    println!("说明会随节点注册同步到 hub；agent 可通过 `abw nodes` / `abx hub nodes` 查看");
+    let sys = abx::system::RealSystem;
+    let is_hub = loaded.config.node.role == Some(abx_core::config::NodeRole::Hub);
+    restart_service_after_config_change(&sys, &loaded.paths.home, is_hub);
     ExitCode::SUCCESS
 }
 
@@ -2033,6 +2110,7 @@ struct InitCli {
     r#as: Option<String>,
     dry_run: bool,
     node_id: Option<String>,
+    description: Option<String>,
     listen: Option<String>,
     advertise: Option<String>,
     cookie_sync: Option<String>,
@@ -2047,6 +2125,7 @@ fn cmd_init(cli: InitCli) -> ExitCode {
         role: cli.r#as,
         dry_run: cli.dry_run,
         node_id: cli.node_id,
+        description: cli.description,
         listen: cli.listen,
         advertise: cli.advertise,
         cookie_sync: cli.cookie_sync,
@@ -2147,6 +2226,7 @@ fn cmd_doctor(json: bool) -> ExitCode {
     if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
 
+#[allow(clippy::too_many_lines)]
 fn cmd_status(json: bool) -> ExitCode {
     let (loaded, _load_error) = match abx::config::load_lenient() {
         Ok(pair) => pair,
@@ -2221,6 +2301,14 @@ fn cmd_status(json: bool) -> ExitCode {
             report.node.cookie_sync.as_str(),
             report.node.chrome_access.as_str(),
             report.node.role.map_or("-", abx_core::config::NodeRole::as_str),
+        );
+        println!(
+            "node description: {}",
+            if report.node.description.trim().is_empty() {
+                "（未设置）"
+            } else {
+                report.node.description.as_str()
+            }
         );
         for hub in &report.node.hubs {
             println!(

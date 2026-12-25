@@ -520,6 +520,20 @@ async fn handle_node_connection(mut socket: TcpStream, peer: SocketAddr, state: 
     }
 }
 
+/// 读取当前配置中的节点自述说明；旧配置缺省为空。
+fn node_description(config_path: Option<&std::path::Path>) -> String {
+    let Some(path) = config_path else {
+        return String::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let Ok(config) = Config::parse(&text) else {
+        return String::new();
+    };
+    config.node.description.trim().to_string()
+}
+
 /// 只有本机确实是 `cookie_sync=source` 且已启动 source worker 时，才向 hub
 /// 声明 `cookie_refresh_v1`；sink-only 节点不应被 hub 误认为可补拉目标。
 fn node_capabilities(
@@ -568,12 +582,14 @@ async fn maintain_hub_connection(
     loop {
         let started = Instant::now();
         let capabilities = node_capabilities(config_path.as_deref(), source_refresh.is_some());
+        let description = node_description(config_path.as_deref());
         let current = token_state.read().map(|v| v.clone()).unwrap_or_default();
         let outcome = if current.trim().is_empty() {
             match enroll_with_hub(
                 hub_addr,
                 &node_uid,
                 &node_id,
+                &description,
                 node_key.as_deref().unwrap_or_default(),
                 listen_port,
                 advertise.clone(),
@@ -618,6 +634,7 @@ async fn maintain_hub_connection(
                             &hub_name,
                             &node_id,
                             &node_uid,
+                            &description,
                             node_key.as_deref().unwrap_or_default(),
                             &token,
                             listen_port,
@@ -643,6 +660,7 @@ async fn maintain_hub_connection(
                 &hub_name,
                 &node_id,
                 &node_uid,
+                &description,
                 node_key.as_deref().unwrap_or_default(),
                 &current,
                 listen_port,
@@ -704,6 +722,7 @@ async fn enroll_with_hub(
     hub_addr: SocketAddr,
     node_uid: &str,
     node_id: &str,
+    description: &str,
     node_key: &str,
     listen_port: u16,
     advertise: Option<String>,
@@ -718,6 +737,7 @@ async fn enroll_with_hub(
         &NodeMessage::Enroll {
             node_uid: node_uid.to_string(),
             node_id: node_id.to_string(),
+            description: description.to_string(),
             node_key: node_key.to_string(),
             listen_port,
             advertise,
@@ -753,6 +773,7 @@ async fn hub_session(
     _hub_name: &str,
     node_id: &str,
     node_uid: &str,
+    description: &str,
     node_key: &str,
     token: &str,
     listen_port: u16,
@@ -776,6 +797,7 @@ async fn hub_session(
             token: token.to_string(),
             node_uid: node_uid.to_string(),
             node_id: node_id.to_string(),
+            description: description.to_string(),
             node_key: node_key.to_string(),
             listen_port,
             advertise,

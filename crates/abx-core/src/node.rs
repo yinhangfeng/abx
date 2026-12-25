@@ -65,6 +65,9 @@ pub struct ChromeNodeInfo {
     /// 目标节点不可变稳定 uid（旧 hub 缺省为空字符串）。
     #[serde(default)]
     pub node_uid: String,
+    /// 节点自述说明（帮助 agent 选择 cookie source；旧节点缺省为空）。
+    #[serde(default)]
+    pub description: String,
     /// 节点当前是否在线。
     pub online: bool,
     /// 当前发起节点是否被允许访问其 Chrome。
@@ -104,6 +107,9 @@ pub enum NodeMessage {
         node_uid: String,
         /// 节点当前显示名 id。
         node_id: String,
+        /// 节点自述说明（可为空；旧节点缺省为空）。
+        #[serde(default)]
+        description: String,
         /// 节点本地自动生成的密钥（仅节点与 hub 之间传输）。
         node_key: String,
         /// 节点监听的 TCP 端口。
@@ -143,6 +149,9 @@ pub enum NodeMessage {
         node_uid: String,
         /// 节点当前显示名 id。
         node_id: String,
+        /// 节点自述说明（可为空；旧节点缺省为空）。
+        #[serde(default)]
+        description: String,
         /// 按 hub 派生的节点身份密钥（hub 校验登记摘要，防止冒充目标节点控制连接）。
         #[serde(default)]
         node_key: String,

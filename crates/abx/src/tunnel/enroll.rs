@@ -49,6 +49,9 @@ pub struct NodeRecord {
     pub node_uid: String,
     /// 节点当前显示名 id（同一网络内唯一，可改名）。
     pub node_id: String,
+    /// 节点自述说明（旧注册表缺省为空）。
+    #[serde(default)]
+    pub description: String,
     /// 节点密钥的 SHA-256 hex 摘要。
     pub key_hash: String,
     /// 审批状态。
@@ -243,6 +246,10 @@ fn legacy_record_index(registry: &Registry, hash: &str, node_id: &str) -> Option
 /// # Errors
 ///
 /// 参数非法或注册表读写失败时返回错误。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "注册申请字段来自线协议，集中传入比临时 struct 更直接"
+)]
 pub fn submit_enrollment(
     path: &Path,
     node_uid: &str,
@@ -251,9 +258,12 @@ pub fn submit_enrollment(
     listen_port: u16,
     advertise: Option<&str>,
     peer: &str,
+    description: &str,
 ) -> Result<EnrollmentDecision> {
     validate_node_uid(node_uid)?;
     validate_node_id(node_id)?;
+    let description =
+        abx_core::config::validate_node_description(description).map_err(|err| anyhow!(err))?;
     validate_node_key(node_key)?;
     if listen_port == 0 {
         return Err(anyhow!("listen_port 不能为 0"));
@@ -298,6 +308,7 @@ pub fn submit_enrollment(
             let record = &mut registry.nodes[index];
             record.node_uid = node_uid.to_string();
             record.node_id = node_id.to_string();
+            record.description.clone_from(&description);
             record.listen_port = listen_port;
             record.advertise = advertise.filter(|s| !s.trim().is_empty()).map(ToOwned::to_owned);
             record.last_addr = addr;
@@ -331,6 +342,7 @@ pub fn submit_enrollment(
         registry.nodes.push(NodeRecord {
             node_uid: node_uid.to_string(),
             node_id: node_id.to_string(),
+            description,
             key_hash: hash,
             status: EnrollmentStatus::Pending,
             listen_port,
@@ -348,9 +360,17 @@ pub fn submit_enrollment(
 /// # Errors
 ///
 /// 未登记、未批准、密钥不匹配、名称被占用或注册表读写失败时返回错误文本。
-pub fn register_node(path: &Path, node_uid: &str, node_id: &str, node_key: &str) -> Result<()> {
+pub fn register_node(
+    path: &Path,
+    node_uid: &str,
+    node_id: &str,
+    node_key: &str,
+    description: &str,
+) -> Result<()> {
     validate_node_uid(node_uid)?;
     validate_node_id(node_id)?;
+    let description =
+        abx_core::config::validate_node_description(description).map_err(|err| anyhow!(err))?;
     validate_node_key(node_key)?;
     let hash = key_hash(node_key);
     let now = unix_secs();
@@ -393,9 +413,12 @@ pub fn register_node(path: &Path, node_uid: &str, node_id: &str, node_key: &str)
             ));
         }
         let record = &mut registry.nodes[index];
-        let changed = record.node_uid != node_uid || record.node_id != node_id;
+        let changed = record.node_uid != node_uid
+            || record.node_id != node_id
+            || record.description != description;
         record.node_uid = node_uid.to_string();
         record.node_id = node_id.to_string();
+        record.description.clone_from(&description);
         if changed {
             record.updated_at = now;
         }
@@ -539,12 +562,12 @@ mod tests {
         let path = dir.path().join("hub-nodes.json");
         let key = "a".repeat(64);
         assert_eq!(
-            submit_enrollment(&path, "u-mac-1", "mac-1", &key, 7940, None, "10.0.0.5:5000")
+            submit_enrollment(&path, "u-mac-1", "mac-1", &key, 7940, None, "10.0.0.5:5000", "")
                 .unwrap(),
             EnrollmentDecision::Pending
         );
         approve_node(&path, "u-mac-1").unwrap();
-        register_node(&path, "u-mac-1", "mac-renamed", &key).unwrap();
+        register_node(&path, "u-mac-1", "mac-renamed", &key, "").unwrap();
         let registry = load(&path).unwrap();
         let record = registry.nodes.iter().find(|r| r.node_uid == "u-mac-1").unwrap();
         assert_eq!(record.node_id, "mac-renamed");
@@ -553,9 +576,9 @@ mod tests {
         assert!(registration_allowed_with_key(&path, "u-mac-1", &key).unwrap().is_ok());
 
         let other_key = "b".repeat(64);
-        submit_enrollment(&path, "u-mac-2", "mac-2", &other_key, 7940, None, "10.0.0.6:5000")
+        submit_enrollment(&path, "u-mac-2", "mac-2", &other_key, 7940, None, "10.0.0.6:5000", "")
             .unwrap();
-        let err = register_node(&path, "u-mac-1", "mac-2", &key).unwrap_err();
+        let err = register_node(&path, "u-mac-1", "mac-2", &key, "").unwrap_err();
         assert!(format!("{err:#}").contains("已被节点"), "{err:#}");
     }
 
@@ -565,19 +588,28 @@ mod tests {
         let path = dir.path().join("hub-nodes.json");
         let key = "a".repeat(64);
 
-        let first = submit_enrollment(&path, "u-mac-1", "mac-1", &key, 7940, None, "10.0.0.5:5000")
-            .unwrap();
+        let first =
+            submit_enrollment(&path, "u-mac-1", "mac-1", &key, 7940, None, "10.0.0.5:5000", "")
+                .unwrap();
         assert_eq!(first, EnrollmentDecision::Pending);
 
         let other_key = "b".repeat(64);
-        let conflict =
-            submit_enrollment(&path, "u-mac-1", "mac-1", &other_key, 7940, None, "10.0.0.9:5000")
-                .unwrap();
+        let conflict = submit_enrollment(
+            &path,
+            "u-mac-1",
+            "mac-1",
+            &other_key,
+            7940,
+            None,
+            "10.0.0.9:5000",
+            "",
+        )
+        .unwrap();
         assert!(matches!(conflict, EnrollmentDecision::Rejected(_)));
 
         assert_eq!(approve_node(&path, "mac-1").unwrap(), EnrollmentStatus::Pending);
         let approved =
-            submit_enrollment(&path, "u-mac-1", "mac-1", &key, 7940, None, "10.0.0.5:5000")
+            submit_enrollment(&path, "u-mac-1", "mac-1", &key, 7940, None, "10.0.0.5:5000", "")
                 .unwrap();
         assert_eq!(approved, EnrollmentDecision::Approved);
         assert!(registration_allowed(&path, "mac-1").unwrap().is_ok());
@@ -588,13 +620,49 @@ mod tests {
         assert_eq!(revoke_node(&path, "mac-1").unwrap(), EnrollmentStatus::Approved);
         assert!(registration_allowed(&path, "mac-1").unwrap().is_err());
         let revoked =
-            submit_enrollment(&path, "u-mac-1", "mac-1", &key, 7940, None, "10.0.0.5:5000")
+            submit_enrollment(&path, "u-mac-1", "mac-1", &key, 7940, None, "10.0.0.5:5000", "")
                 .unwrap();
         assert!(matches!(revoked, EnrollmentDecision::Rejected(_)));
 
         let registry = load(&path).unwrap();
         assert_eq!(registry.nodes.len(), 1);
         assert_ne!(registry.nodes[0].key_hash, key, "注册表不应保存明文密钥");
+    }
+
+    #[test]
+    fn enrollment_persists_and_updates_trimmed_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub-nodes.json");
+        let key = "a".repeat(64);
+
+        assert_eq!(
+            submit_enrollment(
+                &path,
+                "u-mac-1",
+                "mac-1",
+                &key,
+                7940,
+                None,
+                "10.0.0.5:5000",
+                "  Mac 工作机：Figma  ",
+            )
+            .unwrap(),
+            EnrollmentDecision::Pending
+        );
+        approve_node(&path, "u-mac-1").unwrap();
+        let record = load(&path).unwrap().nodes[0].clone();
+        assert_eq!(record.description, "Mac 工作机：Figma");
+
+        register_node(&path, "u-mac-1", "mac-1", &key, "Mac：Figma / Slack").unwrap();
+        let record = load(&path).unwrap().nodes[0].clone();
+        assert_eq!(record.description, "Mac：Figma / Slack");
+
+        // 空说明是合法值：允许显式清空。
+        register_node(&path, "u-mac-1", "mac-1", &key, "").unwrap();
+        assert_eq!(load(&path).unwrap().nodes[0].description, "");
+
+        let err = register_node(&path, "u-mac-1", "mac-1", &key, "line1\nline2").unwrap_err();
+        assert!(format!("{err:#}").contains("控制字符"), "{err:#}");
     }
 
     #[test]
@@ -605,6 +673,7 @@ mod tests {
             .map(|index| NodeRecord {
                 node_uid: format!("u-node-{index}"),
                 node_id: format!("node-{index}"),
+                description: String::new(),
                 key_hash: format!("hash-{index}"),
                 status: EnrollmentStatus::Pending,
                 listen_port: 7940,
@@ -618,7 +687,8 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&registry).unwrap()).unwrap();
         let key = "k".repeat(64);
         let decision =
-            submit_enrollment(&path, "u-extra", "extra", &key, 7940, None, "127.0.0.1:1").unwrap();
+            submit_enrollment(&path, "u-extra", "extra", &key, 7940, None, "127.0.0.1:1", "")
+                .unwrap();
         assert!(
             matches!(&decision, EnrollmentDecision::Rejected(message) if message.contains("上限")),
             "{decision:?}"

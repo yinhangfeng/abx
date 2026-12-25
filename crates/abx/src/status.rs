@@ -133,6 +133,8 @@ pub struct NodeStatus {
     pub role: Option<abx_core::config::NodeRole>,
     /// 本节点 id。
     pub id: Option<String>,
+    /// 本节点说明。
+    pub description: String,
     /// 监听地址。
     pub listen: String,
     /// hub 角色自身的共享 token 是否已配置（普通 node 通常为空）。
@@ -233,6 +235,7 @@ pub fn collect(loaded: &LoadedConfig, sys: &dyn System) -> StatusReport {
         node: NodeStatus {
             role: loaded.config.node.role,
             id: loaded.config.node.id.clone(),
+            description: loaded.config.node.description.clone(),
             listen: loaded.config.node.listen.clone(),
             has_network_token: !loaded.config.node.network_token.trim().is_empty(),
             has_node_key: loaded

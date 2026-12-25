@@ -178,6 +178,17 @@ impl HubState {
         }
         self.token.clone()
     }
+
+    /// 读取配置文件中最新的 hub 自述说明；无配置或旧配置缺省时为空。
+    fn hub_description(&self) -> String {
+        if let Some(path) = self.token_path.as_deref()
+            && let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(config) = abx_core::config::Config::parse(&text)
+        {
+            return config.node.description.trim().to_string();
+        }
+        String::new()
+    }
 }
 
 /// 运行 hub（hub 同时也是一个 node；`self_advertise` 用于其他节点直连 hub）。
@@ -397,7 +408,14 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
             };
             let _ = write_reply(&mut socket, req_id, &msg).await;
         }
-        NodeMessage::Enroll { node_uid, node_id, node_key, listen_port, advertise } => {
+        NodeMessage::Enroll {
+            node_uid,
+            node_id,
+            description,
+            node_key,
+            listen_port,
+            advertise,
+        } => {
             let node_uid = if node_uid.trim().is_empty() { node_id.clone() } else { node_uid };
             handle_enroll(
                 &state,
@@ -406,6 +424,7 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
                 req_id,
                 node_uid,
                 node_id,
+                description,
                 node_key,
                 listen_port,
                 advertise,
@@ -416,6 +435,7 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
             token,
             node_uid,
             node_id,
+            description,
             node_key,
             listen_port,
             advertise,
@@ -448,9 +468,13 @@ async fn handle_hub_connection(state: Arc<HubState>, mut socket: TcpStream, peer
                 send_error(&mut socket, req_id, "listen_port 无效").await;
                 return;
             }
-            if let Err(reason) =
-                enroll::register_node(&state.nodes_path, &node_uid, &node_id, &node_key)
-            {
+            if let Err(reason) = enroll::register_node(
+                &state.nodes_path,
+                &node_uid,
+                &node_id,
+                &node_key,
+                &description,
+            ) {
                 let _ = send_error_code(
                     &mut socket,
                     req_id,
@@ -601,6 +625,7 @@ async fn handle_enroll(
     req_id: Option<&str>,
     node_uid: String,
     node_id: String,
+    description: String,
     node_key: String,
     listen_port: u16,
     advertise: Option<String>,
@@ -688,6 +713,7 @@ async fn handle_enroll(
         listen_port,
         advertise.as_deref(),
         &peer.ip().to_string(),
+        &description,
     );
     let response = match decision {
         Ok(EnrollmentDecision::Pending) => {
@@ -1485,6 +1511,7 @@ async fn handle_list_chrome(
         nodes_out.push(ChromeNodeInfo {
             node_id: "hub".to_string(),
             node_uid: state.hub_uid.clone(),
+            description: state.hub_description(),
             online: true,
             allowed,
             chrome_port,
@@ -1512,8 +1539,17 @@ async fn handle_list_chrome(
             continue;
         }
         let tx = online_nodes.get(&record_uid);
-        nodes_out
-            .push(chrome_probe_entry(state, record.node_id, record_uid, tx, source_node).await);
+        nodes_out.push(
+            chrome_probe_entry(
+                state,
+                record.node_id,
+                record_uid,
+                record.description,
+                tx,
+                source_node,
+            )
+            .await,
+        );
     }
     nodes_out.sort_by(|a, b| a.node_id.cmp(&b.node_id));
     let _ = write_reply(&mut socket, req_id, &NodeMessage::ListChromeOk { nodes: nodes_out }).await;
@@ -1523,6 +1559,7 @@ async fn chrome_probe_entry(
     state: &HubState,
     node_id: String,
     node_uid: String,
+    description: String,
     tx: Option<&mpsc::UnboundedSender<NodeMessage>>,
     source_node: &str,
 ) -> ChromeNodeInfo {
@@ -1530,6 +1567,7 @@ async fn chrome_probe_entry(
         return ChromeNodeInfo {
             node_id,
             node_uid,
+            description,
             online: false,
             allowed: false,
             chrome_port: 0,
@@ -1549,6 +1587,7 @@ async fn chrome_probe_entry(
         }) => ChromeNodeInfo {
             node_id,
             node_uid,
+            description,
             online: true,
             allowed,
             chrome_port,
@@ -1559,6 +1598,7 @@ async fn chrome_probe_entry(
         Ok(other) => ChromeNodeInfo {
             node_id,
             node_uid,
+            description,
             online: true,
             allowed: false,
             chrome_port: 0,
@@ -1569,6 +1609,7 @@ async fn chrome_probe_entry(
         Err(message) => ChromeNodeInfo {
             node_id,
             node_uid,
+            description,
             online: true,
             allowed: false,
             chrome_port: 0,

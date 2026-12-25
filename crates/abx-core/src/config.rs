@@ -20,6 +20,27 @@ pub const DEFAULT_NODE_LISTEN: &str = "127.0.0.1:7940";
 pub const DEFAULT_HUB_LISTEN: &str = "0.0.0.0:7940";
 /// 默认的 hub 控制端口（`abx node hub add` 省略端口时使用）。
 pub const DEFAULT_HUB_PORT: u16 = 7940;
+/// 节点说明的最大字符数（按 Unicode 字符计）。
+pub const MAX_NODE_DESCRIPTION_CHARS: usize = 200;
+
+/// 校验并规范化节点说明：允许空字符串，禁止换行/控制字符，按 Unicode 字符限制长度。
+///
+/// # Errors
+///
+/// 超长或包含控制字符时返回错误文本。
+pub fn validate_node_description(raw: &str) -> Result<String, String> {
+    let value = raw.trim();
+    if value.chars().count() > MAX_NODE_DESCRIPTION_CHARS {
+        return Err(format!(
+            "节点说明不能超过 {MAX_NODE_DESCRIPTION_CHARS} 个字符（当前 {} 个）",
+            value.chars().count()
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err("节点说明不能包含换行或其他控制字符".to_string());
+    }
+    Ok(value.to_string())
+}
 
 /// 配置相关错误。
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -45,6 +66,9 @@ pub enum ConfigError {
         /// 失败原因。
         reason: String,
     },
+    /// 节点说明无效。
+    #[error("节点说明无效: {0}")]
+    InvalidNodeDescription(String),
 }
 
 impl From<toml::de::Error> for ConfigError {
@@ -257,6 +281,8 @@ pub struct NodeConfig {
     pub role: Option<NodeRole>,
     /// 本节点 id（`abx node` / `abx hub` 未通过 CLI 指定时使用）。
     pub id: Option<String>,
+    /// 本节点说明（展示给 agent / hub 管理员，帮助选择 cookie source；可为空）。
+    pub description: String,
     /// 本节点不可变 uid（由密钥派生，与可修改的显示名 `id` 分离）。
     pub uid: Option<String>,
     /// 本节点监听地址（同时用于直连与 node 控制协议）。
@@ -286,6 +312,7 @@ impl Default for NodeConfig {
         Self {
             role: None,
             id: None,
+            description: String::new(),
             uid: None,
             listen: DEFAULT_NODE_LISTEN.to_string(),
             advertise: None,
@@ -530,6 +557,8 @@ impl Config {
             toml::from_str(toml_str)?
         };
         config.node.normalize_peer_links();
+        config.node.description = validate_node_description(&config.node.description)
+            .map_err(ConfigError::InvalidNodeDescription)?;
         let _ = config.domain_rules()?;
         Ok(config)
     }
@@ -825,6 +854,7 @@ max = 100
 [node]
 cookie_sync = "sink"
 chrome_access = "allowlist"
+description = "  Mac 工作机：Figma / Slack  "
 
 [[node.hubs]]
 name = "win11"
@@ -853,6 +883,7 @@ allow_chrome = true
         assert_eq!(cfg.cookie.max, 100);
         assert_eq!(cfg.node.cookie_sync, CookieSyncMode::Sink);
         assert_eq!(cfg.node.chrome_access, ChromeAccessMode::Allowlist);
+        assert_eq!(cfg.node.description, "Mac 工作机：Figma / Slack");
         assert_eq!(cfg.node.hubs.len(), 1);
         let hub = &cfg.node.hubs[0];
         assert_eq!(hub.name, "win11");
@@ -938,6 +969,19 @@ hub = "nameless"
         assert_eq!(cfg.node.chrome_access, ChromeAccessMode::Allowlist);
         assert_eq!(serde_json::to_string(&cfg.node.chrome_access).unwrap(), "\"allowlist\"");
         assert!(Config::parse("[node]\nchrome_access = \"bogus\"\n").is_err());
+    }
+
+    #[test]
+    fn node_description_is_trimmed_and_rejects_control_or_oversize_values() {
+        let cfg = Config::parse("[node]\ndescription = \"  Mac mini（Figma）  \"\n").unwrap();
+        assert_eq!(cfg.node.description, "Mac mini（Figma）");
+
+        let err = Config::parse("[node]\ndescription = \"line1\\nline2\"\n").unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidNodeDescription(_)), "{err}");
+
+        let too_long = "x".repeat(MAX_NODE_DESCRIPTION_CHARS + 1);
+        let err = Config::parse(&format!("[node]\ndescription = {too_long:?}\n")).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidNodeDescription(_)), "{err}");
     }
 
     #[test]

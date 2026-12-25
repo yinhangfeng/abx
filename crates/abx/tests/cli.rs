@@ -359,7 +359,7 @@ fn spawn_test_hub(id: &str, root_key: &str) -> (tempfile::TempDir, ChildGuard, S
     let cfg_dir = home.path().join(".config/abx");
     fs::create_dir_all(&cfg_dir).unwrap();
     let cfg = format!(
-        "[node]\nrole = \"hub\"\nid = \"{id}\"\nlisten = \"{addr}\"\nnetwork_token = \"hub-secret\"\nnode_key = \"{root_key}\"\ncookie_sync = \"off\"\n"
+        "[node]\nrole = \"hub\"\nid = \"{id}\"\ndescription = \"测试 hub：Chrome 与 cookie sink\"\nlisten = \"{addr}\"\nnetwork_token = \"hub-secret\"\nnode_key = \"{root_key}\"\ncookie_sync = \"off\"\n"
     );
     fs::write(cfg_dir.join("config.toml"), cfg).unwrap();
     let child =
@@ -2216,12 +2216,13 @@ fn init_sink_then_uninstall_roundtrip_with_local_agentcookie() {
     fs::write(&fake_agentcookie, "#!/bin/sh\nexit 0\n").unwrap();
     let out = abx(home.path())
         .env("ABX_AGENTCOOKIE", &fake_agentcookie)
-        .args(["init", "--as", "node", "--id", "mac-1"])
+        .args(["init", "--as", "node", "--id", "mac-1", "--description", "Mac 工作机：Figma"])
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let config_text = fs::read_to_string(home.path().join(".config/abx/config.toml")).unwrap();
     assert!(config_text.contains("# managed by abx"));
+    assert!(config_text.contains("description = \"Mac 工作机：Figma\""), "{config_text}");
     assert!(!config_text.contains("[[node.hubs]]"), "{config_text}");
 
     // 未配置 hub 时不允许添加无归属 peer。
@@ -3547,7 +3548,7 @@ fn setup_node_chrome_net() -> (
     fs::write(
         hub_cfg_dir.join("config.toml"),
         format!(
-            "[remote]\nport = {echo_port}\n\n[node]\nrole = \"hub\"\nid = \"win11\"\nlisten = \"{hub_addr}\"\nnetwork_token = \"secret\"\nnode_key = \"{}\"\ncookie_sync = \"off\"\nallowed_ports = [{echo_port}]\n",
+            "[remote]\nport = {echo_port}\n\n[node]\nrole = \"hub\"\nid = \"win11\"\ndescription = \"测试 hub：Chrome 与 cookie sink\"\nlisten = \"{hub_addr}\"\nnetwork_token = \"secret\"\nnode_key = \"{}\"\ncookie_sync = \"off\"\nallowed_ports = [{echo_port}]\n",
             "b".repeat(64)
         ),
     )
@@ -4028,7 +4029,7 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     fs::write(
         hub_cfg_dir.join("config.toml"),
         format!(
-            "[remote]\nport = {echo_port}\n\n[node]\nrole = \"hub\"\nid = \"win11\"\nlisten = \"{hub_addr}\"\nnetwork_token = \"secret\"\nnode_key = \"{}\"\ncookie_sync = \"off\"\nallowed_ports = [{echo_port}]\n",
+            "[remote]\nport = {echo_port}\n\n[node]\nrole = \"hub\"\nid = \"win11\"\ndescription = \"测试 hub：Chrome 与 cookie sink\"\nlisten = \"{hub_addr}\"\nnetwork_token = \"secret\"\nnode_key = \"{}\"\ncookie_sync = \"off\"\nallowed_ports = [{echo_port}]\n",
             "b".repeat(64)
         ),
     )
@@ -4126,6 +4127,7 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
         .find(|node| node["nodeId"] == "hub")
         .unwrap_or_else(|| panic!("应包含 hub 节点: {json}"));
     assert_eq!(hub_node["hub"], "win11");
+    assert_eq!(hub_node["description"], "测试 hub：Chrome 与 cookie sink", "{hub_node}");
     assert_eq!(hub_node["online"], true, "{hub_node}");
     assert_eq!(hub_node["allowed"], true, "{hub_node}");
     assert_eq!(hub_node["chromePort"], echo_port);
@@ -4148,6 +4150,7 @@ fn abw_node_end_to_end_roundtrips_through_hub_and_node() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("win11") && stdout.contains("hub"), "{stdout}");
+    assert!(stdout.contains("测试 hub：Chrome 与 cookie sink"), "{stdout}");
     assert!(!stdout.contains("mac-2"), "默认不应显示离线节点: {stdout}");
     let out = abw(home.path()).args(["nodes", "--hub", "missing"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -4295,7 +4298,7 @@ fn hub_auto_migrates_and_acts_as_client_for_nodes_and_connect() {
     fs::write(
         node_cfg_dir.join("config.toml"),
         format!(
-            "[remote]\nport = {echo_port}\n\n[node]\nrole = \"node\"\nid = \"mac\"\nlisten = \"127.0.0.1:0\"\nnetwork_token = \"\"\nnode_key = \"{node_root_key}\"\nallowed_ports = [{echo_port}]\ncookie_sync = \"off\"\nchrome_access = \"allowlist\"\n\n[[node.hubs]]\nname = \"hub-a\"\naddress = \"{hub_connect_addr}\"\nnetwork_token = \"hub-secret\"\n\n[[node.peers]]\nname = \"hub-self\"\nhub = \"hub-a\"\nnode_id = \"hub\"\nenabled = true\nsend_cookie = false\nallow_chrome = true\n"
+            "[remote]\nport = {echo_port}\n\n[node]\nrole = \"node\"\nid = \"mac\"\ndescription = \"Mac：Figma 设计稿\"\nlisten = \"127.0.0.1:0\"\nnetwork_token = \"\"\nnode_key = \"{node_root_key}\"\nallowed_ports = [{echo_port}]\ncookie_sync = \"off\"\nchrome_access = \"allowlist\"\n\n[[node.hubs]]\nname = \"hub-a\"\naddress = \"{hub_connect_addr}\"\nnetwork_token = \"hub-secret\"\n\n[[node.peers]]\nname = \"hub-self\"\nhub = \"hub-a\"\nnode_id = \"hub\"\nenabled = true\nsend_cookie = false\nallow_chrome = true\n"
         ),
     )
     .unwrap();
@@ -4384,6 +4387,7 @@ fn hub_auto_migrates_and_acts_as_client_for_nodes_and_connect() {
         .find(|node| node["nodeId"] == "mac")
         .unwrap_or_else(|| panic!("hub 客户端应看到 mac: {json}"));
     assert_eq!(mac["hub"], "hub-a");
+    assert_eq!(mac["description"], "Mac：Figma 设计稿", "{mac}");
     assert_eq!(mac["online"], true, "{mac}");
     assert_eq!(mac["allowed"], true, "{mac}");
     assert_eq!(mac["chromePort"], echo_port, "{mac}");

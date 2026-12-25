@@ -46,18 +46,19 @@ cargo install abx --version 0.2.0-alpha.25 --locked
 在固定地址机器（通常是 Linux 服务器）执行：
 
 ```bash
-abx init --as hub
+abx init --as hub --description "固定 hub：审批与 cookie sink"
 # 默认监听 0.0.0.0:7940，默认 cookie_sync=sink，并安装 abx-hub 服务
 ```
 
-可选覆盖：`--id hub-1 --listen 0.0.0.0:7940 --advertise 10.66.0.5:7940`。
+可选覆盖：`--id hub-1 --listen 0.0.0.0:7940 --advertise 10.66.0.5:7940 --description "..."`。
+说明是短文本（最多 200 字，不能换行），会随节点注册同步到 hub，供 agent 在选择 Cookie source 时参考。
 
 ### 2. 初始化 node 并连接 hub
 
 Linux sink 节点：
 
 ```bash
-abx init --as node
+abx init --as node --description "Linux sink：接收 Mac 的 Figma cookie"
 abx node hub add 10.66.0.5
 # 默认 cookie_sync=sink，安装 abx-node / abx-watch 服务
 ```
@@ -65,12 +66,14 @@ abx node hub add 10.66.0.5
 macOS source 节点：
 
 ```bash
-abx init --as node
+abx init --as node --description "Mac 工作机：Figma / Slack / GitHub"
 abx node hub add 10.66.0.5
 abx node peer list                       # 查看自动创建的 hub peer
 abx node peer set <hub-name> --send-cookie on
 # 首次开启会触发一次钥匙串授权；也可先运行 abx agentcookie setup
 ```
+
+说明可随时用 `abx node describe "..."` 修改、`abx node describe` 查看、`abx node describe --clear` 清空；保存后会自动重启本机 `abx-node` / `abx-hub` 以广播新说明。省略 `--description` 时保留原值。
 
 `abx init` 与“连接哪个 hub”是解耦的：先初始化本机，再用 `abx node hub add` 连接一个或多个 hub。
 
@@ -86,13 +89,15 @@ abx hub nodes
 
 ### 4. 使用
 
-在 sink 节点查看可用的 source：
+在 sink 节点先查看节点及其说明，判断该用哪个 source：
 
 ```bash
-abw cookie-sources
+abw nodes                     # DESCRIPTION 列是节点自述；COOKIE 列表示 sink 上是否有快照
+abw nodes --all               # 同时查看离线/未授权节点
+abw cookie-sources            # 只看 sink 上已有的 source uid 与快照时间
 ```
 
-一次性使用某个远端 source 的 Cookie 快照：
+一次性使用某个远端 source 的 Cookie 快照（uid 从 `abw nodes` / `abw cookie-sources` 获取）：
 
 ```bash
 abw --state node:<source-uid> --session-scope worktree open https://example.com
@@ -140,6 +145,7 @@ hub 负责审批、节点发现和直连失败时的中继；它默认同时是 
 | node | 主动连接 hub 的机器，可同时连接多个 hub |
 | source / sink | source 在本机导出 Chrome Cookie；sink 接收并按 source uid 保存 sidecar |
 | peer | 本机资源授权表：`send_cookie` 控制出站推送，`allow_chrome` 控制入站 Chrome 访问 |
+| 节点说明 | `[node].description`，随注册同步到 hub；`abw nodes` / `abx hub nodes` 展示，帮助 agent 选择 Cookie source |
 | `--state node:<uid>` | 一次性注入该 source 的 state 快照，路径固定为 `~/.cache/abx/states/<uid>.json` |
 | `--profile node:<uid>` | 持久托管 Chrome profile：`~/.local/share/abx/profiles/node/<uid>`，启动前 bootstrap，运行中增量更新 |
 | `--cdp node://...` | 经节点网络连接远端 Chrome；与 Cookie 参数、`--auto-connect` 互斥 |
@@ -158,6 +164,7 @@ hub 负责审批、节点发现和直连失败时的中继；它默认同时是 
 - `abx init --as hub|node` 负责本机角色与服务；`abx node hub add <host[:port]>` 只负责连接 hub，不授予 Cookie 推送权限。
 - hub 本身也是完整 node：本机无需第二套配置即可 `abw nodes` / `abw --cdp node://` / `abx connect --node`；`abx hub` 启动时会补齐 `role = "hub"` 与 `node_key`，保留 token、peers 和已有审批记录。
 - 节点身份由 `node_key` 派生稳定 `uid`，`[node].id` 只是可改的显示名；改名不影响密钥、审批与已有连接。旧配置/注册表按 `node_key`/密钥摘要自动绑定 uid；旧 `[[node.cookie_targets]]` 在读取时迁移为 `[[node.peers]]`（`send_cookie = true`），旧 `abx node cookie` 命令已移除。
+- 每个节点可配置一段 `[node].description`（`abx init --description` 或 `abx node describe`），随 `Enroll` / `Register` 同步到 hub 注册表；hub 自身说明从本机配置实时读取。`abw nodes`、`abx hub nodes`、`abx hub pending` 会展示说明，离线节点也能看到最后一次登记的说明。说明只用于展示和选择，不改变 `send_cookie` / `allow_chrome` 授权。
 - 默认 node 只监听回环；跨机直连需显式 `--listen 0.0.0.0:7940` 或配置 `[node].listen`。即使只监听回环，也能经 hub 中继访问。
 - 目标端口默认只允许 `remote.port`（默认 9222）与 cookie sink 的 9998；其他端口需在 `[node].allowed_ports` 中显式列出。
 - `abx connect --node <id> [--remote <port>] [--local <host:port>]` 可手工验证隧道；`--local` 缺省 `127.0.0.1:0`，由系统分配并打印实际地址。
@@ -171,6 +178,7 @@ hub 负责审批、节点发现和直连失败时的中继；它默认同时是 
 - 用 `abx node peer list|add|set|on|off|remove` 管理。新增对端：`abx node peer add <name> <hub>/<node_id> --send-cookie on`，会经 hub `Lookup` 绑定目标稳定 uid；关闭：`abx node peer set <name> --send-cookie off`。
 - `abx sync [--source <uid>] [--force]` 生成 state；`abx watch` 常驻监听 sidecar 变化并增量注入；`abx inject` 手动注入一次；`abx cookie pull --node <uid|显示名>` 让 source 主动补推一次快照。
 - `abw --state node:<uid>` 使用一次性 state；`abw --profile node:<uid>` 使用持久托管 profile。二者互斥，省略节点选择器时不注入任何远端 Cookie。
+- 选择 source 前先跑 `abw nodes`：`DESCRIPTION` 看节点用途，`COOKIE` 看 sink 上是否有快照；`--json` 返回完整说明。`abw cookie-sources` 仍只反映本地已有快照，不额外访问 hub。
 - 同一托管 profile 同时只允许一个活跃 session 占用；切换 profile/state 或改用外部目标前先 `close`，冲突退出 2。`--state` 也要求活跃 session 的来源可证明，无法确认时 fail-closed 退出 2。
 - `--no-cookie-sync` 把 session 记为 disabled；`--strict-cookie-sync` 在刷新失败时退出 1。`ABX_COOKIE_MAX_AGE_SECS` 控制 `abw` 自动补拉的快照 TTL（默认 120 秒，0 表示每次启动都补拉）。
 - `--cdp`（含 `node://`）/ `--auto-connect` 是外部 Chrome 目标，不能与任何 Cookie 参数或显式 `--state` 同时使用。`--remote` / `--node` 已移除，分别迁移到 `--cdp <port>` / `--cdp node://<id>[:port]`。
@@ -211,20 +219,21 @@ Chrome 144+ 不再暴露 `/json/version`，而是在用户数据目录写入 `De
 ## 诊断
 
 - `abx doctor [--json]`：检查配置、agent-browser、agentcookie（仅 source）、sidecar/state、服务、节点与 skill；升级后或链路异常时先跑它。
-- `abx status [--json]`：汇总快照时间与数量、可用 source、默认 source、managed session、最后注入时间、node 与 skill 状态。
+- `abx status [--json]`：汇总快照时间与数量、可用 source、默认 source、managed session、最后注入时间、node（含 `node.description`）与 skill 状态。
 - `abx skill show [--json]`：只读输出内置的 abx 自身 skill，不落盘、不安装。
 
 ## 命令速查
 
 ```bash
 # 初始化与节点网络
-abx init [--as hub|node] [--id <id>] [--listen <host:port>] [--advertise <host:port>]
-         [--cookie-sync source|sink|off] [--dry-run]
+abx init [--as hub|node] [--id <id>] [--description <text>] [--listen <host:port>]
+         [--advertise <host:port>] [--cookie-sync source|sink|off] [--dry-run]
 abx hub [--id <id>] [--listen <host:port>] [--advertise <host:port>]
 abx hub pending | approve <node-id> | revoke <node-id> | nodes
 abx node [--id <id>] [--listen <host:port>] [--advertise <host:port>]
 abx node hub add <host[:port]> | list [--json] | remove <uid|name|address>
 abx node rename <new-id> | hub rename <new-id>
+abx node describe [<text>] [--clear]
 abx node peer list [--json] | add | remove | on | off | set
 abx node chrome-access [all|allowlist]
 abx connect --node <id> [--remote <port>] [--local <host:port>] [--hub <name|host:port>] [--once]
@@ -269,6 +278,7 @@ max = 3000
 
 [node]
 # id = "mac-1"
+# description = "Mac 工作机：Figma / Slack"   # 最多 200 字，不能换行
 listen = "127.0.0.1:7940"   # 跨机直连改为 0.0.0.0:7940
 # advertise = "192.168.1.10:7940"
 # role = "hub"
