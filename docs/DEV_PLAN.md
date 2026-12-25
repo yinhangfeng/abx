@@ -503,4 +503,4 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] 不提升 `NODE_PROTOCOL_VERSION`；旧节点缺字段为空、新字段对旧端忽略。
 - [x] 测试：全量 358 项全绿（abx-core 81、abx lib 184、bin 2、CLI 89、uid 边界 2）；新增配置校验、注册表说明更新与 `abw nodes` 端到端断言。
 - [x] 文档：README / DESIGN / SKILL / DEV_PLAN 同步。
-- [ ] 打 tag `v0.2.0-alpha.26`、发布并校验 npm/GitHub Release/crates.io。
+- [x] 打 tag `v0.2.0-alpha.26`、发布并校验 npm/GitHub Release/crates.io（npm `alpha` 指向 alpha.26，四平台子包可见；linux-x64 产物 sha256 与 `abx/abw --version` 校验通过）。
