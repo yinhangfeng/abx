@@ -514,3 +514,9 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] `abx doctor`/`status`/`init`/systemd 模板与文档同步；ADR 0029 记录。
 - [x] 测试：全量 382 项全绿（abx-core 81、abx lib 204、bin 2、CLI 93、uid 边界 2）；Mac 真机全量测试、真实钥匙串/Chrome 导出（39 条）与暂停状态验证通过。
 - [x] 打 tag `v0.2.0-alpha.27`、发布并校验 npm/GitHub Release/crates.io（npm `alpha` 指向 alpha.27，四平台子包可见；linux-x64 产物 sha256 与 `abx/abw --version` 校验通过）。
+
+### v0.2.0 正式版（2026-12-29）
+
+- [x] 基于 `v0.2.0-alpha.27` 发布首个正式版：根 `Cargo.toml`、`crates/abx/Cargo.toml`、`Cargo.lock`、README 与 npm 发布说明同步到 `0.2.0`。
+- [x] 全量校验 `just check` 通过（382 项测试：abx-core 81、abx lib 204、bin 2、CLI 93、uid 边界 2）。
+- [ ] 打 tag `v0.2.0`、发布并校验 npm `latest`/GitHub Release/crates.io。

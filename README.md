@@ -2,7 +2,7 @@
 
 Agent Browser eXtension Kit：把一台机器上的 Chrome 登录态由 abx 内置的 Chrome Cookie 读取器在本机导出，经 abx 节点网络加密同步到其他机器，供 [agent-browser](https://github.com/vercel-labs/agent-browser) 复用；同时提供远程 Chrome、session 隔离与 skill 安装。
 
-> 当前发布：**v0.2.0-alpha.27**（预发布，接口仍可能调整）。v0.2 已实现 hub/node 节点网络、Cookie 同步、内置 Chrome Cookie 读取与钥匙串授权、远程 Chrome、节点说明与 `abw --cdp node://`；`just check` 全链路通过。
+> 当前发布：**v0.2.0**（正式版）。v0.2 已实现 hub/node 节点网络、Cookie 同步、内置 Chrome Cookie 读取与钥匙串授权、远程 Chrome、节点说明与 `abw --cdp node://`；`just check` 全链路通过。
 >
 > 产品需求见 [docs/PRD.md](docs/PRD.md)，实现契约与架构见 [docs/DESIGN.md](docs/DESIGN.md)，开发计划见 [docs/DEV_PLAN.md](docs/DEV_PLAN.md)，决策记录见 [docs/adr/](docs/adr/)，开发约定见 [AGENTS.md](AGENTS.md)。
 
@@ -19,22 +19,22 @@ Agent Browser eXtension Kit：把一台机器上的 Chrome 登录态由 abx 内�
 
 ### 安装
 
-npm（当前 alpha）：
+npm：
 
 ```bash
-npm install -g abx-cli@alpha
+npm install -g abx-cli
 npm install -g agent-browser
 
 abx --version
 abw --version
 ```
 
-> `abx-cli` 的 `latest` 目前仍是占位版本 `0.0.1-alpha`，安装 alpha 请显式使用 `@alpha`。`abx` 与 `abw` 由同一个安装包提供；`abx init` 不再负责安装 `abw`，只初始化本机配置、服务与 skill，`abx doctor` 会检查 PATH 中实际命中的版本。若所用镜像尚未同步平台包，给安装命令追加 `--registry=https://registry.npmjs.org`。
+> `abx-cli` 的 `latest` 指向 v0.2.0 正式版；如需预发布版本可显式使用 `@alpha`。`abx` 与 `abw` 由同一个安装包提供；`abx init` 不再负责安装 `abw`，只初始化本机配置、服务与 skill，`abx doctor` 会检查 PATH 中实际命中的版本。若所用镜像尚未同步平台包，给安装命令追加 `--registry=https://registry.npmjs.org`。
 
 Cargo：
 
 ```bash
-cargo install abx --version 0.2.0-alpha.27 --locked
+cargo install abx --version 0.2.0 --locked
 ```
 
 需要 Rust 1.89+（edition 2024）与 C 编译器（构建 bundled rusqlite）。Chrome Cookie source 仅支持 macOS（及本机 Google Chrome）；abx 已内置读取与解密实现，不再下载或调用外部 `agentcookie` 二进制。

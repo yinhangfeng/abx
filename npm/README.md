@@ -8,4 +8,4 @@
 | `abx-cli-darwin-x64` | macOS x64 预编译二进制 |
 | `abx-cli-darwin-arm64` | macOS arm64 预编译二进制 |
 
-`0.0.1-alpha` 是用于预留包名和配置 npm Trusted Publisher 的占位版本，平台包尚未包含真实二进制。后续由 tag 触发的 `.github/workflows/release.yml` 构建二进制并发布正式版本；平台包 manifest 以 `npm/abx-cli-<platform>/package.json` 为源，发布脚本会在临时目录里写入版本号并放入本次构建的 `bin/abx` 与 `bin/abw`。
+清单中的 `0.0.1-alpha` 是用于预留包名和配置 npm Trusted Publisher 的占位版本号；实际发布由 tag 触发的 `.github/workflows/release.yml` 构建二进制并写入 Cargo workspace 版本（预发布版本走 `alpha` 等 dist-tag，正式版本走 `latest`）。平台包 manifest 以 `npm/abx-cli-<platform>/package.json` 为源，发布脚本会在临时目录里写入版本号并放入本次构建的 `bin/abx` 与 `bin/abw`。
