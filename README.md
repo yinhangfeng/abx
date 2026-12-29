@@ -1,8 +1,10 @@
 # abx
 
+[![npm version](https://img.shields.io/npm/v/abx-cli)](https://www.npmjs.com/package/abx-cli)
+
 Agent Browser eXtension Kit：把一台机器上的 Chrome 登录态由 abx 内置的 Chrome Cookie 读取器在本机导出，经 abx 节点网络加密同步到其他机器，供 [agent-browser](https://github.com/vercel-labs/agent-browser) 复用；同时提供远程 Chrome、session 隔离与 skill 安装。
 
-> 当前发布：**v0.2.0**（正式版）。v0.2 已实现 hub/node 节点网络、Cookie 同步、内置 Chrome Cookie 读取与钥匙串授权、远程 Chrome、节点说明与 `abw --cdp node://`；`just check` 全链路通过。
+> 已实现 hub/node 节点网络、Cookie 同步、内置 Chrome Cookie 读取与钥匙串授权、远程 Chrome、节点说明与 `abw --cdp node://`；`just check` 全链路通过。
 >
 > 产品需求见 [docs/PRD.md](docs/PRD.md)，实现契约与架构见 [docs/DESIGN.md](docs/DESIGN.md)，开发计划见 [docs/DEV_PLAN.md](docs/DEV_PLAN.md)，决策记录见 [docs/adr/](docs/adr/)，开发约定见 [AGENTS.md](AGENTS.md)。
 
@@ -29,15 +31,15 @@ abx --version
 abw --version
 ```
 
-> `abx-cli` 的 `latest` 指向 v0.2.0 正式版；如需预发布版本可显式使用 `@alpha`。`abx` 与 `abw` 由同一个安装包提供；`abx init` 不再负责安装 `abw`，只初始化本机配置、服务与 skill，`abx doctor` 会检查 PATH 中实际命中的版本。若所用镜像尚未同步平台包，给安装命令追加 `--registry=https://registry.npmjs.org`。
+> `abx-cli` 的 `latest` 指向最新正式版（见顶部 npm badge）；如需预发布版本可显式使用 `@alpha`。`abx` 与 `abw` 由同一个安装包提供；`abx init` 不再负责安装 `abw`，只初始化本机配置、服务与 skill，`abx doctor` 会检查 PATH 中实际命中的版本。若所用镜像尚未同步平台包，给安装命令追加 `--registry=https://registry.npmjs.org`。
 
 Cargo：
 
 ```bash
-cargo install abx --version 0.2.0 --locked
+cargo install abx --locked
 ```
 
-需要 Rust 1.89+（edition 2024）与 C 编译器（构建 bundled rusqlite）。Chrome Cookie source 仅支持 macOS（及本机 Google Chrome）；abx 已内置读取与解密实现，不再下载或调用外部 `agentcookie` 二进制。
+需要 Rust 1.89+（edition 2024）与 C 编译器（构建 bundled rusqlite）。Chrome Cookie source 仅支持装有本机 Google Chrome 的 macOS 机器；abx 已内置读取与解密实现，不再下载或调用外部 `agentcookie` 二进制。
 
 从源码构建：`cargo build --release --workspace`，产物为 `target/release/abx` 与 `target/release/abw`。
 
@@ -70,7 +72,7 @@ abx init --as node --description "Mac 工作机：Figma / Slack / GitHub"
 abx node hub add 10.66.0.5
 abx node peer list                       # 查看自动创建的 hub peer
 abx node peer set <hub-name> --send-cookie on
-# 首次开启会触发一次钥匙串授权；也可先运行 abx cookie setup-keychain
+# 交互终端首次开启会触发一次钥匙串授权；非交互终端或提前授权可运行 abx cookie setup-keychain
 ```
 
 说明可随时用 `abx node describe "..."` 修改、`abx node describe` 查看、`abx node describe --clear` 清空；保存后会自动重启本机 `abx-node` / `abx-hub` 以广播新说明。省略 `--description` 时保留原值。
@@ -173,7 +175,7 @@ hub 负责审批、节点发现和直连失败时的中继；它默认同时是 
 
 - source 节点由 `abx node` / `abx hub` 内置 worker 监听 Chrome Cookies 父目录（`Cookies` / `-wal` / `-journal` / `-shm`），500ms debounce 后导出；启动立即推送一次，之后 30 秒最小推送间隔、30 秒 baseline。
 - watcher 失败时降级为 3 秒轮询；每个目标的失败按 30s → 60s → … → 30m 退避。
-- sink 按 source uid 原子写入 `~/.agentcookie/sources/<uid>/cookies-plain.db`（0600）。首个成功推送的 source 记录为 `~/.agentcookie/sources/default`，但 **`abw` 从不隐式使用默认 source**；只有未指定 `--source` 的 `abx sync` / `abx watch` / `abx inject` 会用到它。
+- sink 按 source uid 原子写入 `~/.agentcookie/sources/<uid>/cookies-plain.db`（0600；目录名沿用旧 `agentcookie` 前缀以兼容已有快照）。首个成功推送的 source 记录为 `~/.agentcookie/sources/default`，但 **`abw` 从不隐式使用默认 source**；只有未指定 `--source` 的 `abx sync` / `abx watch` / `abx inject` 会用到它。
 - `send_cookie` 是出站授权，决定本机是否向该 peer 推送 Cookie；`allow_chrome` 是入站授权，决定是否允许该 peer 连接本机 Chrome（仅在 `chrome_access = "allowlist"` 时生效）。
 - 用 `abx node peer list|add|set|on|off|remove` 管理。新增对端：`abx node peer add <name> <hub>/<node_id> --send-cookie on`，会经 hub `Lookup` 绑定目标稳定 uid；关闭：`abx node peer set <name> --send-cookie off`。
 - `abx sync [--source <uid>] [--force]` 生成 state；`abx watch` 常驻监听 sidecar 变化并增量注入；`abx inject` 手动注入一次；`abx cookie pull --node <uid|显示名>` 让 source 主动补推一次快照。
@@ -218,7 +220,7 @@ Chrome 144+ 不再暴露 `/json/version`，而是在用户数据目录写入 `De
 
 ## 诊断
 
-- `abx doctor [--json]`：检查配置、agent-browser、内置 Chrome Cookie 读取环境（仅 source，检查项 `chrome-cookies`）、sidecar/state、服务、节点与 skill；升级后或链路异常时先跑它。
+- `abx doctor [--json]`：检查配置、agent-browser、内置 Chrome Cookie 读取环境（仅 source，检查项 `chrome-cookies`）、source 授权状态（`cookie-source`）、sidecar/state、session 注册表、服务、节点与 skill；升级后或链路异常时先跑它。
 - `abx status [--json]`：汇总快照时间与数量、可用 source、默认 source、managed session、最后注入时间、node（含 `node.description`）与 skill 状态。
 - `abx skill show [--json]`：只读输出内置的 abx 自身 skill，不落盘、不安装。
 
@@ -308,6 +310,8 @@ chrome_access = "all"   # all | allowlist
 | 变量 | 用途 |
 | --- | --- |
 | `ABX_CONFIG` | 配置文件路径 |
+| `ABX_CACHE_DIR` | 缓存目录（sessions 注册表、state 默认位置等），默认 `~/.cache/abx` |
+| `ABX_WATCH_INTERVAL_MS` | `abx watch` 轮询间隔（毫秒），覆盖 `[watch].interval_ms` |
 | `ABX_STATE_PATH` / `ABX_SIDECAR_DB` | state / sidecar 路径覆盖 |
 | `ABX_AGENT_BROWSER` | agent-browser 可执行文件路径 |
 | `ABX_REMOTE_PORT` | 默认远程调试端口 |
@@ -333,7 +337,7 @@ chrome_access = "all"   # all | allowlist
 
 ## 排错
 
-- **升级后先跑 `abx doctor`**：核对 PATH 中实际命中的 `abw` 及版本。alpha.25 及更早版本不会删除旧的 `~/.local/bin/abw`；用 `which -a abw` 检查所有入口，删掉旧副本或调整 PATH，不要直接覆盖来源不明的程序。
+- **升级后先跑 `abx doctor`**：核对 PATH 中实际命中的 `abw` 及版本。早期 alpha 版本不会删除旧的 `~/.local/bin/abw`；用 `which -a abw` 检查所有入口，删掉旧副本或调整 PATH，不要直接覆盖来源不明的程序。
 - **`service` warn**：容器/WSL 可能没有 systemd user bus；按提示手工执行 `systemctl --user daemon-reload` 和 `enable --now`。unit 内 PATH 是通用默认值，agent-browser 装在 nvm 等目录时需改 `Environment=PATH=...` 或设置 `ABX_AGENT_BROWSER`。
 - **`abx cookie setup-keychain` 仅支持 macOS**：Chrome Cookie source 只能在装有 Google Chrome 的 macOS 机器上工作；Linux/hub sink 节点不需要读取本机 Chrome Cookie。
 - **`chrome-cookies` / `cookie-source` warn**：确认 source 是 macOS、已安装 Google Chrome 且存在默认 profile 的 Cookies 数据库；若 `cookieSourceState.status` 为 `needs_authorization`，在交互终端运行 `abx cookie setup-keychain`，成功后状态写回 `ok`，无需重启服务。
@@ -359,7 +363,7 @@ just lint
 
 ```bash
 cd npm/abx-cli && npm pack --dry-run
-bash scripts/publish-npm.sh 0.2.0 /path/to/fake-dist --dry-run
+bash scripts/publish-npm.sh <version> /path/to/fake-dist --dry-run
 bash scripts/publish-cargo.sh --dry-run
 ```
 
@@ -367,5 +371,5 @@ bash scripts/publish-cargo.sh --dry-run
 
 1. 打 `vX.Y.Z` tag。
 2. 四平台构建，上传 GitHub Release 资产。
-3. `scripts/publish-npm.sh` 发布 4 个平台子包与主包 `abx-cli`。npm 使用 GitHub Actions OIDC Trusted Publisher，无需 `NPM_TOKEN`；预发布版本自动使用 `alpha` / `beta` / `rc` dist-tag，不覆盖 `latest`。
+3. `scripts/publish-npm.sh` 发布 4 个平台子包与主包 `abx-cli`。npm 使用 GitHub Actions OIDC Trusted Publisher，无需 `NPM_TOKEN`；正式版本写入 `latest`；预发布版本自动使用 `alpha` / `beta` / `rc` dist-tag，不覆盖 `latest`。
 4. `scripts/publish-cargo.sh` 按依赖顺序发布 `abx-core` 与 `abx` 到 crates.io；配置 `CARGO_REGISTRY_TOKEN` 时执行。
