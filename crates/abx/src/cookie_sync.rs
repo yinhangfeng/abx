@@ -1,16 +1,12 @@
-//! abx 原生 cookie 同步：source 用本机 `agentcookie export` 读取 Chrome cookie，
+//! abx 原生 cookie 同步：source 用内置 macOS Chrome Cookie 读取器读取本机 cookie，
 //! 通过 abx 节点网络加密推送到 sink；sink 按 source 保存独立 sidecar 并记录默认 source。
-//!
-//! agentcookie 只作为本机读取器，不再配置 source/sink 守护进程或 `shared_secret`。
 
-use std::fmt;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-#[cfg(test)]
-use abx_core::config::CookieSyncMode;
-use abx_core::config::{COOKIE_SINK_PORT, Config};
+use abx_core::config::{COOKIE_SINK_PORT, Config, CookieSyncMode};
 use abx_core::state::{CHROME_EPOCH_OFFSET_SECS, SidecarRow};
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OpenFlags, params};
@@ -21,11 +17,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[cfg(test)]
+use crate::chrome_cookie::DEFAULT_CHROME_DB_REL;
+use crate::chrome_cookie::keychain::{KeychainError, RealSecurityCli, setup_partition_access};
+use crate::chrome_cookie::{ChromeCookieReader, SafeStorage, SecurityCliSafeStorage};
 use crate::config::LoadedConfig;
 use crate::sync::{unix_now, write_atomic};
 use crate::system::System;
-#[cfg(test)]
-use crate::templates::DEFAULT_CHROME_DB_REL;
 
 /// 原生 cookie 同步协议版本。
 pub const COOKIE_SYNC_VERSION: u32 = 1;
@@ -36,18 +34,10 @@ pub const COOKIE_SOURCE_STATE_FILE: &str = "cookie-source-state.json";
 /// sink 侧快照元数据文件名（位于 `~/.agentcookie/sources/<uid>/`）。
 pub const COOKIE_SNAPSHOT_META_FILE: &str = "meta.json";
 /// 钥匙串未授权时给用户的一次性授权提示。
-pub const KEYCHAIN_AUTH_HINT: &str = "请在 macOS 终端运行 `abx agentcookie setup` 完成一次钥匙串授权（会提示输入登录密码），授权后后台会自动恢复同步";
+pub const KEYCHAIN_AUTH_HINT: &str = "请在 macOS 终端运行 `abx cookie setup-keychain` 完成一次钥匙串授权（会提示输入登录密码），授权后后台会自动恢复同步";
 /// source 后台推送轮询间隔。
 const PUSH_TIMEOUT: Duration = Duration::from_secs(20);
 const SINK_IO_TIMEOUT: Duration = Duration::from_secs(20);
-
-const KEYCHAIN_AUTH_MARKERS: [&str; 5] = [
-    "read chrome safe storage from keychain timed out",
-    "not yet in the safe storage partition",
-    "keychain access denied",
-    "login keychain is locked",
-    "user interaction is not allowed",
-];
 
 /// source 节点本机 Chrome Cookie 导出健康状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +117,8 @@ fn update_cookie_source_state(
     last_error: Option<&str>,
     hint: Option<&str>,
 ) -> Result<()> {
+    let state_path = cookie_source_state_path(cache_dir);
+    let _lock = crate::lock::acquire_lock(&state_path, "cookie source state")?;
     let previous = read_cookie_source_state(cache_dir);
     let now = unix_now();
     let last_success_at = if status == CookieSourceStateKind::Ok {
@@ -176,7 +168,7 @@ pub fn record_cookie_source_auth_required(cache_dir: &Path, error: &str) -> Resu
     )
 }
 
-/// `agentcookie export` 输出的一条 cookie（字段与 Chromium 导出格式一致）。
+/// 一条导出的 Chrome Cookie（字段与 Chromium 导出格式一致）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportedCookie {
@@ -503,7 +495,7 @@ pub fn sync_options_for_source(
     })
 }
 
-/// 把一条 `agentcookie export` 结果转换为 sidecar 行（保留 host-only/domain、Secure、
+/// 把一条导出结果转换为 sidecar 行（保留 host-only/domain、Secure、
 /// HttpOnly、SameSite 与过期时间）。
 #[must_use]
 pub fn exported_cookie_row(cookie: &ExportedCookie, now_unix_secs: i64) -> SidecarRow {
@@ -517,7 +509,7 @@ pub fn exported_cookie_row(cookie: &ExportedCookie, now_unix_secs: i64) -> Sidec
         })
         .to_string();
     let samesite = match cookie.same_site.as_deref().map(str::to_ascii_lowercase).as_deref() {
-        Some("none") => 0,
+        Some("none" | "no_restriction") => 0,
         Some("lax") => 1,
         Some("strict") => 2,
         _ => -1,
@@ -1173,8 +1165,8 @@ async fn handle_sink_connection(
     Ok(())
 }
 
-/// 裁剪外部读取器（agentcookie）的 stderr：去掉控制字符、压缩空白并限制长度，
-/// 降低其错误文本夹带 Cookie 片段时随 abw 错误链外泄的风险。
+/// 裁剪错误摘要：去掉控制字符、压缩空白并限制长度，
+/// 降低读取器错误文本夹带 Cookie 片段时随错误链外泄的风险。
 fn sanitize_reader_stderr(raw: &str) -> String {
     let cleaned: String = raw.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
     let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1185,29 +1177,12 @@ fn sanitize_reader_stderr(raw: &str) -> String {
     out
 }
 
-#[derive(Debug)]
-struct KeychainAuthRequiredError {
-    message: String,
-}
-
-impl fmt::Display for KeychainAuthRequiredError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for KeychainAuthRequiredError {}
-
-fn stderr_indicates_keychain_auth_required(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    KEYCHAIN_AUTH_MARKERS.iter().any(|marker| lower.contains(marker))
-}
-
 /// 判断导出错误是否因为 macOS 钥匙串尚未授权（需要用户一次性交互授权）。
 #[must_use]
 pub fn is_keychain_auth_error(err: &anyhow::Error) -> bool {
-    err.chain().any(<dyn std::error::Error + 'static>::is::<KeychainAuthRequiredError>)
-        || stderr_indicates_keychain_auth_required(&format!("{err:#}"))
+    err.chain().any(|cause| {
+        cause.downcast_ref::<KeychainError>().is_some_and(KeychainError::is_needs_authorization)
+    })
 }
 
 fn collect_decrypt_tokens(config_path: Option<&Path>, fixed_tokens: &[String]) -> Vec<String> {
@@ -1326,7 +1301,7 @@ async fn source_worker_tick(
         .is_some_and(|state| state.status == CookieSourceStateKind::NeedsAuthorization)
     {
         // 钥匙串未授权时后台不调用 export，避免反复触发系统授权弹窗；
-        // `abx agentcookie setup` 成功后会写回 ok 状态，下一轮自动恢复。
+        // `abx cookie setup-keychain` 成功后会写回 ok 状态，下一轮自动恢复。
         return Ok(());
     }
     let chrome_db = home.join(DEFAULT_CHROME_DB_REL);
@@ -1435,49 +1410,171 @@ async fn source_worker_tick(
     Ok(())
 }
 
-/// 同步调用本机 agentcookie 二进制执行 `export` 并解析 JSON 数组。
+/// 是否需要在首次启用 cookie 出站目标前自动触发一次 macOS 钥匙串授权。
+///
+/// 仅 source 节点且修改后确实存在 `enabled && send_cookie` 目标时触发；已有成功记录或
+/// 普通导出错误不重复弹授权。状态文件缺失或上次为 `needs_authorization` 时返回 true。
+#[must_use]
+pub fn cookie_source_needs_setup(
+    node: &abx_core::config::NodeConfig,
+    state: Option<&CookieSourceState>,
+) -> bool {
+    if node.cookie_sync != CookieSyncMode::Source {
+        return false;
+    }
+    if !node.peers.iter().any(|peer| peer.enabled && peer.send_cookie) {
+        return false;
+    }
+    matches!(
+        state.map(|state| state.status),
+        None | Some(CookieSourceStateKind::NeedsAuthorization)
+    )
+}
+
+/// 一次性完成 macOS 钥匙串授权并验证导出，成功后写回 `ok` 状态解除后台暂停。
+///
+/// 必须在 macOS 交互终端执行；后台守护进程不应调用此函数。
+#[must_use]
+pub fn setup_keychain_exit_code(paths: &abx_core::paths::Paths) -> u8 {
+    let cli = RealSecurityCli;
+    let mut prompt = || {
+        rpassword::prompt_password("请输入 macOS 登录密码（仅用于本次钥匙串授权，不会保存）: ")
+            .map_err(|err| err.to_string())
+    };
+    let mut setup = |password: &str| setup_partition_access(&cli, password);
+    let mut verify = |home: &Path| export_local_cookies_blocking(home);
+    setup_keychain_flow(
+        paths,
+        cfg!(target_os = "macos"),
+        std::io::stdin().is_terminal(),
+        &mut prompt,
+        &mut setup,
+        &mut verify,
+    )
+}
+
+fn setup_keychain_flow(
+    paths: &abx_core::paths::Paths,
+    platform_supported: bool,
+    interactive: bool,
+    prompt_password: &mut dyn FnMut() -> Result<String, String>,
+    setup: &mut dyn FnMut(&str) -> Result<(), KeychainError>,
+    verify: &mut dyn FnMut(&Path) -> Result<Vec<ExportedCookie>>,
+) -> u8 {
+    if !platform_supported {
+        eprintln!("abx cookie setup-keychain: 仅支持 macOS（Chrome Cookie source 所在机器）");
+        return 1;
+    }
+    if !interactive {
+        eprintln!(
+            "abx cookie setup-keychain: 必须在 macOS 交互终端运行（登录密码不会从参数或环境变量读取）"
+        );
+        return 2;
+    }
+    let password = match prompt_password() {
+        Ok(password) => password,
+        Err(err) => {
+            eprintln!("abx cookie setup-keychain: 读取登录密码失败: {err}");
+            return 1;
+        }
+    };
+    if password.is_empty() {
+        eprintln!("abx cookie setup-keychain: 登录密码不能为空");
+        return 1;
+    }
+    if let Err(err) = setup(&password) {
+        let err_text = err.to_string();
+        let record = if err.is_needs_authorization() {
+            record_cookie_source_auth_required(&paths.cache_dir, &err_text)
+        } else {
+            record_cookie_source_error(&paths.cache_dir, &err_text)
+        };
+        if let Err(record_err) = record {
+            eprintln!("abx cookie setup-keychain: 写入授权失败状态失败: {record_err:#}");
+        }
+        let hint = if err.is_needs_authorization() {
+            "；请确认已登录 macOS 图形会话并在终端重试"
+        } else {
+            ""
+        };
+        eprintln!("abx cookie setup-keychain: 钥匙串授权失败: {err}{hint}");
+        return 1;
+    }
+    drop(password);
+    match verify(&paths.home) {
+        Ok(cookies) => {
+            if let Err(err) = record_cookie_source_success(&paths.cache_dir) {
+                eprintln!("abx cookie setup-keychain: 导出验证成功，但写入授权状态失败: {err:#}");
+                return 1;
+            }
+            println!(
+                "abx cookie setup-keychain: 钥匙串授权成功，已验证可读取 {} 条本机 Chrome Cookie；后台导出会自动恢复。",
+                cookies.len()
+            );
+            0
+        }
+        Err(err) => {
+            eprintln!("abx cookie setup-keychain: 授权命令已执行，但导出验证失败: {err:#}");
+            eprintln!(
+                "提示: 后台导出状态未恢复为 ok，请根据错误处理后重新运行 `abx cookie setup-keychain`。"
+            );
+            1
+        }
+    }
+}
+
+/// 同步调用内置 Chrome Cookie 读取器并记录 source 导出状态。
 ///
 /// # Errors
 ///
-/// 找不到 agentcookie、进程失败、超时或输出不是合法 JSON 时返回错误。
+/// Chrome Cookies 数据库读取/解密失败或钥匙串未授权时返回错误（同时写入状态文件）。
 pub fn export_local_cookies_blocking(home: &Path) -> Result<Vec<ExportedCookie>> {
-    let paths = abx_core::paths::Paths::resolve(home, |key| std::env::var(key).ok());
-    let get_env = |key: &str| std::env::var(key).ok();
-    let sys = crate::system::RealSystem;
-    let binary = crate::agentcookie::resolve_binary(&paths, &get_env, &sys).ok_or_else(|| {
-        anyhow!(
-            "未找到 agentcookie 二进制（请先执行 abx init 或设置 ABX_AGENTCOOKIE；本机 Chrome Cookie 需要它）"
-        )
-    })?;
-    let config_dir = home.join(".config/agentcookie");
-    std::fs::create_dir_all(&config_dir).ok();
-    let output = std::process::Command::new(&binary)
-        .arg("--config-dir")
-        .arg(&config_dir)
-        .arg("export")
-        .output()
-        .with_context(|| format!("执行 agentcookie export 失败: {}", binary.display()))?;
-    if !output.status.success() {
-        let raw_stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr = sanitize_reader_stderr(&raw_stderr);
-        let message =
-            format!("agentcookie export 退出码 {}: {stderr}", output.status.code().unwrap_or(-1));
-        if stderr_indicates_keychain_auth_required(&raw_stderr) {
-            let _ = record_cookie_source_auth_required(&paths.cache_dir, &message);
-            return Err(anyhow::Error::new(KeychainAuthRequiredError { message }));
-        }
-        let _ = record_cookie_source_error(&paths.cache_dir, &message);
-        return Err(anyhow!(message));
-    }
-    let cookies =
-        serde_json::from_slice::<Vec<ExportedCookie>>(&output.stdout).with_context(|| {
-            format!("解析 agentcookie export 输出失败（目录 {}）", config_dir.display())
-        })?;
-    let _ = record_cookie_source_success(&paths.cache_dir);
-    Ok(cookies)
+    let cli = RealSecurityCli;
+    let storage = SecurityCliSafeStorage::new(&cli);
+    export_local_cookies_blocking_with_storage(home, &storage)
 }
 
-/// 调用本机 agentcookie 二进制执行 `export` 并解析 JSON 数组。
+pub(crate) fn export_local_cookies_blocking_with_storage(
+    home: &Path,
+    storage: &dyn SafeStorage,
+) -> Result<Vec<ExportedCookie>> {
+    let paths = abx_core::paths::Paths::resolve(home, |key| std::env::var(key).ok());
+    match ChromeCookieReader::new(home, storage).export() {
+        Ok(report) => {
+            if !report.failures.is_empty() {
+                let detail = report
+                    .failures
+                    .iter()
+                    .map(|failure| {
+                        format!("{} / {}: {}", failure.host, failure.name, failure.error)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                crate::tunnel::log(
+                    "cookie-source",
+                    &format!(
+                        "跳过 {} 条无法解密的 Chrome Cookie（不影响其余条目）: {detail}",
+                        report.failures.len()
+                    ),
+                );
+            }
+            let _ = record_cookie_source_success(&paths.cache_dir);
+            Ok(report.cookies)
+        }
+        Err(err) => {
+            let err = anyhow::Error::new(err);
+            let message = format!("{err:#}");
+            if is_keychain_auth_error(&err) {
+                let _ = record_cookie_source_auth_required(&paths.cache_dir, &message);
+            } else {
+                let _ = record_cookie_source_error(&paths.cache_dir, &message);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// 异步包装内置 Chrome Cookie 导出（供 source worker 调用）。
 ///
 /// # Errors
 ///
@@ -1486,7 +1583,7 @@ pub async fn export_local_cookies(home: &Path) -> Result<Vec<ExportedCookie>> {
     let home_owned = home.to_path_buf();
     tokio::task::spawn_blocking(move || export_local_cookies_blocking(&home_owned))
         .await
-        .context("agentcookie export 任务失败")?
+        .context("Chrome Cookie 导出任务失败")?
 }
 
 /// 是否配置了可用的 source 目标（供 init/status 提示）。
@@ -1689,14 +1786,13 @@ mod tests {
         let mut cache = SourceCache::default();
         let mut exports = 0usize;
         let mut pushes = 0usize;
-        let keychain_error = "agentcookie export 退出码 1: agentcookie: read Chrome Safe Storage from Keychain timed out after 10s; this binary is not yet in the Safe Storage partition.";
         let err = source_worker_tick(
             home.path(),
             &config,
             &mut cache,
             async |_| {
                 exports += 1;
-                Err(anyhow!("{keychain_error}"))
+                Err(anyhow::Error::new(KeychainError::Timeout))
             },
             async |_, _, _, _, _, _| {
                 pushes += 1;
@@ -1709,7 +1805,7 @@ mod tests {
         assert_eq!((exports, pushes), (1, 0));
         let state = read_cookie_source_state(&cache_dir).expect("应持久化授权暂停状态");
         assert_eq!(state.status, CookieSourceStateKind::NeedsAuthorization);
-        assert!(state.hint.as_deref().unwrap_or_default().contains("abx agentcookie setup"));
+        assert!(state.hint.as_deref().unwrap_or_default().contains("abx cookie setup-keychain"));
         assert!(state.last_error.as_deref().unwrap_or_default().contains("Chrome Safe Storage"));
 
         // 暂停后多轮 tick 不得再调用 export（避免反复触发钥匙串弹窗）。
@@ -1736,7 +1832,7 @@ mod tests {
             CookieSourceStateKind::NeedsAuthorization
         );
 
-        // 模拟 `abx agentcookie setup` 授权成功写回 ok 后，下一轮自动恢复导出与推送。
+        // 模拟 `abx cookie setup-keychain` 授权成功写回 ok 后，下一轮自动恢复导出与推送。
         record_cookie_source_success(&cache_dir).unwrap();
         source_worker_tick(
             home.path(),
@@ -1758,56 +1854,314 @@ mod tests {
         assert_eq!(read_cookie_source_state(&cache_dir).unwrap().status, CookieSourceStateKind::Ok);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn export_local_cookies_persists_keychain_state_and_recovers() {
-        use std::os::unix::fs::PermissionsExt;
+    struct FixedStorage(Result<String, KeychainError>);
 
-        let home = tempfile::tempdir().unwrap();
-        let bin_dir = home.path().join(".local/share/abx/bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let binary = bin_dir.join("agentcookie-v1.11.0");
-        std::fs::write(
-            &binary,
-            "#!/bin/sh\necho 'agentcookie: read Chrome Safe Storage from Keychain timed out after 10s; this binary is not yet in the Safe Storage partition.' >&2\nexit 1\n",
+    impl SafeStorage for FixedStorage {
+        fn password(&self) -> Result<String, KeychainError> {
+            self.0.clone()
+        }
+    }
+
+    fn write_encrypted_cookie_db(home: &Path, password: &str) {
+        let db = home.join(DEFAULT_CHROME_DB_REL);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cookies (
+                host_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                value TEXT,
+                encrypted_value BLOB,
+                path TEXT,
+                expires_utc INTEGER NOT NULL,
+                has_expires INTEGER NOT NULL,
+                is_secure INTEGER NOT NULL,
+                is_httponly INTEGER NOT NULL,
+                samesite INTEGER NOT NULL
+            );",
         )
         .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let key = crate::chrome_cookie::crypto::derive_key(password);
+        let encrypted =
+            crate::chrome_cookie::crypto::encrypt_v10(&key, b"secret", Some(".example.com"));
+        conn.execute(
+            "INSERT INTO cookies (host_key, name, value, encrypted_value, path, expires_utc, \
+             has_expires, is_secure, is_httponly, samesite) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                ".example.com",
+                "sid",
+                "",
+                encrypted,
+                "/",
+                0_i64,
+                0_i64,
+                1_i64,
+                1_i64,
+                1_i64
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn export_local_cookies_records_pause_and_recovers_with_builtin_reader() {
+        let home = tempfile::tempdir().unwrap();
+        write_encrypted_cookie_db(home.path(), "chrome-pw");
         let cache_dir = home.path().join(".cache/abx");
 
-        let err = export_local_cookies_blocking(home.path()).unwrap_err();
+        let err = export_local_cookies_blocking_with_storage(
+            home.path(),
+            &FixedStorage(Err(KeychainError::Timeout)),
+        )
+        .unwrap_err();
         assert!(is_keychain_auth_error(&err), "{err:#}");
         let state = read_cookie_source_state(&cache_dir).unwrap();
         assert_eq!(state.status, CookieSourceStateKind::NeedsAuthorization);
         assert_eq!(state.hint.as_deref(), Some(KEYCHAIN_AUTH_HINT));
+        assert!(KEYCHAIN_AUTH_HINT.contains("abx cookie setup-keychain"));
+        assert!(state.last_error.as_deref().unwrap_or_default().contains("Chrome Safe Storage"));
         assert!(!state.last_error.as_deref().unwrap_or_default().contains("secret"));
 
-        std::fs::write(&binary, "#!/bin/sh\nprintf '%s' '[]'\n").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let exported = export_local_cookies_blocking(home.path()).unwrap();
-        assert_eq!(exported, Vec::new(), "应返回空 cookie 列表");
+        let exported = export_local_cookies_blocking_with_storage(
+            home.path(),
+            &FixedStorage(Ok("chrome-pw".to_string())),
+        )
+        .unwrap();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].name, "sid");
+        assert_eq!(exported[0].value, "secret");
+        assert_eq!(exported[0].same_site.as_deref(), Some("lax"));
         assert_eq!(read_cookie_source_state(&cache_dir).unwrap().status, CookieSourceStateKind::Ok);
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn export_local_cookies_parses_agentcookie_json() {
-        use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn setup_keychain_flow_rejects_unsupported_platform_and_non_interactive() {
         let home = tempfile::tempdir().unwrap();
-        let bin_dir = home.path().join(".local/share/abx/bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let binary = bin_dir.join("agentcookie-v1.11.0");
-        std::fs::write(
-            &binary,
-            "#!/bin/sh\nprintf '%s' '[{\"name\":\"sid\",\"value\":\"v\",\"domain\":\".example.com\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"sameSite\":\"Lax\",\"expirationDate\":1900000000}]'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let cookies = export_local_cookies(home.path()).await.unwrap();
-        assert_eq!(cookies.len(), 1);
-        assert_eq!(cookies[0].name, "sid");
-        assert_eq!(cookies[0].same_site.as_deref(), Some("Lax"));
-        assert_eq!(cookies[0].expiration_date, Some(1_900_000_000.0));
+        let paths = abx_core::paths::Paths::resolve(home.path(), |_| None);
+        let mut prompt_called = false;
+        let exit = setup_keychain_flow(
+            &paths,
+            false,
+            true,
+            &mut || {
+                prompt_called = true;
+                Ok("pw".to_string())
+            },
+            &mut |_| panic!("不应调用钥匙串授权"),
+            &mut |_| panic!("不应调用导出验证"),
+        );
+        assert_eq!(exit, 1);
+        assert!(!prompt_called);
+
+        let exit = setup_keychain_flow(
+            &paths,
+            true,
+            false,
+            &mut || {
+                prompt_called = true;
+                Ok("pw".to_string())
+            },
+            &mut |_| panic!("不应调用钥匙串授权"),
+            &mut |_| panic!("不应调用导出验证"),
+        );
+        assert_eq!(exit, 2);
+        assert!(!prompt_called);
+        assert!(read_cookie_source_state(&paths.cache_dir).is_none());
+    }
+
+    #[test]
+    fn setup_keychain_flow_rejects_prompt_error_and_empty_password() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = abx_core::paths::Paths::resolve(home.path(), |_| None);
+        let setup_called = std::cell::Cell::new(false);
+        let mut setup = |_: &str| -> Result<(), KeychainError> {
+            setup_called.set(true);
+            Ok(())
+        };
+        let mut verify =
+            |_: &Path| -> Result<Vec<ExportedCookie>> { panic!("不应调用导出验证") };
+        let exit = setup_keychain_flow(
+            &paths,
+            true,
+            true,
+            &mut || Err("no tty".to_string()),
+            &mut setup,
+            &mut verify,
+        );
+        assert_eq!(exit, 1);
+        assert!(!setup_called.get());
+
+        let exit = setup_keychain_flow(
+            &paths,
+            true,
+            true,
+            &mut || Ok(String::new()),
+            &mut setup,
+            &mut verify,
+        );
+        assert_eq!(exit, 1);
+        assert!(!setup_called.get());
+        assert!(read_cookie_source_state(&paths.cache_dir).is_none());
+    }
+
+    #[test]
+    fn setup_keychain_flow_records_authorization_or_error_state_on_setup_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = abx_core::paths::Paths::resolve(home.path(), |_| None);
+        for (error, expected) in [
+            (KeychainError::Locked, CookieSourceStateKind::NeedsAuthorization),
+            (KeychainError::MissingItem, CookieSourceStateKind::Error),
+        ] {
+            let expected_text = error.to_string();
+            let mut verify = |_: &Path| -> Result<Vec<ExportedCookie>> {
+                panic!("setup 失败后不应调用导出验证")
+            };
+            let exit = setup_keychain_flow(
+                &paths,
+                true,
+                true,
+                &mut || Ok("login-pw".to_string()),
+                &mut |password| {
+                    assert_eq!(password, "login-pw");
+                    Err(error.clone())
+                },
+                &mut verify,
+            );
+            assert_eq!(exit, 1);
+            let state = read_cookie_source_state(&paths.cache_dir).unwrap();
+            assert_eq!(state.status, expected);
+            assert_eq!(state.last_error.as_deref(), Some(expected_text.as_str()));
+            assert!(!state.last_error.as_deref().unwrap().contains("login-pw"));
+            if expected == CookieSourceStateKind::NeedsAuthorization {
+                assert_eq!(state.hint.as_deref(), Some(KEYCHAIN_AUTH_HINT));
+            } else {
+                assert!(state.hint.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn setup_keychain_flow_returns_error_when_verification_fails_without_marking_ok() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = abx_core::paths::Paths::resolve(home.path(), |_| None);
+        record_cookie_source_auth_required(&paths.cache_dir, "still locked").unwrap();
+        let mut verify = |_: &Path| -> Result<Vec<ExportedCookie>> {
+            Err(anyhow::anyhow!("still cannot export"))
+        };
+        let exit = setup_keychain_flow(
+            &paths,
+            true,
+            true,
+            &mut || Ok("login-pw".to_string()),
+            &mut |_| Ok(()),
+            &mut verify,
+        );
+        assert_eq!(exit, 1);
+        let state = read_cookie_source_state(&paths.cache_dir).unwrap();
+        assert_eq!(state.status, CookieSourceStateKind::NeedsAuthorization);
+    }
+
+    #[test]
+    fn setup_keychain_flow_success_records_ok_and_reports_cookie_count() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = abx_core::paths::Paths::resolve(home.path(), |_| None);
+        record_cookie_source_auth_required(&paths.cache_dir, "locked").unwrap();
+        let mut seen_password = None;
+        let mut verify = |verify_home: &Path| -> Result<Vec<ExportedCookie>> {
+            assert_eq!(verify_home, paths.home.as_path());
+            Ok(vec![sample_cookie()])
+        };
+        let exit = setup_keychain_flow(
+            &paths,
+            true,
+            true,
+            &mut || Ok("login-pw".to_string()),
+            &mut |password| {
+                seen_password = Some(password.to_string());
+                Ok(())
+            },
+            &mut verify,
+        );
+        assert_eq!(exit, 0);
+        assert_eq!(seen_password.as_deref(), Some("login-pw"));
+        let state = read_cookie_source_state(&paths.cache_dir).unwrap();
+        assert_eq!(state.status, CookieSourceStateKind::Ok);
+        assert!(state.hint.is_none());
+        assert!(state.last_error.is_none());
+    }
+
+    #[test]
+    fn exported_cookie_row_accepts_legacy_and_canonical_same_site_values() {
+        let mut cookie = sample_cookie();
+        for (text, expected) in [
+            ("none", 0),
+            ("no_restriction", 0),
+            ("No_Restriction", 0),
+            ("Lax", 1),
+            ("STRICT", 2),
+            ("unspecified", -1),
+        ] {
+            cookie.same_site = Some(text.to_string());
+            assert_eq!(exported_cookie_row(&cookie, 0).samesite, expected, "{text}");
+        }
+        cookie.same_site = None;
+        assert_eq!(exported_cookie_row(&cookie, 0).samesite, -1);
+    }
+
+    fn source_node_with_peer(enabled: bool, send_cookie: bool) -> abx_core::config::NodeConfig {
+        abx_core::config::NodeConfig {
+            cookie_sync: CookieSyncMode::Source,
+            peers: vec![abx_core::config::NodePeer {
+                name: "win11".into(),
+                hub: "u-win11".into(),
+                node_id: "hub".into(),
+                node_uid: "u-win11".into(),
+                enabled,
+                send_cookie,
+                allow_chrome: false,
+            }],
+            ..abx_core::config::NodeConfig::default()
+        }
+    }
+
+    fn source_state(status: CookieSourceStateKind) -> CookieSourceState {
+        CookieSourceState {
+            status,
+            updated_at: 1,
+            last_success_at: None,
+            last_error: None,
+            hint: None,
+        }
+    }
+
+    #[test]
+    fn cookie_source_setup_needed_only_for_first_enabled_send_target() {
+        let enabled = source_node_with_peer(true, true);
+        assert!(cookie_source_needs_setup(&enabled, None));
+        assert!(cookie_source_needs_setup(
+            &enabled,
+            Some(&source_state(CookieSourceStateKind::NeedsAuthorization))
+        ));
+        assert!(!cookie_source_needs_setup(
+            &enabled,
+            Some(&source_state(CookieSourceStateKind::Ok))
+        ));
+        assert!(!cookie_source_needs_setup(
+            &enabled,
+            Some(&source_state(CookieSourceStateKind::Error))
+        ));
+
+        let send_off = source_node_with_peer(true, false);
+        assert!(!cookie_source_needs_setup(&send_off, None));
+        let disabled = source_node_with_peer(false, true);
+        assert!(!cookie_source_needs_setup(&disabled, None));
+
+        let sink = abx_core::config::NodeConfig {
+            cookie_sync: CookieSyncMode::Sink,
+            ..source_node_with_peer(true, true)
+        };
+        assert!(!cookie_source_needs_setup(&sink, None));
     }
 
     #[test]

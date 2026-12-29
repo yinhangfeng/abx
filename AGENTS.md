@@ -4,7 +4,7 @@
 
 ## 项目一句话
 
-`abx`（Rust，MIT）是 agent-browser + agentcookie 的组合工具：主命令 `abx`（初始化 / sync / watch / inject / relay / remote / agentcookie 包装 / skill 安装 / doctor / status）；wrapper 命令 `abw`（包装 agent-browser，默认注入同步后的 cookie state，可关闭，支持 `--remote` 连接 Mac 上的 Chrome）。
+`abx`（Rust，MIT）是 agent-browser 与内置 Chrome Cookie 读取器的组合工具：主命令 `abx`（初始化 / hub/node / connect / sync / watch / inject / cookie pull / cookie setup-keychain / skill 展示 / doctor / status / uninstall）；wrapper 命令 `abw`（包装 agent-browser，显式 `--state node:` / `--profile node:` 复用远端登录态，支持 `--cdp node://` 远程 Chrome 与 `--session-scope`）。
 
 ## 常用命令
 
@@ -43,10 +43,10 @@ docs/adr/             架构决策记录
 - **Lint**：`clippy::all` + `clippy::pedantic`（workspace lints）；`unwrap_used` / `expect_used` / `dbg_macro` / `todo` / `unimplemented` 为 deny。
   - 测试代码里 `unwrap` / `expect` / `panic!` 允许（`clippy.toml` 已配 `allow-*-in-tests`）。
   - 确实需要压制时用 `#[expect(clippy::..., reason = "...")]`，不要用 `#[allow]`。
-- **错误处理**：库 crate（`abx-core`）用 `thiserror` 定义具名错误；二进制 crate 用 `anyhow` 汇总并在顶层转成人类可读信息 + 退出码。
+- **错误处理**：领域/模块级具名错误用 `thiserror`（如 `abx-core` 与 `abx` 内的 `chrome_cookie::KeychainError`）；二进制顶层用 `anyhow` 汇总并转成人类可读信息 + 退出码。
 - **注释与文档**：对外文案/文档/提交信息中文；代码注释只在关键逻辑或易误读处添加。公共项写 `///` 文档注释。
 - **测试**：纯逻辑单测在 `src/**` 的 `#[cfg(test)] mod tests`；CLI 行为测试在 `crates/abx/tests/*.rs`（用 `assert_cmd` 或 `std::process::Command` + `env!("CARGO_BIN_EXE_*")`）；JSON 输出可用 `insta` 快照。涉及真实时间的逻辑要能注入 `now`。
-- **安全**：state / 注册表文件 `0600`、目录 `0700`；sidecar 只读打开；日志不得输出 cookie 值；下载二进制必须校验 sha256（macOS 另验签名）。
+- **安全**：state / 注册表文件 `0600`、目录 `0700`；sidecar/Chrome Cookies 只读打开；日志不得输出 cookie 值或钥匙串密码；不再下载外部 agentcookie 二进制。
 - **设计边界**：`abx-core` 保持纯函数、无副作用；进程、网络、文件系统、`systemctl`/`launchctl` 调用都放 `crates/abx`。
 - **确定性**：watcher 轮询、超时、时钟通过参数/依赖注入，便于测试。
 
@@ -59,6 +59,6 @@ docs/adr/             架构决策记录
 
 ## 禁止事项
 
-- 不 fork、不内嵌修改 agent-browser / agentcookie 源码（只调用它们的二进制）。
+- 不 fork、不内嵌修改 agent-browser 源码（只调用其二进制）；Chrome Cookie 读取为 abx 原生实现，不重新引入外部 agentcookie 依赖。
 - 不发送遥测、不把 cookie 值写入日志或遥测。
 - 不使用 `unsafe`；不引入未列入 `deny.toml` 白名单的许可证依赖；不添加 wildcard 版本依赖。

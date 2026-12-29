@@ -1,7 +1,7 @@
-//! `abx` 主命令：初始化、同步、watch、节点网络、agentcookie 包装、abx skill 展示与诊断。
+//! `abx` 主命令：初始化、同步、watch、节点网络、Chrome Cookie 钥匙串授权、abx skill 展示与诊断。
 //!
 //! 已实现全部子命令：`init`、`uninstall`、`sync`、`hub`、`node`、`connect`、`inject`、`watch`、
-//! `agentcookie`、`skill`、`doctor`、`status`。
+//! `cookie`、`skill`、`doctor`、`status`（隐藏的 `agentcookie` 仅保留弃用的 setup 别名）。
 
 #![allow(clippy::similar_names)]
 
@@ -20,7 +20,7 @@ use abx_core::parse_host_port;
 use anyhow::Error;
 use clap::{CommandFactory, Parser, Subcommand};
 
-/// abx — sync Chrome logins to remote agent browsers (agentcookie + agent-browser kit).
+/// abx — sync Chrome logins to remote agent browsers (native Chrome cookie reader + agent-browser kit).
 #[derive(Debug, Parser)]
 #[command(
     name = "abx",
@@ -185,6 +185,11 @@ enum CookieAction {
         #[arg(long)]
         json: bool,
     },
+    /// 一次性完成 macOS 钥匙串授权并验证 Chrome Cookie 导出。
+    #[command(
+        long_about = "一次性完成 macOS 钥匙串授权并验证 Chrome Cookie 导出：\n\n  1. 为 Chrome Safe Storage 设置 apple-tool partition（会提示输入一次登录密码）\n  2. 验证本机 Chrome Cookie 能通过内置读取器成功导出\n  3. 写入恢复状态，解除后台 source 导出暂停\n\n请在 macOS 交互终端中运行；登录密码仅用于本次授权，不会保存。"
+    )]
+    SetupKeychain,
 }
 
 /// abx 子命令。
@@ -325,10 +330,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// 透传到托管的 agentcookie 二进制。
-    #[command(disable_help_flag = true, disable_version_flag = true)]
+    /// （已弃用）仅兼容旧 `abx agentcookie setup` 调用，请使用 `abx cookie setup-keychain`。
+    #[command(hide = true, disable_help_flag = true, disable_version_flag = true)]
     Agentcookie {
-        /// 原样传给 agentcookie 的参数。
+        /// 仅接受 setup / wizard set-keychain-access（及 --help）。
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -362,7 +367,21 @@ enum SkillCommand {
     },
 }
 
+fn warn_deprecated_agentcookie_env() {
+    let present: Vec<&str> = ["ABX_AGENTCOOKIE", "ABX_AGENTCOOKIE_MIRROR", "ABX_AGENTCOOKIE_ASSET"]
+        .into_iter()
+        .filter(|key| std::env::var_os(key).is_some())
+        .collect();
+    if !present.is_empty() {
+        eprintln!(
+            "警告: 检测到已废弃环境变量 {}；abx 已内置 Chrome Cookie 读取器并将忽略这些变量，可从环境配置中移除。",
+            present.join(", ")
+        );
+    }
+}
+
 fn main() -> ExitCode {
+    warn_deprecated_agentcookie_env();
     let cli = Cli::parse();
     let Some(command) = cli.command else {
         // 无子命令时打印帮助，退出码 2 与 clap 的参数用法错误一致。
@@ -389,6 +408,7 @@ fn main() -> ExitCode {
             CookieAction::Pull { node, hub, no_sync, json } => {
                 cmd_cookie_pull(&node, hub.as_deref(), no_sync, json)
             }
+            CookieAction::SetupKeychain => cmd_cookie_setup_keychain(),
         },
         Command::Init { r#as, dry_run, node_id, description, listen, advertise, cookie_sync } => {
             cmd_init(InitCli {
@@ -800,20 +820,19 @@ fn ensure_source_keychain_for_send_targets(
         return Ok(());
     }
     let state = abx::cookie_sync::read_cookie_source_state(&loaded.paths.cache_dir);
-    if !abx::agentcookie::cookie_source_needs_setup(node_after, state.as_ref()) {
+    if !abx::cookie_sync::cookie_source_needs_setup(node_after, state.as_ref()) {
         return Ok(());
     }
     if !std::io::stdin().is_terminal() {
         eprintln!(
-            "{action}: 首次开启 Cookie 推送需要在 macOS 交互终端完成一次钥匙串授权；当前不是交互终端，未修改 peer 配置。\n请先在 Mac 终端运行 `abx agentcookie setup`，完成后重新执行本命令。"
+            "{action}: 首次开启 Cookie 推送需要在 macOS 交互终端完成一次钥匙串授权；当前不是交互终端，未修改 peer 配置。\n请先在 Mac 终端运行 `abx cookie setup-keychain`，完成后重新执行本命令。"
         );
         return Err(ExitCode::from(2));
     }
     println!(
         "{action}: 首次开启 Cookie 推送，需要先完成一次 macOS 钥匙串授权（登录密码仅用于本次授权，不会保存）。"
     );
-    let get_env = |key: &str| std::env::var(key).ok();
-    let code = abx::agentcookie::setup_keychain_exit_code(&loaded.paths, &get_env);
+    let code = abx::cookie_sync::setup_keychain_exit_code(&loaded.paths);
     if code != 0 {
         eprintln!("{action}: 钥匙串授权未完成，未修改 peer 配置。");
         return Err(ExitCode::from(code));
@@ -2150,38 +2169,54 @@ fn cmd_uninstall(dry_run: bool) -> ExitCode {
     }
 }
 
-fn cmd_agentcookie(args: &[String]) -> ExitCode {
-    let is_setup_alias = args.len() == 2 && args[0] == "wizard" && args[1] == "set-keychain-access";
-    if args.first().is_some_and(|arg| arg == "setup")
-        && args.iter().skip(1).any(|arg| arg == "-h" || arg == "--help")
-    {
-        println!(
-            "abx agentcookie setup\n\
+fn print_cookie_setup_help() {
+    println!(
+        "abx cookie setup-keychain\n\
 \n\
 一次性完成 macOS 钥匙串授权并验证 Chrome Cookie 导出：\n\
-  1. 执行 `agentcookie wizard set-keychain-access`（会在终端提示输入一次登录密码）\n\
-  2. 验证 `agentcookie export` 能成功读取\n\
+  1. 为 Chrome Safe Storage 设置 apple-tool partition（会在终端提示输入一次登录密码）\n\
+  2. 验证本机 Chrome Cookie 能通过内置读取器成功导出\n\
   3. 写入恢复状态，解除后台 source 导出暂停\n\
 \n\
-请在 macOS 交互终端中运行；不要把登录密码写入脚本或聊天。"
-        );
-        return ExitCode::SUCCESS;
-    }
-    let is_setup = is_setup_alias || (args.len() == 1 && args[0] == "setup");
-    if args.first().is_some_and(|arg| arg == "setup") && !is_setup {
-        eprintln!("abx agentcookie setup: 不接受额外参数（仅用于一次性钥匙串授权）");
-        return ExitCode::from(2);
-    }
+请在 macOS 交互终端中运行；不要把登录密码写入脚本或聊天。\n\
+（`abx agentcookie setup` 为兼容别名，已弃用，请改用 `abx cookie setup-keychain`。）"
+    );
+}
+
+fn cmd_cookie_setup_keychain() -> ExitCode {
     let loaded = match abx::config::load() {
         Ok(loaded) => loaded,
         Err(err) => return report_error(false, &err),
     };
-    let get_env = |key: &str| std::env::var(key).ok();
-    if is_setup {
-        return ExitCode::from(abx::agentcookie::setup_keychain_exit_code(&loaded.paths, &get_env));
+    ExitCode::from(abx::cookie_sync::setup_keychain_exit_code(&loaded.paths))
+}
+
+fn cmd_agentcookie(args: &[String]) -> ExitCode {
+    let is_setup_alias = args.len() == 2 && args[0] == "wizard" && args[1] == "set-keychain-access";
+    let asks_help = args.iter().any(|arg| arg == "-h" || arg == "--help");
+    if asks_help && (args.first().is_some_and(|arg| arg == "setup" || arg == "wizard")) {
+        print_cookie_setup_help();
+        return ExitCode::SUCCESS;
     }
-    let code = abx::agentcookie::proxy_args_exit_code(&loaded.paths, args, &get_env);
-    ExitCode::from(code)
+    let is_setup = is_setup_alias || (args.len() == 1 && args[0] == "setup");
+    if args.first().is_some_and(|arg| arg == "setup") && !is_setup {
+        eprintln!(
+            "abx agentcookie setup 已弃用且不接受额外参数；请运行 `abx cookie setup-keychain`"
+        );
+        return ExitCode::from(2);
+    }
+    if !is_setup {
+        eprintln!(
+            "abx agentcookie 已移除：abx 已内置 Chrome Cookie 读取器；钥匙串授权请运行 `abx cookie setup-keychain`"
+        );
+        return ExitCode::from(2);
+    }
+    eprintln!("提示: `abx agentcookie setup` 已弃用，请改用 `abx cookie setup-keychain`。");
+    let loaded = match abx::config::load() {
+        Ok(loaded) => loaded,
+        Err(err) => return report_error(false, &err),
+    };
+    ExitCode::from(abx::cookie_sync::setup_keychain_exit_code(&loaded.paths))
 }
 
 fn cmd_skill(command: SkillCommand) -> ExitCode {

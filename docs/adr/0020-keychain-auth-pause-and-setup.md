@@ -1,8 +1,10 @@
 # 0020：macOS 钥匙串未授权时暂停后台 cookie 导出并提供一次性授权
 
-- 状态：已接受
+> 注：外部 `agentcookie` 二进制已由 [ADR 0029](0029-native-chrome-cookie-reader.md) 的内置 `chrome_cookie` 读取器取代。本文中调用 `agentcookie export` / `agentcookie wizard set-keychain-access` 的实现细节已过时；状态机、暂停恢复与首次开启触发流程仍有效，授权命令现为 `abx cookie setup-keychain`（`abx agentcookie setup` / `wizard set-keychain-access` 仅保留弃用兼容别名）。
+
+- 状态：已接受（外部读取器实现部分由 0029 取代）
 - 日期：2026-12-22
-- 相关：`docs/adr/0016-native-cookie-sync.md`、`crates/abx/src/{cookie_sync.rs,agentcookie.rs,status.rs,doctor.rs,bin/abx.rs}`
+- 相关：`docs/adr/0016-native-cookie-sync.md`、`docs/adr/0029-native-chrome-cookie-reader.md`、`crates/abx/src/{cookie_sync.rs,chrome_cookie/,status.rs,doctor.rs,bin/abx.rs}`
 
 ## 背景
 

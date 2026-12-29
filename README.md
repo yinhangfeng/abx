@@ -1,6 +1,6 @@
 # abx
 
-Agent Browser eXtension Kit：把一台机器上的 Chrome 登录态由 [agentcookie](https://github.com/mvanhorn/agentcookie) 在本机导出，经 abx 节点网络加密同步到其他机器，供 [agent-browser](https://github.com/vercel-labs/agent-browser) 复用；同时提供远程 Chrome、session 隔离与 skill 安装。
+Agent Browser eXtension Kit：把一台机器上的 Chrome 登录态由 abx 内置的 Chrome Cookie 读取器在本机导出，经 abx 节点网络加密同步到其他机器，供 [agent-browser](https://github.com/vercel-labs/agent-browser) 复用；同时提供远程 Chrome、session 隔离与 skill 安装。
 
 > 当前发布：**v0.2.0-alpha.26**（预发布，接口仍可能调整）。v0.2 已实现 hub/node 节点网络、Cookie 同步、远程 Chrome、节点说明与 `abw --cdp node://`；`just check` 全链路通过。
 >
@@ -10,7 +10,7 @@ Agent Browser eXtension Kit：把一台机器上的 Chrome 登录态由 [agentco
 
 | 命令 | 作用 |
 | --- | --- |
-| `abx` | 初始化、hub/node、connect、sync/watch/inject、cookie pull、agentcookie、skill、doctor/status、uninstall |
+| `abx` | 初始化、hub/node、connect、sync/watch/inject、cookie pull、cookie setup-keychain、skill、doctor/status、uninstall |
 | `abw` | agent-browser wrapper：`--state node:` / `--profile node:` / `--cdp node://` / `--session-scope`，其余参数原样透传 |
 
 `abw` 省略节点选择器时**不会**自动注入任何远端 Cookie；同机 Chrome 登录态使用 agent-browser 原生 `--profile <name|path>`，或 `--cdp <port|url>` / `--auto-connect` 连接已有 Chrome。
@@ -37,7 +37,7 @@ Cargo：
 cargo install abx --version 0.2.0-alpha.26 --locked
 ```
 
-需要 Rust 1.89+（edition 2024）与 C 编译器（构建 bundled rusqlite）。`agentcookie` 仅 Cookie source 节点需要，`abx init` 会自动下载并校验；sink 节点不下载、不运行 agentcookie。
+需要 Rust 1.89+（edition 2024）与 C 编译器（构建 bundled rusqlite）。Chrome Cookie source 仅支持 macOS（及本机 Google Chrome）；abx 已内置读取与解密实现，不再下载或调用外部 `agentcookie` 二进制。
 
 从源码构建：`cargo build --release --workspace`，产物为 `target/release/abx` 与 `target/release/abw`。
 
@@ -70,7 +70,7 @@ abx init --as node --description "Mac 工作机：Figma / Slack / GitHub"
 abx node hub add 10.66.0.5
 abx node peer list                       # 查看自动创建的 hub peer
 abx node peer set <hub-name> --send-cookie on
-# 首次开启会触发一次钥匙串授权；也可先运行 abx agentcookie setup
+# 首次开启会触发一次钥匙串授权；也可先运行 abx cookie setup-keychain
 ```
 
 说明可随时用 `abx node describe "..."` 修改、`abx node describe` 查看、`abx node describe --clear` 清空；保存后会自动重启本机 `abx-node` / `abx-hub` 以广播新说明。省略 `--description` 时保留原值。
@@ -119,7 +119,7 @@ abw --cdp node://<node-id> open https://example.com
 ## 它怎么工作
 
 ```text
-Chrome(source) → agentcookie export → abx node ──加密节点隧道──▶ sink :9998
+Chrome(source) → abx 内置 Chrome Cookie 读取器 → abx node ──加密节点隧道──▶ sink :9998
                                                               │
                                                               ▼
                                       ~/.agentcookie/sources/<uid>/cookies-plain.db
@@ -130,7 +130,7 @@ Chrome(source) → agentcookie export → abx node ──加密节点隧道─�
                                                     abw --state / --profile
 ```
 
-1. source 节点的 `abx node` 监听 Chrome Cookies 变化，调用本机 `agentcookie export` 导出快照。
+1. source 节点的 `abx node` 监听 Chrome Cookies 变化，用 abx 内置读取器解密并导出快照（无需外部二进制）。
 2. 快照用节点网络 token 做应用层加密与 HMAC 认证，经节点隧道推送到 sink 的 `abx`（`127.0.0.1:9998`）。
 3. sink 按 source 稳定 uid 保存 sidecar；`abx sync` 生成 storageState，`abx watch` 给活跃 session 增量注入。
 4. `abw` 消费 state/profile；`abw --cdp node://` 则通过同一节点网络连接远端 Chrome。
@@ -218,7 +218,7 @@ Chrome 144+ 不再暴露 `/json/version`，而是在用户数据目录写入 `De
 
 ## 诊断
 
-- `abx doctor [--json]`：检查配置、agent-browser、agentcookie（仅 source）、sidecar/state、服务、节点与 skill；升级后或链路异常时先跑它。
+- `abx doctor [--json]`：检查配置、agent-browser、内置 Chrome Cookie 读取环境（仅 source，检查项 `chrome-cookies`）、sidecar/state、服务、节点与 skill；升级后或链路异常时先跑它。
 - `abx status [--json]`：汇总快照时间与数量、可用 source、默认 source、managed session、最后注入时间、node（含 `node.description`）与 skill 状态。
 - `abx skill show [--json]`：只读输出内置的 abx 自身 skill，不落盘、不安装。
 
@@ -243,8 +243,7 @@ abx sync [--source <source-id>] [--force] [--json]
 abx watch [--source <source-id>] [--interval <ms>] [--dry-run] [--json]
 abx inject --session <name> | --cdp <url> | --all-managed [--source <source-id>] [--no-sync] [--dry-run] [--json]
 abx cookie pull --node <uid|显示名> [--hub <HUB>] [--no-sync] [--json]
-abx agentcookie <args...>
-abx agentcookie setup
+abx cookie setup-keychain
 abx skill show [--json]
 abx doctor [--json]
 abx status [--json]
@@ -311,7 +310,6 @@ chrome_access = "all"   # all | allowlist
 | `ABX_CONFIG` | 配置文件路径 |
 | `ABX_STATE_PATH` / `ABX_SIDECAR_DB` | state / sidecar 路径覆盖 |
 | `ABX_AGENT_BROWSER` | agent-browser 可执行文件路径 |
-| `ABX_AGENTCOOKIE` / `ABX_AGENTCOOKIE_MIRROR` / `ABX_AGENTCOOKIE_ASSET` | 指定已有 agentcookie、镜像或 asset |
 | `ABX_REMOTE_PORT` | 默认远程调试端口 |
 | `ABX_CHROME_USER_DATA_DIR` | 自定义 Chrome 用户数据目录（读取 `DevToolsActivePort`） |
 | `ABX_COOKIE_MAX_AGE_SECS` | `abw` 自动补拉的快照 TTL，默认 120 秒，0 表示每次都补拉 |
@@ -337,9 +335,10 @@ chrome_access = "all"   # all | allowlist
 
 - **升级后先跑 `abx doctor`**：核对 PATH 中实际命中的 `abw` 及版本。alpha.25 及更早版本不会删除旧的 `~/.local/bin/abw`；用 `which -a abw` 检查所有入口，删掉旧副本或调整 PATH，不要直接覆盖来源不明的程序。
 - **`service` warn**：容器/WSL 可能没有 systemd user bus；按提示手工执行 `systemctl --user daemon-reload` 和 `enable --now`。unit 内 PATH 是通用默认值，agent-browser 装在 nvm 等目录时需改 `Environment=PATH=...` 或设置 `ABX_AGENT_BROWSER`。
-- **`abx agentcookie` 退出 127**：source 节点运行 `abx init` 下载托管二进制，或设置 `ABX_AGENTCOOKIE`。sink 不需要 agentcookie。
-- **agentcookie 下载失败**：设置 `ABX_AGENTCOOKIE_MIRROR` / `ABX_AGENTCOOKIE_ASSET`，或手动放到 `~/.local/share/abx/bin/agentcookie-v1.11.0`。
-- **macOS 反复弹钥匙串授权**：先关闭残留弹窗，在交互终端运行 `abx agentcookie setup`，或重新执行 `abx node peer set <peer> --send-cookie on` 触发授权向导；成功后状态写回 `ok`，无需重启服务。
+- **`abx cookie setup-keychain` 仅支持 macOS**：Chrome Cookie source 只能在装有 Google Chrome 的 macOS 机器上工作；Linux/hub sink 节点不需要读取本机 Chrome Cookie。
+- **`chrome-cookies` / `cookie-source` warn**：确认 source 是 macOS、已安装 Google Chrome 且存在默认 profile 的 Cookies 数据库；若 `cookieSourceState.status` 为 `needs_authorization`，在交互终端运行 `abx cookie setup-keychain`，成功后状态写回 `ok`，无需重启服务。
+- **`abx agentcookie` 已移除**：`abx` 已内置 Chrome Cookie 读取器；旧 `abx agentcookie setup` / `wizard set-keychain-access` 仅保留为弃用兼容别名，会提示改用 `abx cookie setup-keychain`；旧的 `ABX_AGENTCOOKIE*` 环境变量会被忽略并打印弃用告警。
+- **内置读取器已知限制**：只读取 Chrome 默认 profile 的 `Default/Cookies`（`immutable=1` 只读打开，不读未 checkpoint 的 WAL）；单条 Cookie 解密失败会跳过并告警，不影响其余条目；授权通过 `/usr/bin/security` CLI 传递密码，进程列表短暂可见，请只在可信本机运行。
 - **登录态没同步**：确认 source 的 `abx-node` 在跑、`abx node peer list` 中 `enabled=on` 且 `send_cookie=on`、hub token 已配置；确认 sink 的 `cookie_sync="sink"` 且 `abx-watch` active。
 - **确认快照与补推**：用 `abx status` / `abw cookie-sources` 查看快照时间，用 `abx cookie pull --node <uid>` 让 source 补推。
 - **`abw --cdp node://...` 连不上**：先 `abw nodes --all` 看在线/允许/Chrome 监听/原因；确认节点已审批、目标 Chrome 已开启远程调试。Chrome 144+ 可能需要在目标机器点「允许」。多 hub 时用 `--cdp node://<hub>/<id>` 指定路由。
@@ -356,7 +355,7 @@ just test         # cargo nextest run --workspace --all-features
 just lint
 ```
 
-当前测试 358 个（`abx-core` 81、`abx` lib 184、`abx` bin 2、CLI 集成 89、uid 边界 2）。npm 打包演练（无需登录，仅 dry-run）：
+当前测试 382 个（`abx-core` 81、`abx` lib 204、`abx` bin 2、CLI 集成 93、uid 边界 2）。npm 打包演练（无需登录，仅 dry-run）：
 
 ```bash
 cd npm/abx-cli && npm pack --dry-run

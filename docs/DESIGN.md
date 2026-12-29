@@ -17,7 +17,7 @@ crates/abx-core/   纯逻辑（无 IO / 无网络 / 无进程）
 crates/abx/        可执行 crate（IO / 进程 / 网络 / 服务）
   config.rs        LoadedConfig 合并加载、load_lenient
   sync.rs          sidecar（SQLite 只读）→ storageState 原子写入
-  cookie_sync.rs   abx 原生 cookie 同步：agentcookie export、加密信封、sink 服务、多 source sidecar/默认 source
+  cookie_sync.rs   abx 原生 cookie 同步：内置 Chrome Cookie 读取器导出、加密信封、sink 服务、多 source sidecar/默认 source
   cookie_watch.rs  source 事件 watcher（notify + debounce + 30s baseline + 每目标退避 + 补拉强制推送）
   cookie_pull.rs   sink 主动补拉：hub 能力探测、CookieRefresh 控制面、meta.generatedAt
   agent_browser.rs agent-browser 路径解析与 JSON 输出解析
@@ -26,8 +26,8 @@ crates/abx/        可执行 crate（IO / 进程 / 网络 / 服务）
   registry.rs      注册表文件读写（损坏自动备份重建）
   watch.rs         sidecar mtime 轮询 + 增量注入 + watch-state.json
   system.rs        System trait（文件/命令/uid/mtime）与 RealSystem
-  templates.rs     config.toml / blocklist.yaml / watch plist 与 systemd 单元模板（含历史托管项清理用的常量）
-  agentcookie.rs   托管 agentcookie 下载（curl + sha256 + codesign）与代理执行
+  templates.rs     config.toml / watch plist 与 systemd 单元模板（含历史托管项清理用的常量）
+  chrome_cookie/   原生 macOS Chrome Cookie 读取与钥匙串授权（db / crypto / dbsc / keychain）
   skill.rs         abx 自身 skill 展示（show）与 abw 改版 agent-browser skill 生成/安装/备份/卸载恢复
   init.rs          abx init（hub/node + 自动 cookie source/sink）与 uninstall 编排
   tunnel/          节点网络（hub/node/connect/enroll/中继）
@@ -49,8 +49,6 @@ crates/abx/        可执行 crate（IO / 进程 / 网络 / 服务）
 | `~/.agentcookie/sources/<source_id>/cookies-plain.db` | sink 上每个 source 的 sidecar（只读打开） | 0600（目录 0700） |
 | `~/.agentcookie/sources/default` | sink 默认 source id（首个成功推送的 source，原子写入不再改变） | 0600 |
 | `~/.agentcookie/cookies-plain.db`（`ABX_SIDECAR_DB`） | 旧版单 sidecar（仅当 sink 尚无默认 source 时作为默认 source 回退；`ABX_SIDECAR_DB` 可覆盖默认 source 的 sidecar 路径） | — |
-| `~/.local/share/abx/bin/agentcookie-v1.11.0` | 托管 agentcookie 二进制 | 0700 |
-| `~/.config/agentcookie/blocklist.yaml` | source 本机 agentcookie 导出的过滤配置 | — |
 | `~/.cache/abx/states/<source_id>.json` | 显式节点选择器（`--state node:<uid>`、`--profile node:<uid>`）与非默认 source 的 storageState | 0600，目录 0700 |
 | `~/.local/share/abx/profiles/node/<source_id>`（`ABX_DATA_DIR`） | `abw --profile node:<uid>` 的托管持久 Chrome profile | 0700，拒绝符号链接/非目录 |
 | `~/.config/systemd/user/{abx-watch,abx-hub,abx-node}.service` | Linux 常驻服务 | 0644 |
@@ -64,7 +62,7 @@ crates/abx/        可执行 crate（IO / 进程 / 网络 / 服务）
 
 Playwright `storageState` 兼容 JSON：`{ "cookies": [...], "origins": [] }`。sidecar 读取用 `rusqlite`（bundled）只读打开，`expires_utc` / `last_access_utc` 以文本读出后用 `i128` 换算 Chrome epoch（1601-01-01）。过期、sealed、超 `cookie.max`、被域过滤规则排除的条目会被过滤并在 `SyncOutcome.stats` 统计；`state mtime >= sidecar mtime` 时跳过重建（`--force` 强制）。写入走同目录临时文件 + `fsync` + rename（0600、目录 0700）。
 
-`abw` 不再读取本机 Chrome 生成 storageState，也不再创建 `~/.cache/abx/states/@local.json`；同机 Chrome 登录态由 agent-browser 原生 `--profile`（复制 profile 为临时只读快照，支持独立 session）或 `--cdp`/`--auto-connect` 处理。source 节点的 `agentcookie export` 只服务于后台跨节点推送（`ExportedCookie → exported_cookie_row → write_source_sidecar` 写 sidecar）；sink 的 `abx sync` 从 sidecar 读取行并走 `build_state → build_and_write_state`，保留 host-only/domain、Secure、HttpOnly、SameSite、过期时间。`--state node:<uid>` 刷新后替换为原生 `--state <cache>/states/<uid>.json`；`--profile node:<uid>` 以该 state 在启动前静默执行 `agent-browser --profile <dir> ... state load <state.json>` bootstrap（保留命令前后出现的全局 launch flags，stdout 不污染用户输出），运行中由 watcher 通过 CDP 按键合并更新，远端同名 Cookie 覆盖本地、本地独有 Cookie 与非 Cookie 数据保留。state 刷新失败默认告警并继续启动（state 模式剥离 `--state`，profile 模式跳过 bootstrap），`--strict-cookie-sync` 退出 1；错误/日志不包含 Cookie 值。state 作为缓存保留在 `~/.cache/abx`（供运行中的 session/watcher 使用，不随浏览器退出删除；`abx uninstall` 保留数据与缓存），下一次 sync 覆盖；托管 profile 持久化保存在 data 目录，`abx uninstall` 同样不删除。
+`abw` 不再读取本机 Chrome 生成 storageState，也不再创建 `~/.cache/abx/states/@local.json`；同机 Chrome 登录态由 agent-browser 原生 `--profile`（复制 profile 为临时只读快照，支持独立 session）或 `--cdp`/`--auto-connect` 处理。source 节点的内置 Chrome Cookie 读取器导出只服务于后台跨节点推送（`ExportedCookie → exported_cookie_row → write_source_sidecar` 写 sidecar）；sink 的 `abx sync` 从 sidecar 读取行并走 `build_state → build_and_write_state`，保留 host-only/domain、Secure、HttpOnly、SameSite、过期时间。`--state node:<uid>` 刷新后替换为原生 `--state <cache>/states/<uid>.json`；`--profile node:<uid>` 以该 state 在启动前静默执行 `agent-browser --profile <dir> ... state load <state.json>` bootstrap（保留命令前后出现的全局 launch flags，stdout 不污染用户输出），运行中由 watcher 通过 CDP 按键合并更新，远端同名 Cookie 覆盖本地、本地独有 Cookie 与非 Cookie 数据保留。state 刷新失败默认告警并继续启动（state 模式剥离 `--state`，profile 模式跳过 bootstrap），`--strict-cookie-sync` 退出 1；错误/日志不包含 Cookie 值。state 作为缓存保留在 `~/.cache/abx`（供运行中的 session/watcher 使用，不随浏览器退出删除；`abx uninstall` 保留数据与缓存），下一次 sync 覆盖；托管 profile 持久化保存在 data 目录，`abx uninstall` 同样不删除。
 
 ### 3.2 注册表（`sessions.json`）
 
@@ -91,22 +89,30 @@ TOML，未知字段忽略；优先级 CLI > 环境变量 > 配置文件 > 默认
 
 - 支持 `--json` 的命令统一 envelope：成功 `{"ok":true,"data":...}`；失败 `{"ok":false,"error":"..."}` 且退出码 1（参数用法错误退出码 2）。
 - `doctor --json` 的 `ok` 表示不存在 `fail` 检查项，存在时退出码 1。
-- `abx agentcookie` 透传参数与退出码（信号 128+n），找不到二进制退出 127；`abx agentcookie setup`（及等价的 `abx agentcookie wizard set-keychain-access`）被拦截为一次性钥匙串授权包装：交互执行 `agentcookie wizard set-keychain-access`（不传 `--any-app`）→ 验证 `export` 成功 → 写回 `cookie-source-state.json` 为 `ok`；失败保留暂停状态并返回非零退出码。
+- `abx cookie setup-keychain` 完成一次性 macOS 钥匙串授权：提示输入登录密码 → 解锁 login keychain 并通过 `/usr/bin/security` 设置 Chrome Safe Storage partition（先合并重复条目并校验）→ 验证内置读取器导出成功 → 写回 `cookie-source-state.json` 为 `ok`；分区授权失败会写回 `needs_authorization`（非授权类错误写 `error`），验证失败保持导出逻辑记录的状态，均返回非零退出码。旧 `abx agentcookie setup` / `abx agentcookie wizard set-keychain-access` 仅保留为弃用兼容别名并打印迁移提示（`--help` 输出新帮助）；其它 `abx agentcookie ...` 参数直接退出 2。
 - `abw` 继承 agent-browser 的 stdio 与退出码，agent-browser 缺失退出 127。
 
 ### 3.6 生成文件与卸载
 
-abx 生成的文件带 `# managed by abx`（plist 用 `<!-- managed by abx -->`）。`abx uninstall` 只删除带标记的文件并停用对应服务；非托管文件/用户自有配置保留并提示；skill 有 `SKILL.md.bak.*` 备份时恢复最新一份，否则删除；数据目录（含托管 agentcookie 二进制）保留。
+abx 生成的文件带 `# managed by abx`（plist 用 `<!-- managed by abx -->`）。`abx uninstall` 只删除带标记的文件并停用对应服务；非托管文件/用户自有配置保留并提示；skill 有 `SKILL.md.bak.*` 备份时恢复最新一份，否则删除；数据目录保留（旧版托管文件不主动删除）。
 
-### 3.7 agentcookie 托管下载
+### 3.7 内置 Chrome Cookie 读取与钥匙串授权
 
-默认版本 `v1.11.0`，URL 基址 `https://github.com/mvanhorn/agentcookie/releases/download/<tag>/<asset>`，官方 asset 为压缩包 `agentcookie_1.11.0_{linux_amd64|linux_arm64|darwin_universal}.tar.gz`，校验 `checksums.txt`（支持 `hash  file`、`hash *file`、BSD 格式）。用系统 `curl` 下载（不引入 HTTPS 客户端依赖）；目标已存在则跳过；写临时文件→校验压缩包 sha256→用系统 `tar -xzf` 解压并取 `agentcookie` 二进制→chmod 0700→可选 codesign→rename；失败清理临时文件与解压目录。覆盖项：`ABX_AGENTCOOKIE`（已有二进制路径）、`ABX_AGENTCOOKIE_MIRROR`（镜像目录，拼 `<mirror>/<asset>`）、`ABX_AGENTCOOKIE_ASSET`（覆盖 asset 文件名）。
+`crates/abx/src/chrome_cookie/` 自带完整读取链路，不再下载或调用外部 `agentcookie` 二进制：
+
+- `db.rs`：只读 SQLite 打开 `~/Library/Application Support/Google/Chrome/Default/Cookies`（URI `mode=ro&immutable=1`），读取 cookies 行。
+- `crypto.rs`：Chrome v10 解密：`PBKDF2-HMAC-SHA1(登录钥匙串密码, "saltysalt", 1003, 16)` 派生 AES-128 密钥，AES-128-CBC、IV 16 空格、PKCS#7；支持 Chrome 127+ 的 `SHA-256(host_key)` 32 字节前缀校验剥离；非 UTF-8 值 lossy 处理；空 `encrypted_value` 回退明文 `value`；未来 `v20` 等格式显式报错。
+- `dbsc.rs`：过滤 Google/YouTube 账号 session cookie（与旧 agentcookie 默认导出过滤一致；DBSC 绑定不可跨设备复用）。
+- `keychain.rs`：统一通过 `/usr/bin/security`（而非 Security.framework）读取 Chrome Safe Storage 密码并设置 `apple-tool:,apple:` partition；带超时与进程清理、typed error（`Timeout`/`NoGrant`/`Locked`/`MissingItem`/`CommandFailed`/`UnsupportedPlatform`），错误摘要会对登录密码与 Safe Storage 密码脱敏。授权先用登录密码解锁 login keychain，再设置 partition，然后合并重复的 Safe Storage 条目（先读取现值，读取失败绝不删除；删除/重建中途失败会明确报告是否可能丢失条目），最后验证 `find-generic-password`。
+- `mod.rs`：`ChromeCookieReader` 通过 `SafeStorage` trait 解耦钥匙串，输出既有 `ExportedCookie` 格式（`same_site` 映射 none/lax/strict/unspecified），导出前先读 DB 再取密码；Google session cookie 在解密前过滤；单条 Cookie 解密失败会跳过并记录告警（不含 Cookie 值），不阻断其余条目。
+
+`abx cookie setup-keychain`（首次开启 `send_cookie` 时在交互终端也会自动触发）提示输入一次登录密码（`rpassword`，不落日志），调用上述 partition 设置后立即验证一次内置导出，成功写回 source 状态 `ok`；失败保持 `needs_authorization` 并返回非零。`abx doctor` 的 source 检查项为 `chrome-cookies`（仅 macOS 且 `/usr/bin/security` 与 Chrome Cookies 数据库存在时 ok，否则 warn）。详见 ADR 0029（修订 ADR 0020 的读取器/授权实现部分）。
 
 ### 3.8 常驻服务
 
 - `abx init --as hub|node` 统一安装节点网络服务：Linux 写 `abx-hub.service` / `abx-node.service`，macOS 写对应 LaunchAgent。
 - cookie sink（hub 与 Linux node 默认）不再依赖 agentcookie：sink 服务由 `abx hub` / `abx node` 自身在 `127.0.0.1:9998` 提供；额外安装 `abx-watch.service`（`abx watch`，Linux）或 `com.yinhangfeng.abx-watch` LaunchAgent（macOS）。`WorkingDirectory=%h`、`Environment=PATH=<通用默认值>`；执行 `systemctl --user daemon-reload` 与 `enable --now`；`launchctl bootstrap` 失败降级为警告并打印手工命令。
-- cookie source（macOS node 默认）不安装任何 agentcookie 服务或逐目标 LaunchAgent：`abx init` 仅确保托管 agentcookie 二进制与 `~/.config/agentcookie/blocklist.yaml`（不存在时写模板）；快照导出与推送由常驻的 `abx node` 内置 source worker 完成。`abx init` / 切换模式时会清理历史 abx 托管的 `com.yinhangfeng.agentcookie-source*.plist`、`com.yinhangfeng.abx-sink.plist`、`agentcookie-sink.service` 及不再需要的 watch 服务（仅清理带 managed 标记的文件，不动用户自有文件）。
+- cookie source（macOS node 默认）不安装任何外部 source/sink 服务或逐目标 LaunchAgent：`abx init` 仅配置 source 并安装 `abx-node`，读取实现已内置于 abx（无需外部二进制或 blocklist 配置）；快照导出与推送由常驻的 `abx node` 内置 source worker 完成。`abx init` / 切换模式时会清理历史 abx 托管的 `com.yinhangfeng.agentcookie-source*.plist`、`com.yinhangfeng.abx-sink.plist`、`agentcookie-sink.service` 及不再需要的 watch 服务（仅清理带 managed 标记的文件，不动用户自有文件）。
 - systemd 单元中的 `PATH` 为通用默认值（`/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:$HOME/.local/bin:$HOME/.cargo/bin`），nvm 等自定义路径需用户调整或设置 `ABX_AGENT_BROWSER`。
 
 ### 3.9 cookie 同步（abx 原生加密传输经节点网络）
@@ -115,14 +121,14 @@ source 在读取 Chrome 前先检查目标：只有 peer 已启用、已授权 `
 
 - hub 与 Linux node 默认 `cookie_sync = "sink"`：由 `abx hub` / `abx node` 自身在 `127.0.0.1:9998` 提供 sink 服务并 spawn source worker（仅 source 生效）；`node.allowed_target_ports()` 在 sink 模式下自动包含 9998（hub 角色同样自动允许），经节点网络鉴权后可被转发访问，不暴露公网监听。
 - macOS node 默认 `cookie_sync = "source"`：任意两个节点之间都可以同步 cookie，同步关系统一由 **`[[node.peers]]`** 表达（同时承载 cookie 与 Chrome 授权）。每条 peer 有唯一名称、所属已配置 `hub`（hub uid）、目标 `node_id` 显示名与目标稳定 `node_uid`（`hub` 表示 hub 自身）、`enabled`、`send_cookie`（本机是否向该对端推送 cookie，出站）与 `allow_chrome`（是否允许该对端连接本机 Chrome，入站，需目标 `chrome_access = "allowlist"`）；不再有 `listen_port` 字段和每目标独立本地端口。`abx node hub add <host:port>` 先握手发现 hub 当前显示名与稳定 uid 再保存连接关系，同时默认追加一个指向该 hub 自身、`send_cookie = false`、`allow_chrome = false`、名称尽量取 hub 显示名的 peer；`abx node hub remove` 按 uid 级联删除该 hub 的 peers；`abx node rename` / `abx hub rename` 修改显示名而不改 uid/密钥/审批/连接；`abx node describe [<text>|--clear]` 查看/设置节点说明（`[node].description`，最多 200 个 Unicode 字符，禁止控制字符），写配置后按当前角色重启本机 `abx-node` / `abx-hub`，随下一次 `Enroll` / `Register` 同步到 hub 注册表；`abx node peer list|add <name> <hub>/<node_id> [--send-cookie on|off] [--allow-chrome on|off]|set|on|off|remove` 管理；`abx node chrome-access [all|allowlist]` 设置本机入站 Chrome 策略。
-- **source worker**（`cookie_watch::run_source_worker`，node 运行时在 `cookie_sync=source` 时 spawn；非 source 直接退出）：用 `notify` 监听 Chrome Cookies 父目录（`~/Library/Application Support/Google/Chrome/Default`），只处理 `Cookies` / `-wal` / `-journal` / `-shm`，500ms debounce 后检查 DB 签名（四个文件的 mtime + size + 首尾各 4 KiB 采样哈希）；变化时调用 `agentcookie --config-dir <home>/.config/agentcookie export` 获取 JSON 快照并映射为 `ExportedCookie`。启动立即推一次；之后 30 秒最小推送间隔、30 秒 baseline（每次检查 DB 签名、补发失败 target、处理退避到期），baseline/fallback 统一受最小间隔约束；watcher 不可用时降级 3 秒 fallback poll，运行中每 5 分钟重建一次。对每个 `enabled && send_cookie` 的 peer（且所属 hub token 非空），按 `peer name` 记录已推送签名（hub 地址 + token + node_id + 快照 hash），仅在快照或配置/token 变化时推送；空快照 `"[]"` 也会推送以清空该 source 的 cookie；推送失败记录日志并按 30s→60s→…→30m 退避。export 前后各取一次 DB 签名，导出期间再变化会设置 `retry_export`。**钥匙串未授权暂停**：`export` 失败特征命中 macOS Keychain 未授权（Chrome Safe Storage 超时、未加入 Safe Storage partition、access denied、login keychain locked、User interaction not allowed）时，状态写为 `needs_authorization` 并附 `abx agentcookie setup` 提示；worker 读取到该状态时直接跳过 `export`，不再按事件/baseline 反复重试触发系统弹窗。`abx agentcookie setup` 验证导出成功后写回 `ok`，下一轮自动恢复导出与推送（保留 `retry_export`）。其它导出失败写 `error`，成功写 `ok`；`lastError` 经清洗并截断，不记录 Cookie 值。详见 ADR 0020 / 0027。
-- **传输与加密**：source 用 `open_tunnel(hub_addr, token, target_node, 9998)` 经节点网络直连或 hub 中继到目标 node 本地 `127.0.0.1:9998`。由于不引入 AEAD 依赖，应用层采用自实现 SHA-256 CTR 风格密钥流 + HMAC-SHA256（encrypt-then-MAC）：token 经域分离 `abx-cookie-sync-v1\0` + purpose(`enc`/`mac`) + `\0` + token 派生 256 位子密钥，随机 16 字节 nonce，MAC 覆盖 version/source_id/nonce/ciphertext；帧为 4 字节大端长度 + JSON `CookieEnvelope {version, sourceId, nonce, ciphertext(hex), tag(hex)}`，上限 32 MiB。sink 依次用当前配置的 `node.network_token` 与各 `[[node.hubs]].network_token` 尝试验证/解密（hub 角色还包括 token 文件兜底），支持多 hub 不同 token，且完全不依赖 agentcookie `shared_secret`。
+- **source worker**（`cookie_watch::run_source_worker`，node 运行时在 `cookie_sync=source` 时 spawn；非 source 直接退出）：用 `notify` 监听 Chrome Cookies 父目录（`~/Library/Application Support/Google/Chrome/Default`），只处理 `Cookies` / `-wal` / `-journal` / `-shm`，500ms debounce 后检查 DB 签名（四个文件的 mtime + size + 首尾各 4 KiB 采样哈希）；变化时用内置 `ChromeCookieReader` 读取本机 Chrome Cookies（SQLite 只读 + 钥匙串解密 + DBSC 过滤）得到 `ExportedCookie` 列表。启动立即推一次；之后 30 秒最小推送间隔、30 秒 baseline（每次检查 DB 签名、补发失败 target、处理退避到期），baseline/fallback 统一受最小间隔约束；watcher 不可用时降级 3 秒 fallback poll，运行中每 5 分钟重建一次。对每个 `enabled && send_cookie` 的 peer（且所属 hub token 非空），按 `peer name` 记录已推送签名（hub 地址 + token + node_id + 快照 hash），仅在快照或配置/token 变化时推送；空快照 `"[]"` 也会推送以清空该 source 的 cookie；推送失败记录日志并按 30s→60s→…→30m 退避。export 前后各取一次 DB 签名，导出期间再变化会设置 `retry_export`。**钥匙串未授权暂停**：读取/解密命中 `KeychainError::Timeout / NoGrant / Locked`（Chrome Safe Storage 超时、未加入 partition、access denied、login keychain locked 等）时，状态写为 `needs_authorization` 并附 `abx cookie setup-keychain` 提示；worker 读取到该状态时直接跳过导出，不再按事件/baseline 反复重试触发系统弹窗。`abx cookie setup-keychain` 设置 partition 并验证导出成功后写回 `ok`，下一轮自动恢复导出与推送（保留 `retry_export`）。其它导出失败写 `error`，成功写 `ok`；`lastError` 经清洗并截断，不记录 Cookie 值。详见 ADR 0020 / 0027 / 0029。
+- **传输与加密**：source 用 `open_tunnel(hub_addr, token, target_node, 9998)` 经节点网络直连或 hub 中继到目标 node 本地 `127.0.0.1:9998`。由于不引入 AEAD 依赖，应用层采用自实现 SHA-256 CTR 风格密钥流 + HMAC-SHA256（encrypt-then-MAC）：token 经域分离 `abx-cookie-sync-v1\0` + purpose(`enc`/`mac`) + `\0` + token 派生 256 位子密钥，随机 16 字节 nonce，MAC 覆盖 version/source_id/nonce/ciphertext；帧为 4 字节大端长度 + JSON `CookieEnvelope {version, sourceId, nonce, ciphertext(hex), tag(hex)}`，上限 32 MiB。sink 依次用当前配置的 `node.network_token` 与各 `[[node.hubs]].network_token` 尝试验证/解密（hub 角色还包括 token 文件兜底），支持多 hub 不同 token，且完全不依赖旧版 agentcookie 的 `shared_secret`。
 - **sink 服务**（`serve_cookie_sink`，在 node/hub 启动时若 allowed_ports 含 9998 且存在 cookie_home 则绑定 `127.0.0.1:9998`）：每次请求实时读取 `config.toml` 获取最新 token（兼容 hub token 轮换），单连接处理超时 20s；**sink 不按来源节点做白名单**，是否推送由 source 节点 `send_cookie` 决定（安全边界在源节点出站，而不是接收端），因此来源节点的 `allow_chrome` / 接收端 peers 不影响 cookie 接收；认证成功后按 `source_id`（source 的稳定 uid，`validate_source_id` 只允许 `[A-Za-z0-9_.-]`、长度 ≤64、不得为 `default` 或 `.` 开头）写入 `<home>/.agentcookie/sources/<source_id>/cookies-plain.db`；source 可附带旧显示名 `legacySourceId`（不参与 MAC），sink 在认证成功后把仍指向该旧显示名的 `sources/default` 指针原子迁移到新 uid。写入采用临时文件 + 原子替换（0600，目录 0700），每次推送完整快照替换该 source 的 sidecar，Chrome 兼容 `cookies` 表 schema（空快照也能清空该 source）；首个成功推送的 source 用 `OpenOptions::create_new` 原子写入 `<home>/.agentcookie/sources/default` 且之后不再改变；其他 source 的快照也独立保存；目录 `0700`，sidecar `0600`。sink 回一行 JSON `{ok, error?, default, cookies}`。
 - **默认 source 与多 source 使用**：默认 source（或尚无默认标记时回退 `loaded.sidecar_db()` / `ABX_SIDECAR_DB`）的 sidecar/state 路径保持兼容（`~/.cache/abx/state.json`）；其他 source 及所有显式节点选择器的 state 为 `~/.cache/abx/states/<source_id>.json`。`abw` 用 `node:` 命名空间选择 sink 上的远端 source：`abx_core::wrapper::NodeNamespace` 解析 `--state node:<uid>` 与 `--profile node:<uid>`（含等号写法）并校验 uid（不能为 `default`、`@local`、本机 `[node].id`、前导 `.`/`-`、非法字符或超长，退出码 2），消费 `node:` 参数不向 agent-browser 透传；其余 `--state <path>` / `--profile <name|path>` 原样透传给 agent-browser。`--state node:` 与 `--profile node:` 互斥，且都不能与原生 `--profile`/`--state`、`--no-cookie-sync`、`AGENT_BROWSER_STATE`、外部目标同时使用（退出码 2）；旧 `--cookie-source` 与 `ABX_COOKIE_SOURCE` 已移除并返回迁移提示（退出码 2）。`--state node:<uid>` 刷新后注入原生 `--state <cache>/states/<uid>.json`（显式 uid 始终稳定路径），无快照退出 1；`--profile node:<uid>` 自动创建 `<data_dir>/profiles/node/<uid>`（0700，拒绝符号链接/非目录），替换为 `--profile <绝对路径>` 并在启动前用最新 state 静默 bootstrap（保留命令前后出现的全局 launch flags；无快照/刷新失败非 strict 告警后用本地/空 profile 继续，strict 退出 1；bootstrap 失败非 strict 告警继续、strict 退出 1）。省略节点选择器时不注入任何远端 Cookie（plan disabled，普通命令不写注册表），不再按 sink 角色默认使用首个/默认 source。默认 source 指针只服务未指定 `--source` 的 `abx sync` / `abx watch` / `abx inject` 以及未记录 `cookieSource` 的旧 session；`abx sync [--source]`、`abx watch [--source]`、`abx inject [--source]` 仍按 sidecar source 解析路径；默认 `abx watch` / `abx inject --all-managed` 监听并扫描全部 source，按每条 session 的 `cookieSource` 精确匹配注入，`--source <uid>` 保持单 source 匹配并跳过不匹配项（`other-source`）；`abx status` 输出 `defaultCookieSource` 与 `cookieSources` 列表（各 source 的 `updatedAt` / `snapshotAt` / `cookies` / sidecar 路径）；sink 可用 `abx cookie pull --node <uid|显示名>` 通过 hub 控制面让 source 立即补推一次，`abw --state/--profile node:<uid>` 按 `ABX_COOKIE_MAX_AGE_SECS`（默认 120 秒，负数/非数字回落默认）自动补拉（ADR 0028）。
 - **外部目标与本机端点发现**：原生 `--cdp <port|url>` / `--auto-connect` 原样透传，不注入、不刷新。`abw --cdp node://<id>[:port]` 由 `abw` 消费：解析 hub/节点/端口后，为每个 session 维护常驻本地转发器（ADR 0023），把目标改写为 `--cdp <本地端口>` 或（目标节点返回 `chrome_ws_path` 时）`--cdp ws://127.0.0.1:<本地端口><path>`；同 session 后续命令复用同一连接。Chrome 144+ 的远程调试授权按新的浏览器级 CDP 连接确认，首次建连、新 session、`close` 后重开或转发器/agent-browser daemon 重建时仍会在目标机器要求点击「允许」，不是按 `abw --session` 名称确认；CLI 在检测到新版端点时打印提示，不自动点击或绕过。`abw` 不再为任何目标追加 `--pin-tab`，需要固定 tab 时由使用者自行传入（原生 `--pin-tab` / `--no-pin-tab` 原样保留）。
-- **同机登录态与安全边界**：`abw` 不读取本机 Chrome、不调用 `agentcookie`、不写本地 `@local` state；同机 Chrome 登录态使用 agent-browser 原生 `--profile <name|path>`（复制 profile 为临时只读快照，支持独立 session；`abw` 原样透传且不触发远端 Cookie 注入，省略节点 profile 时任何角色都不注入）或 `--cdp`/`--auto-connect`。source 节点调用 `agentcookie export` 仅由常驻 source worker 在存在 `enabled && send_cookie` 目标时执行；无可用目标不读 Chrome 的优化保留；是否向远端推送仍完全由 `send_cookie` 控制。显式 `--state`/`AGENT_BROWSER_STATE` 与 CLI Cookie 参数互斥（env `ABX_*` 在外部目标/显式 state/`--no-cookie-sync` 下不解析，不破坏这些命令）；外部目标 `--cdp`（含 `node://`）/`--auto-connect` 最多一种且与 CLI Cookie 参数互斥（退出码 2）。
-- `--cookie-sync source|sink|off` 可覆盖默认；`abx init --as node` 不再接受 `--hub`，如需连接请用 `abx node hub add`；旧的 `--cookie-target`、独立 `source`/`sink`/`sink-only`/`runner` 角色、`abx relay`、`abx remote`（反向 SSH 隧道与 setup/uninstall）及手工 `--token`/`ABX_NODE_TOKEN`/`ABX_NODE_KEY` 均已移除。`agentcookie` 仅保留本机读取（`agentcookie export`）与透传包装，不再提供远程同步、`shared_secret`、`sink.yaml`/`source.yaml` 或代理守护进程；`refresh_cookie_sync` / `refresh_cookie_sync_for_token` 作为兼容 no-op 保留。
-- 限制：source 的 `source_id` 取节点稳定 uid，不同节点不再因显示名相同共用目录；旧版按显示名遗留的 sidecar 目录保留，默认指针随首次认证推送迁移；默认 source 以“首个成功推送”为准而非严格“首个建立连接”；`serve_cookie_sink` 仅支持单机一个 `cookie_home`；同一台机器上 hub 与 node 共用 HOME/配置时需避免共享同一 node_key（会导致 uid 相同，应以独立角色配置运行）；`sameSite` 目前识别 none/lax/strict。
+- **同机登录态与安全边界**：`abw` 不读取本机 Chrome、不调用外部 `agentcookie` 二进制（读取器已内置于 abx）、不写本地 `@local` state；同机 Chrome 登录态使用 agent-browser 原生 `--profile <name|path>`（复制 profile 为临时只读快照，支持独立 session；`abw` 原样透传且不触发远端 Cookie 注入，省略节点 profile 时任何角色都不注入）或 `--cdp`/`--auto-connect`。source 节点调用内置 Chrome Cookie 读取器仅由常驻 source worker 在存在 `enabled && send_cookie` 目标时执行；无可用目标不读 Chrome 的优化保留；是否向远端推送仍完全由 `send_cookie` 控制。显式 `--state`/`AGENT_BROWSER_STATE` 与 CLI Cookie 参数互斥（env `ABX_*` 在外部目标/显式 state/`--no-cookie-sync` 下不解析，不破坏这些命令）；外部目标 `--cdp`（含 `node://`）/`--auto-connect` 最多一种且与 CLI Cookie 参数互斥（退出码 2）。
+- `--cookie-sync source|sink|off` 可覆盖默认；`abx init --as node` 不再接受 `--hub`，如需连接请用 `abx node hub add`；旧的 `--cookie-target`、独立 `source`/`sink`/`sink-only`/`runner` 角色、`abx relay`、`abx remote`（反向 SSH 隧道与 setup/uninstall）及手工 `--token`/`ABX_NODE_TOKEN`/`ABX_NODE_KEY` 均已移除。已移除外部 `agentcookie` 依赖与命令透传；旧 `abx agentcookie setup` / `abx agentcookie wizard set-keychain-access` 仅作为 `abx cookie setup-keychain` 的弃用兼容别名，其它参数直接退出 2；不再提供远程同步、`shared_secret`、`sink.yaml`/`source.yaml` 或代理守护进程；`refresh_cookie_sync` / `refresh_cookie_sync_for_token` 作为兼容 no-op 保留。
+- 限制：source 的 `source_id` 取节点稳定 uid，不同节点不再因显示名相同共用目录；旧版按显示名遗留的 sidecar 目录保留，默认指针随首次认证推送迁移；默认 source 以“首个成功推送”为准而非严格“首个建立连接”；`serve_cookie_sink` 仅支持单机一个 `cookie_home`；同一台机器上 hub 与 node 共用 HOME/配置时需避免共享同一 node_key（会导致 uid 相同，应以独立角色配置运行）；`sameSite` 导出 none/lax/strict/unspecified，sink 兼容旧值 `no_restriction`。
 
 ### 3.10 skill
 
@@ -133,7 +139,7 @@ source 在读取 Chrome 前先检查目标：只有 peer 已启用、已授权 `
 
 ### 3.11 诊断与状态
 
-- `doctor` 检查项：`config`、`agent-browser`（缺失 fail）、`agentcookie`（仅 source 角色检查，用于跨节点推送）、`cookie-source`（仅 source 且状态文件存在时检查：`needs_authorization`/`error` 报 warn 并提示 `abx agentcookie setup`，`ok` 报 ok）、`sidecar`（检查默认 source 的 sidecar 并提示确认 abx node/hub 已运行且 source 已推送）、`state`（解析失败 fail）、`registry`、`service`（检查 `abx-watch`/`abx-hub`/`abx-node` 的 LaunchAgent 或 systemd user 单元，不再检查历史 agentcookie-source/sink）、`node`（缺 node_key 且无 network_token 时 warn；有凭据但无 hubs 且未安装 node/hub 服务时 warn）、`skill`；配置损坏时 `config::load_lenient` 退回默认并报告 fail；单项异常不影响其余检查。
+- `doctor` 检查项：`config`、`agent-browser`（缺失 fail）、`chrome-cookies`（仅 source 角色检查：非 macOS、缺少 `/usr/bin/security` 或 Chrome Cookies 数据库时 warn；否则 ok）、`cookie-source`（仅 source 且状态文件存在时检查：`needs_authorization`/`error` 报 warn 并提示 `abx cookie setup-keychain`，`ok` 报 ok）、`sidecar`（检查默认 source 的 sidecar 并提示确认 abx node/hub 已运行且 source 已推送）、`state`（解析失败 fail）、`registry`、`service`（检查 `abx-watch`/`abx-hub`/`abx-node` 的 LaunchAgent 或 systemd user 单元，不再检查历史 agentcookie-source/sink）、`node`（缺 node_key 且无 network_token 时 warn；有凭据但无 hubs 且未安装 node/hub 服务时 warn）、`skill`；配置损坏时 `config::load_lenient` 退回默认并报告 fail；单项异常不影响其余检查。
 - `status` 输出（camelCase）：`state{path,exists,modifiedAt,count}`、`sidecar{...}`、`registry{path,entries,activeManaged}`、`lastInject{lastInjectAt,sessions,cookies}|null`、`defaultCookieSource`、`cookieSources[{id,default,updatedAt,snapshotAt,cookies,sidecarDb}]`、`cookieSourceState{status,updatedAt,lastSuccessAt,lastError,hint}|null`、`node{role,uid,id,listen,hubs[{uid,name,address,hasNetworkToken}],peers[{name,hub,nodeId,nodeUid,enabled,sendCookie,allowChrome}],hasNetworkToken,hasNodeKey,cookieSync,chromeAccess}`、`skill{name,path,installed}`。watcher 在非 dry-run 且实际有注入时写 `watch-state.json`。
 
 ### 3.12 节点网络（v0.2，含 2026-12-20 安全/可靠性加固与 2026-12-21 小步加固）
@@ -174,7 +180,7 @@ source 在读取 Chrome 前先检查目标：只有 peer 已启用、已授权 `
 | 配置格式 | TOML 或 JSON | TOML（`~/.config/abx/config.toml`） |
 | 分发 | GitHub Releases / npm 等 | npm `abx-cli` + 平台子包（`scripts/publish-npm.sh`）；GitHub Release 附 `abx-<tag>-<platform>.tar.gz` 与 sha256 |
 | `abx init` | `abx init [--as <role>] [--dry-run]` | `--as hub\|node`（缺省 node），按平台自动配置 cookie source/sink（abx 原生同步），支持 `--cookie-sync`；node 本地初始化与 hub 连接解耦（`abx node hub add`，可多 hub），对端授权（cookie 出站 + Chrome 入站）由 `abx node peer` 与 `abx node chrome-access` 管理 |
-| agentcookie 下载 | 需要核实 release asset | 固定 `v1.11.0`，`checksums.txt` + sha256 + macOS codesign；支持 mirror/asset/本地路径覆盖 |
+| Chrome Cookie 读取 | 需要核实 release asset | 已内置 `chrome_cookie` 读取与钥匙串授权模块，不下载外部 `agentcookie`；旧托管二进制/配置不主动删除 |
 | 远端初始化 | `abx remote setup` | 已移除；各机器独立 `abx init --as node` + `abx node hub add <host[:port]>` + hub 审批 |
 | skill 来源 | 官方包或内置 | `abx skill show` 内置自身 skill（`crates/abx/skills/abx/SKILL.md`）；`abw skill install`/`abx init` 读取官方 agent-browser stub 生成改版并覆盖安装 |
 | watcher 注入 | 全量或增量待定 | sidecar 变化时对活跃 managed session 全量 `Storage.setCookies`（分块 500） |
@@ -192,11 +198,12 @@ source 在读取 Chrome 前先检查目标：只有 peer 已启用、已授权 `
 5. 隔离：`abw --no-cookie-sync --session test-public open ...` 与 `abw --cdp 9222` / `abw --cdp node://...` 不出现在注入列表。
 6. 远程 Chrome：目标机器开启 `chrome://inspect/#remote-debugging` 的 Allow remote debugging；任意节点执行 `abw --cdp node://<target> open https://example.com` 可用；`abx connect --node <target> --once` 可验证隧道；节点离线/恢复后自动重连。
 7. skill：`abx skill show` 输出 `name: abx` 的自身 skill 且不落盘；`abw skill install` 写入 `~/.agents/skills/agent-browser/SKILL.md`（含 `Bash(abw:*)`、`## abx 扩展`、`<!-- managed by abx -->`），`abw skill uninstall` 恢复备份；`abx init` 自动安装并备份旧 skill。
-8. 卸载：`abx uninstall` 仅移除带 managed 标记的单元/plist/配置，保留用户自写配置与数据目录；`abx agentcookie version` 仍可用（未删数据目录）。
+8. 卸载：`abx uninstall` 仅移除带 managed 标记的单元/plist/配置，保留用户自写配置与数据目录（不主动删除旧版托管文件）；`abx cookie setup-keychain --help` 可用。
 
 ## 6. 已知限制
 
-- `abx agentcookie` 仅下载/透传 agentcookie，用于 source 本机 `export`；abx 自身负责跨节点快照传输、加密认证（节点网络 token 派生密钥）与 sink sidecar 写入，不依赖 agentcookie 远程同步、`shared_secret` 或手工配对。
+- 内置 Chrome Cookie 读取仅支持 macOS + 本机 Google Chrome 默认 profile（`Default/Cookies`）；自定义 profile/用户数据目录、Windows Chrome 与未来 Chromium 加密版本（如 v20）不在当前支持范围内（后续版本格式会显式报错）。数据库以 `immutable=1` 只读打开，不读取尚未 checkpoint 的 WAL 数据。abx 自身负责跨节点快照传输、加密认证（节点网络 token 派生密钥）与 sink sidecar 写入，不依赖旧版 agentcookie 远程同步、`shared_secret` 或手工配对。
+- 钥匙串授权经 `/usr/bin/security` CLI 调用，登录密码与 Safe Storage 密码通过 argv 传递（进程列表中可见）且 `String` 未清零；`abx cookie setup-keychain` 不应在不受信任的共享主机上运行。旧 `ABX_AGENTCOOKIE*` 环境变量会被忽略并在启动时打印弃用告警。
 - 只同步 cookie，不同步 localStorage / IndexedDB；DBSC 站点（如 Google）可能无效。
 - CDP 注入只新增/覆盖 cookie，不删除浏览器中已存在但 state 中不存在的 cookie。
 - 未支持 `wss://` CDP 端点（本地调试端点为 `ws://` / `http://`）。

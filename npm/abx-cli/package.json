@@ -1,7 +1,7 @@
 {
   "name": "abx-cli",
   "version": "0.0.1-alpha",
-  "description": "abx — sync Chrome logins to remote agent browsers (agentcookie + agent-browser kit). Provides abx and abw.",
+  "description": "abx — sync Chrome logins to remote agent browsers (native Chrome cookie reader + agent-browser kit). Provides abx and abw.",
   "license": "MIT",
   "repository": {
     "type": "git",

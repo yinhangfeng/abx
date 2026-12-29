@@ -339,14 +339,14 @@ mod tests {
                 updated_at: 100,
                 last_success_at: None,
                 last_error: Some("keychain timed out".into()),
-                hint: Some("abx agentcookie setup".into()),
+                hint: Some("abx cookie setup-keychain".into()),
             },
         )
         .unwrap();
         let report = collect(&loaded, &crate::system::RealSystem);
         let state = report.cookie_source_state.as_ref().expect("应读取 source 状态文件");
         assert_eq!(state.status, CookieSourceStateKind::NeedsAuthorization);
-        assert!(state.hint.as_deref().unwrap_or_default().contains("abx agentcookie setup"));
+        assert!(state.hint.as_deref().unwrap_or_default().contains("abx cookie setup-keychain"));
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["cookieSourceState"]["status"], "needs_authorization");
     }

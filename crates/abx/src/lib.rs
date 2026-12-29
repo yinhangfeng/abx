@@ -4,8 +4,8 @@
 //! 也便于对 IO 行为写单元测试。
 
 pub mod agent_browser;
-pub mod agentcookie;
 pub mod cdp;
+pub mod chrome_cookie;
 pub mod chrome_debug;
 pub mod config;
 pub mod cookie_pull;

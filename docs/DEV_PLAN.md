@@ -1,4 +1,4 @@
-> 说明：M4/M6 及旧 v0.1 阶段中关于 agentcookie source/sink、`shared_secret`、`source.yaml`/`sink.yaml`、`listen_port` 与独立代理服务的描述是历史实现记录，已被 ADR 0016（abx 原生加密同步）取代；当前契约以 README、docs/DESIGN.md、docs/PRD.md 与 docs/adr/0016 为准。
+> 说明：M4/M6 及旧 v0.1 阶段中关于 agentcookie source/sink、`shared_secret`、`source.yaml`/`sink.yaml`、`listen_port` 与独立代理服务的描述是历史实现记录，已被 ADR 0016（abx 原生加密同步）取代；外部 agentcookie 下载/透传与钥匙串向导已由 ADR 0029（内置 Chrome Cookie 读取器与 `abx cookie setup-keychain`）取代；当前契约以 README、docs/DESIGN.md、docs/PRD.md 与 docs/adr/0016、0029 为准。
 
 # abx 开发计划（交接给开发 Agent）
 

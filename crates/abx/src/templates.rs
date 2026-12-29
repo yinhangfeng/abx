@@ -38,9 +38,6 @@ pub const UNIT_ABX_WATCH: &str = "abx-watch.service";
 pub const UNIT_ABX_HUB: &str = "abx-hub.service";
 /// systemd 单元名：abx node。
 pub const UNIT_ABX_NODE: &str = "abx-node.service";
-/// macOS Chrome 默认 Cookies 数据库路径（相对用户主目录）。
-pub const DEFAULT_CHROME_DB_REL: &str = "Library/Application Support/Google/Chrome/Default/Cookies";
-
 /// 首次 `abx init` 生成的带注释默认配置（必须能被 `Config::parse` 正常解析）。
 #[must_use]
 pub fn default_config_toml() -> String {
@@ -51,7 +48,7 @@ pub fn default_config_toml() -> String {
 # agent-browser 可执行文件路径（留空则从 PATH 查找；也可用 ABX_AGENT_BROWSER 覆盖）\n\
 # agent_browser_path = \"/usr/local/bin/agent-browser\"\n\
 \n\
-# storageState 与 agentcookie sidecar 路径（默认值如下，可用环境变量覆盖）\n\
+# storageState 与 cookie sidecar 路径（默认值如下，可用环境变量覆盖；sidecar 路径沿用旧命名）\n\
 # state_path = \"~/.cache/abx/state.json\"\n\
 # sidecar_db = \"~/.agentcookie/cookies-plain.db\"\n\
 \n\
@@ -217,12 +214,6 @@ fn toml_string(value: &str) -> String {
     toml::Value::String(value.to_string()).to_string()
 }
 
-/// `abx init` 生成默认 agentcookie blocklist.yaml（仅用于本机 `agentcookie export` 过滤）。
-#[must_use]
-pub fn blocklist_yaml_template() -> String {
-    format!("{MANAGED_MARKER}\nversion: 1\npolicy: blocklist\ndomains: []\n")
-}
-
 /// 校验 hub 名称（用于 CLI 名称、服务 label 与配置目录，避免路径/XML 注入）。
 ///
 /// # Errors
@@ -333,13 +324,9 @@ pub struct SystemdUnit {
 
 /// 生成 Linux 侧 `abx watch` 的 `systemd` user 单元。
 ///
-/// 参数保留为兼容旧调用；原生 cookie 同步不再安装 `agentcookie-sink` 单元。
+/// 原生 cookie 同步不再安装 `agentcookie-sink` 单元。
 #[must_use]
-pub fn systemd_units(
-    _agentcookie_path: Option<&Path>,
-    abx_path: &Path,
-    path_env: &str,
-) -> Vec<SystemdUnit> {
+pub fn systemd_units(abx_path: &Path, path_env: &str) -> Vec<SystemdUnit> {
     let abx = systemd_quote(&abx_path.to_string_lossy());
     let mut units = Vec::new();
     units.push(SystemdUnit {
@@ -431,14 +418,6 @@ mod tests {
     }
 
     #[test]
-    fn blocklist_template_is_valid_yaml_shape() {
-        let text = blocklist_yaml_template();
-        assert!(text.contains("policy: blocklist"));
-        assert!(text.contains("domains: []"));
-        assert!(text.contains(MANAGED_MARKER));
-    }
-
-    #[test]
     fn plist_and_systemd_watch_only_have_required_keys() {
         let plist = watch_launch_agent_plist(
             Path::new("/usr/local/bin/abx"),
@@ -450,7 +429,7 @@ mod tests {
         assert!(plist.contains("abx"));
         assert!(plist.contains("watch"));
 
-        let units = systemd_units(None, Path::new("/usr/local/bin/abx"), "PATH=/usr/bin:/bin");
+        let units = systemd_units(Path::new("/usr/local/bin/abx"), "PATH=/usr/bin:/bin");
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].name, UNIT_ABX_WATCH);
         assert!(units[0].content.contains("abx"));
@@ -459,11 +438,8 @@ mod tests {
 
     #[test]
     fn paths_with_spaces_are_quoted_in_systemd() {
-        let units = systemd_units(
-            None,
-            Path::new("/Users/me/My Apps/abx"),
-            "PATH=/usr/local/bin:/usr/bin:/bin",
-        );
+        let units =
+            systemd_units(Path::new("/Users/me/My Apps/abx"), "PATH=/usr/local/bin:/usr/bin:/bin");
         assert!(units[0].content.contains("\"/Users/me/My Apps/abx\""));
     }
 

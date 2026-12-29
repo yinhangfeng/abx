@@ -48,12 +48,6 @@ impl Paths {
         self.cache_dir.join("sessions.json")
     }
 
-    /// 托管二进制目录：`<data_dir>/bin`。
-    #[must_use]
-    pub fn bin_dir(&self) -> PathBuf {
-        self.data_dir.join("bin")
-    }
-
     /// hub 节点审批注册表路径：`<data_dir>/hub-nodes.json`。
     #[must_use]
     pub fn hub_nodes_path(&self) -> PathBuf {
@@ -101,7 +95,6 @@ mod tests {
         assert_eq!(paths.state_path, PathBuf::from("/home/tester/.cache/abx/state.json"));
         assert_eq!(paths.sidecar_db, PathBuf::from("/home/tester/.agentcookie/cookies-plain.db"));
         assert_eq!(paths.registry_path(), PathBuf::from("/home/tester/.cache/abx/sessions.json"));
-        assert_eq!(paths.bin_dir(), PathBuf::from("/home/tester/.local/share/abx/bin"));
         assert_eq!(
             paths.hub_nodes_path(),
             PathBuf::from("/home/tester/.local/share/abx/hub-nodes.json")

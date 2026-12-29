@@ -7,7 +7,6 @@ use abx_core::config::CookieSyncMode;
 use serde::Serialize;
 
 use crate::agent_browser::{AgentBrowser, is_executable_file};
-use crate::agentcookie::resolve_binary;
 use crate::config::LoadedConfig;
 use crate::cookie_sync::{
     CookieSourceStateKind, KEYCHAIN_AUTH_HINT, cookie_source_state_path, default_source_path,
@@ -151,26 +150,38 @@ fn check_abw(path_env: Option<&OsStr>, sys: &dyn System, report: &mut DoctorRepo
     report.push("abw", status, format!("{}：{message}（abx {version}）{hint}", path.display()));
 }
 
-fn check_agentcookie(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
-    let get_env = |key: &str| std::env::var(key).ok();
-    if let Some(binary) = resolve_binary(&loaded.paths, &get_env, sys) {
-        let path = binary.display().to_string();
-        let version = match sys.run(&path, &["version"]) {
-            Ok(out) if out.success => out.stdout.trim().to_string(),
-            Ok(out) => format!("version 退出码 {:?}：{}", out.code, out.stderr.trim()),
-            Err(err) => format!("version 执行失败：{err:#}"),
-        };
-        let status = if version.contains("执行失败") || version.contains("退出码") {
-            CheckStatus::Warn
-        } else {
-            CheckStatus::Ok
-        };
-        report.push("agentcookie", status, format!("{path}（{version}）"));
+fn check_chrome_cookie_source(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
+    if !sys.is_macos() {
+        report.push(
+            "chrome-cookies",
+            CheckStatus::Warn,
+            "cookie source 仅支持 macOS（Google Chrome 所在机器）",
+        );
+        return;
+    }
+    if !sys.exists(Path::new("/usr/bin/security")) {
+        report.push(
+            "chrome-cookies",
+            CheckStatus::Warn,
+            "未找到 /usr/bin/security（macOS 钥匙串命令行工具）",
+        );
+        return;
+    }
+    let db = crate::chrome_cookie::db::chrome_cookies_path(&loaded.paths.home);
+    if sys.exists(&db) {
+        report.push(
+            "chrome-cookies",
+            CheckStatus::Ok,
+            format!("内置 Chrome Cookie 读取器就绪（{}）", db.display()),
+        );
     } else {
         report.push(
-            "agentcookie",
+            "chrome-cookies",
             CheckStatus::Warn,
-            "source 节点未找到托管 agentcookie（运行 abx init 下载，或设置 ABX_AGENTCOOKIE）",
+            format!(
+                "未找到 Chrome Cookies 数据库：{}（请确认已打开 Chrome 且使用 Default profile）",
+                db.display()
+            ),
         );
     }
 }
@@ -611,7 +622,7 @@ pub fn run_doctor_with(
     check_abw(std::env::var_os("PATH").as_deref(), sys, &mut report);
     match loaded.config.node.cookie_sync {
         CookieSyncMode::Source => {
-            check_agentcookie(loaded, sys, &mut report);
+            check_chrome_cookie_source(loaded, sys, &mut report);
             check_cookie_source_state(loaded, sys, &mut report);
         }
         CookieSyncMode::Sink => check_sink_files(loaded, sys, &mut report),
@@ -723,8 +734,8 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing {expected}: {names:?}");
         }
-        // 默认 cookie_sync=off 不需要 agentcookie，不应出现该项检查。
-        assert!(!names.contains(&"agentcookie"), "unexpected agentcookie check: {names:?}");
+        // 默认 cookie_sync=off 不需要源端 Chrome Cookie 检查。
+        assert!(!names.contains(&"chrome-cookies"), "unexpected chrome-cookies check: {names:?}");
         assert!(report.checks.iter().any(|c| c.status != CheckStatus::Ok));
         let json = serde_json::to_value(&report).unwrap();
         let arr = json["checks"].as_array().unwrap();
@@ -733,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn doctor_checks_agentcookie_only_for_source_nodes() {
+    fn doctor_checks_chrome_cookies_only_for_source_nodes() {
         let home = tempfile::tempdir().unwrap();
         let sys = FakeSys {
             files: RefCell::new(BTreeMap::new()),
@@ -745,8 +756,8 @@ mod tests {
             loaded.config.node.cookie_sync = mode;
             let report = run_doctor_with(&loaded, None, &sys);
             assert!(
-                !report.checks.iter().any(|c| c.name == "agentcookie"),
-                "mode={mode:?} 不应检查 agentcookie: {:?}",
+                !report.checks.iter().any(|c| c.name == "chrome-cookies"),
+                "mode={mode:?} 不应检查 chrome-cookies: {:?}",
                 report.checks
             );
         }
@@ -758,11 +769,73 @@ mod tests {
         let check = report
             .checks
             .iter()
-            .find(|c| c.name == "agentcookie")
-            .expect("source 应检查 agentcookie");
+            .find(|c| c.name == "chrome-cookies")
+            .expect("source 应检查 chrome-cookies");
         assert_eq!(check.status, CheckStatus::Warn);
-        assert!(check.detail.contains("source 节点"), "{}", check.detail);
-        assert!(check.detail.contains("ABX_AGENTCOOKIE"), "{}", check.detail);
+        assert!(check.detail.contains("仅支持 macOS"), "{}", check.detail);
+
+        // macOS source：`/usr/bin/security` 与 Chrome DB 都存在时通过。
+        let mut files = BTreeMap::new();
+        files.insert(PathBuf::from("/usr/bin/security"), String::new());
+        files.insert(
+            crate::chrome_cookie::db::chrome_cookies_path(&source.paths.home),
+            String::new(),
+        );
+        let mac_sys = FakeSys {
+            files: RefCell::new(files),
+            outputs: RefCell::new(BTreeMap::new()),
+            is_macos: true,
+        };
+        let report = run_doctor_with(&source, None, &mac_sys);
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "chrome-cookies")
+            .expect("macOS source 应检查 chrome-cookies");
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(check.detail.contains("内置 Chrome Cookie 读取器就绪"), "{}", check.detail);
+
+        // 缺 /usr/bin/security：只能提示安装/恢复 macOS 钥匙串工具。
+        let mut files = BTreeMap::new();
+        files.insert(
+            crate::chrome_cookie::db::chrome_cookies_path(&source.paths.home),
+            String::new(),
+        );
+        let mac_without_security = FakeSys {
+            files: RefCell::new(files),
+            outputs: RefCell::new(BTreeMap::new()),
+            is_macos: true,
+        };
+        let report = run_doctor_with(&source, None, &mac_without_security);
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "chrome-cookies")
+            .expect("macOS source 应检查 chrome-cookies");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("未找到 /usr/bin/security"), "{}", check.detail);
+
+        // 缺 Chrome Cookies 数据库：提示打开 Chrome 并使用 Default profile。
+        let mut files = BTreeMap::new();
+        files.insert(PathBuf::from("/usr/bin/security"), String::new());
+        let mac_without_db = FakeSys {
+            files: RefCell::new(files),
+            outputs: RefCell::new(BTreeMap::new()),
+            is_macos: true,
+        };
+        let report = run_doctor_with(&source, None, &mac_without_db);
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "chrome-cookies")
+            .expect("macOS source 应检查 chrome-cookies");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("未找到 Chrome Cookies 数据库"), "{}", check.detail);
+        assert!(
+            check.detail.contains(&source.paths.home.display().to_string()),
+            "{}",
+            check.detail
+        );
     }
 
     #[test]
@@ -793,7 +866,7 @@ mod tests {
             .find(|c| c.name == "cookie-source")
             .expect("source 有暂停状态时应出现 cookie-source 检查");
         assert_eq!(check.status, CheckStatus::Warn);
-        assert!(check.detail.contains("abx agentcookie setup"), "{}", check.detail);
+        assert!(check.detail.contains("abx cookie setup-keychain"), "{}", check.detail);
         assert!(check.detail.contains("已暂停"), "{}", check.detail);
     }
 

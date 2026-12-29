@@ -1,6 +1,6 @@
 //! Cookie source 后台 watcher：事件驱动地检测 Chrome Cookies 变化，并按目标推送快照。
 //!
-//! 设计对齐 agentcookie 的 watcher：监听 Cookies 父目录（Chrome 使用 rename-on-write）、
+//! 监听 Cookies 父目录（Chrome 使用 rename-on-write）、
 //! 500ms debounce、30 秒最小推送间隔、30 秒 baseline、启动即推、每目标指数退避。
 //! 与 agentcookie 的差异是 baseline 只做“检查 + 补发”，不做无条件全量推送；abx sink
 //! 每次只写 sidecar，不需要像 agentcookie 那样通过全量 push 重建 pull cache。
@@ -17,13 +17,13 @@ use notify::{RecursiveMode, Watcher};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::chrome_cookie::DEFAULT_CHROME_DB_REL;
 use crate::cookie_sync::{
     CookieSourceStateKind, ExportedCookie, KEYCHAIN_AUTH_HINT, export_local_cookies,
     push_snapshot_to_with_legacy, read_cookie_source_state, record_cookie_source_auth_required,
     record_cookie_source_error, record_cookie_source_success, validate_source_id,
 };
 use crate::sync::unix_now;
-use crate::templates::DEFAULT_CHROME_DB_REL;
 
 const DEBOUNCE: Duration = Duration::from_millis(500);
 const MIN_PUSH_INTERVAL: Duration = Duration::from_secs(30);
