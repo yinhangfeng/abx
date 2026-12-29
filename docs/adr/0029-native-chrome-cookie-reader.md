@@ -1,8 +1,8 @@
 # 0029：内置 macOS Chrome Cookie 读取与钥匙串授权
 
-- 状态：已接受
+- 状态：已接受（Linux 支持由 ADR 0030 扩展）
 - 日期：2026-12-29
-- 相关：`docs/adr/0005-m4-init-agentcookie.md`、`docs/adr/0016-native-cookie-sync.md`、`docs/adr/0020-keychain-auth-pause-and-setup.md`、`crates/abx/src/chrome_cookie/`、`crates/abx/src/{cookie_sync.rs,cookie_watch.rs,init.rs,doctor.rs,bin/abx.rs}`
+- 相关：`docs/adr/0030-linux-chrome-cookie-source.md`、`docs/adr/0005-m4-init-agentcookie.md`、`docs/adr/0016-native-cookie-sync.md`、`docs/adr/0020-keychain-auth-pause-and-setup.md`、`crates/abx/src/chrome_cookie/`、`crates/abx/src/{cookie_sync.rs,cookie_watch.rs,init.rs,doctor.rs,bin/abx.rs}`
 
 ## 背景
 
@@ -36,5 +36,5 @@
 ## 后果
 
 - 正面：abx 不再依赖外部 `agentcookie` 二进制，source 读取、钥匙串授权与诊断在同一进程内完成；错误分类稳定；安装/卸载更简单；现有同步协议、sidecar 与状态文件完全兼容，老用户无需重新授权即可继续工作（partition 已授予 `apple-tool:,apple:`）。
-- 负面 / 限制：Chrome Cookie source 仍仅支持 macOS + 默认 profile（`Default/Cookies`）；SQLite 以 `immutable=1` 只读打开，不读取尚未 checkpoint 的 WAL 数据；密码经 `/usr/bin/security` 的 argv 传递（`ps` 可见）且 `String` 未清零；`/usr/bin/security` 在超时/无权限时可能残留错误文案，需依赖 typed 错误判定；后续 Chromium 若更换 Cookie 加密格式需在 `crypto.rs` 内维护兼容。
+- 负面 / 限制：Chrome Cookie source 最初仅支持 macOS + 默认 profile（`Default/Cookies`），Linux 支持见 ADR 0030；SQLite 以 `immutable=1` 只读打开，不读取尚未 checkpoint 的 WAL 数据；密码经 `/usr/bin/security` 的 argv 传递（`ps` 可见）且 `String` 未清零；`/usr/bin/security` 在超时/无权限时可能残留错误文案，需依赖 typed 错误判定；后续 Chromium 若更换 Cookie 加密格式需在 `crypto.rs` 内维护兼容。
 - 修订：本 ADR 取代 ADR 0005 的托管下载/透传部分，以及 ADR 0020 中的外部读取器与 `agentcookie setup` 实现部分；ADR 0020 的“未授权暂停/自动恢复/首次开启触发”状态机继续有效。

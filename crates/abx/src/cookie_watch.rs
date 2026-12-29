@@ -17,7 +17,7 @@ use notify::{RecursiveMode, Watcher};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::chrome_cookie::DEFAULT_CHROME_DB_REL;
+use crate::chrome_cookie::db::chrome_cookies_path;
 use crate::cookie_sync::{
     CookieSourceStateKind, ExportedCookie, KEYCHAIN_AUTH_HINT, export_local_cookies,
     push_snapshot_to_with_legacy, read_cookie_source_state, record_cookie_source_auth_required,
@@ -379,7 +379,11 @@ fn log_worker_error(err: &anyhow::Error, last_error_log: &mut Option<tokio::time
         return;
     }
     let message = if crate::cookie_sync::is_keychain_auth_error(err) {
-        format!("需要钥匙串授权，后台导出已暂停: {err:#}（{KEYCHAIN_AUTH_HINT}）")
+        if crate::cookie_sync::pause_export_when_needs_authorization() {
+            format!("需要钥匙串授权，后台导出已暂停: {err:#}（{KEYCHAIN_AUTH_HINT}）")
+        } else {
+            format!("需要系统 keyring 解锁/授权，后台将自动重试: {err:#}（{KEYCHAIN_AUTH_HINT}）")
+        }
     } else {
         format!("同步失败: {err:#}")
     };
@@ -407,7 +411,7 @@ fn is_relevant_event_path(path: &Path, watched_dir: &Path) -> bool {
 }
 
 fn start_watcher(home: &Path, tx: mpsc::Sender<()>) -> Option<notify::RecommendedWatcher> {
-    let db = home.join(DEFAULT_CHROME_DB_REL);
+    let db = chrome_cookies_path(home);
     let dir = db.parent()?.to_path_buf();
     let watched_dir = dir.clone();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
@@ -460,8 +464,9 @@ async fn run_cycle(
         .ok_or_else(|| anyhow!("节点缺少 uid，无法作为 cookie source 推送"))?;
     validate_source_id(&source_id)?;
     let cache_dir = source_cache_dir(home);
-    if read_cookie_source_state(&cache_dir)
-        .is_some_and(|state| state.status == CookieSourceStateKind::NeedsAuthorization)
+    if crate::cookie_sync::pause_export_when_needs_authorization()
+        && read_cookie_source_state(&cache_dir)
+            .is_some_and(|state| state.status == CookieSourceStateKind::NeedsAuthorization)
     {
         return Err(anyhow!("source 需要钥匙串授权（{KEYCHAIN_AUTH_HINT}）"));
     }
@@ -475,7 +480,7 @@ async fn run_cycle(
         if signature.is_empty() && cache.snapshot.is_none() {
             return Err(anyhow!(
                 "未找到 Chrome Cookies 数据库: {}",
-                home.join(DEFAULT_CHROME_DB_REL).display()
+                chrome_cookies_path(home).display()
             ));
         }
         match export_local_cookies(home).await {
@@ -691,7 +696,7 @@ fn source_cache_dir(home: &Path) -> PathBuf {
 }
 
 fn db_signature(home: &Path) -> DbSignature {
-    let db = home.join(DEFAULT_CHROME_DB_REL);
+    let db = chrome_cookies_path(home);
     DbSignature {
         cookies: file_signature(&db),
         wal: file_signature(&db.with_file_name("Cookies-wal")),

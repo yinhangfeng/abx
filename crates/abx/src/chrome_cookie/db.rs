@@ -1,15 +1,20 @@
-//! 只读读取 macOS Chrome Default profile 的 Cookies SQLite 数据库。
+//! 只读读取 macOS/Linux Chrome Default profile 的 Cookies SQLite 数据库。
 //!
 //! 已知限制：仅支持 `Default/Cookies` 路径；`immutable=1` 不读取 WAL 中尚未 checkpoint
 //! 的数据（与上游 agentcookie 口径一致）。
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 
-/// macOS Chrome 默认 profile 的 Cookies 数据库路径（相对用户主目录）。
-pub const DEFAULT_CHROME_DB_REL: &str = "Library/Application Support/Google/Chrome/Default/Cookies";
+use super::ChromePlatform;
+
+/// macOS Chrome 默认 profile 的 Cookies 数据库相对路径。
+const MACOS_CHROME_DB_REL: &str = "Library/Application Support/Google/Chrome/Default/Cookies";
+/// Linux Chrome 默认 profile 在配置根目录下的相对路径。
+const LINUX_CHROME_DB_IN_CONFIG: &str = "google-chrome/Default/Cookies";
 
 /// 一条原始 Chrome Cookie 行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,10 +31,44 @@ pub(crate) struct RawCookie {
     pub samesite: i64,
 }
 
-/// 解析 Chrome Cookies 数据库路径。
+/// 解析指定平台的 Chrome Cookies 数据库路径。
+///
+/// Linux 按 XDG 规范优先使用绝对路径 `XDG_CONFIG_HOME`，未设置或非绝对路径时回落到
+/// `~/.config`；macOS 路径不受影响。
+#[must_use]
+pub fn chrome_cookies_path_for(home: &Path, platform: ChromePlatform) -> PathBuf {
+    let xdg_config_home = if platform == ChromePlatform::Linux {
+        normalize_xdg_config_home(std::env::var_os("XDG_CONFIG_HOME"))
+    } else {
+        None
+    };
+    chrome_cookies_path_for_with_xdg(home, platform, xdg_config_home.as_deref())
+}
+
+fn chrome_cookies_path_for_with_xdg(
+    home: &Path,
+    platform: ChromePlatform,
+    xdg_config_home: Option<&Path>,
+) -> PathBuf {
+    match platform {
+        ChromePlatform::MacOs => home.join(MACOS_CHROME_DB_REL),
+        ChromePlatform::Linux => {
+            let config_root =
+                xdg_config_home.map_or_else(|| home.join(".config"), Path::to_path_buf);
+            config_root.join(LINUX_CHROME_DB_IN_CONFIG)
+        }
+    }
+}
+
+fn normalize_xdg_config_home(value: Option<OsString>) -> Option<PathBuf> {
+    let path = PathBuf::from(value?);
+    (!path.as_os_str().is_empty() && path.is_absolute()).then_some(path)
+}
+
+/// 解析当前平台的 Chrome Cookies 数据库路径。
 #[must_use]
 pub fn chrome_cookies_path(home: &Path) -> PathBuf {
-    home.join(DEFAULT_CHROME_DB_REL)
+    chrome_cookies_path_for(home, ChromePlatform::current())
 }
 
 /// 读取全部 Cookie 行（只读 + immutable，不阻塞运行中的 Chrome）。
@@ -87,6 +126,47 @@ fn sqlite_read_only_uri(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_platform_specific_paths() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            chrome_cookies_path_for_with_xdg(home, ChromePlatform::MacOs, None),
+            home.join("Library/Application Support/Google/Chrome/Default/Cookies")
+        );
+        assert_eq!(
+            chrome_cookies_path_for_with_xdg(home, ChromePlatform::Linux, None),
+            home.join(".config/google-chrome/Default/Cookies")
+        );
+    }
+
+    #[test]
+    fn linux_path_respects_absolute_xdg_config_home() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            chrome_cookies_path_for_with_xdg(
+                home,
+                ChromePlatform::Linux,
+                Some(Path::new("/xdg/config"))
+            ),
+            PathBuf::from("/xdg/config/google-chrome/Default/Cookies")
+        );
+        assert_eq!(
+            chrome_cookies_path_for_with_xdg(
+                home,
+                ChromePlatform::MacOs,
+                Some(Path::new("/xdg/config"))
+            ),
+            home.join("Library/Application Support/Google/Chrome/Default/Cookies")
+        );
+        assert_eq!(
+            normalize_xdg_config_home(Some(OsString::from("/xdg/config"))),
+            Some(PathBuf::from("/xdg/config"))
+        );
+        assert_eq!(normalize_xdg_config_home(Some(OsString::from("relative"))), None);
+        assert_eq!(normalize_xdg_config_home(Some(OsString::new())), None);
+        assert_eq!(normalize_xdg_config_home(None), None);
+    }
 
     #[test]
     fn sqlite_uri_encodes_spaces_and_query_chars() {

@@ -32,4 +32,5 @@
 | [0026](0026-abw-cdp-node-scheme.md) | `abw` 删除 `--remote` / `--node`，节点 Chrome 改用 `--cdp node://...`，停止自动注入 `--pin-tab` | 已接受 |
 | [0027](0027-cookie-source-event-watcher.md) | cookie source 改为事件驱动的 fs watcher（对齐 agentcookie） | 已接受 |
 | [0028](0028-cookie-pull-control-plane.md) | sink 主动补拉（pull）走控制面，`abw` 按 TTL 自动补拉 | 已接受 |
-| [0029](0029-native-chrome-cookie-reader.md) | 内置 macOS Chrome Cookie 读取与钥匙串授权（替换外部 agentcookie 二进制） | 已接受 |
+| [0029](0029-native-chrome-cookie-reader.md) | 内置 macOS Chrome Cookie 读取与钥匙串授权（替换外部 agentcookie 二进制；Linux 扩展见 0030） | 已接受 |
+| [0030](0030-linux-chrome-cookie-source.md) | Linux Chrome Cookie source 支持（Secret Service v11 + basic/v10） | 已接受 |

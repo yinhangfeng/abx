@@ -185,9 +185,9 @@ enum CookieAction {
         #[arg(long)]
         json: bool,
     },
-    /// 一次性完成 macOS 钥匙串授权并验证 Chrome Cookie 导出。
+    /// 验证 Chrome Cookie 导出并完成所需的钥匙串/系统 keyring 授权。
     #[command(
-        long_about = "一次性完成 macOS 钥匙串授权并验证 Chrome Cookie 导出：\n\n  1. 为 Chrome Safe Storage 设置 apple-tool partition（会提示输入一次登录密码）\n  2. 验证本机 Chrome Cookie 能通过内置读取器成功导出\n  3. 写入恢复状态，解除后台 source 导出暂停\n\n请在 macOS 交互终端中运行；登录密码仅用于本次授权，不会保存。"
+        long_about = "一次性验证 Chrome Cookie 导出并完成所需的钥匙串/系统 keyring 授权：\n\n  macOS：为 Chrome Safe Storage 设置 apple-tool partition（会提示输入一次登录密码），再验证本机 Chrome Cookie 导出；\n  Linux：无需输入登录密码，直接验证当前 Secret Service/keyring 可读并执行一次导出（v10/basic 不依赖 keyring）；\n  成功后写入恢复状态，解除后台 source 导出暂停。\n\n登录密码仅用于本次 macOS 授权，不会保存；不要在脚本或聊天中写入密码。"
     )]
     SetupKeychain,
 }
@@ -2170,8 +2170,9 @@ fn cmd_uninstall(dry_run: bool) -> ExitCode {
 }
 
 fn print_cookie_setup_help() {
-    println!(
-        "abx cookie setup-keychain\n\
+    if cfg!(target_os = "macos") {
+        println!(
+            "abx cookie setup-keychain\n\
 \n\
 一次性完成 macOS 钥匙串授权并验证 Chrome Cookie 导出：\n\
   1. 为 Chrome Safe Storage 设置 apple-tool partition（会在终端提示输入一次登录密码）\n\
@@ -2180,7 +2181,22 @@ fn print_cookie_setup_help() {
 \n\
 请在 macOS 交互终端中运行；不要把登录密码写入脚本或聊天。\n\
 （`abx agentcookie setup` 为兼容别名，已弃用，请改用 `abx cookie setup-keychain`。）"
-    );
+        );
+    } else if cfg!(target_os = "linux") {
+        println!(
+            "abx cookie setup-keychain\n\
+\n\
+验证 Linux 本机 Chrome Cookie 导出并解除后台 source 暂停：\n\
+  1. 无需输入登录密码；直接验证 Secret Service/keyring 可读并执行一次导出\n\
+  2. v10/basic（peanuts）Cookie 不依赖 keyring；v11 Cookie 需要已解锁的 Secret Service（GNOME Keyring/libsecret）\n\
+  3. 写入恢复状态，后台导出会自动恢复\n\
+\n\
+如提示 keyring 已锁定，请先在 Linux 桌面会话登录并解锁系统 keyring。\n\
+（`abx agentcookie setup` 为兼容别名，已弃用，请改用 `abx cookie setup-keychain`。）"
+        );
+    } else {
+        println!("abx cookie setup-keychain 仅支持 macOS/Linux（Chrome Cookie source 所在机器）。");
+    }
 }
 
 fn cmd_cookie_setup_keychain() -> ExitCode {

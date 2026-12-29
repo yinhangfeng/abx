@@ -169,7 +169,7 @@ pub fn extension_section() -> &'static str {
   - 两者互斥；省略节点选择器时不注入任何远端 Cookie，也不再默认使用首个/默认 source；此时普通命令不写注册表，只有当该 session 已有托管归属且确认已不活跃时才清理归属。
   - 其他 `--profile <name|path>` 原样透传给 agent-browser 作为本机 Chrome profile；与 `--state node:` / `--profile node:` 互斥。`default`、`@local` 与本机 `[node].id` 会被拒绝；旧 `--cookie-source` 选项与 `ABX_COOKIE_SOURCE` 环境变量已移除并提示迁移（退出码 2）。
 - 刷新时机与安全：显式 `--state node:` / `--profile node:` 会刷新对应 source 快照；state 权限 `0600`（目录 `0700`），托管 profile 目录 `0700`，错误/日志不打印 Cookie 值。默认 source 的兼容 state 为 `~/.cache/abx/state.json`；显式节点选择器与其他 source 的 state 为 `~/.cache/abx/states/<source-uid>.json`。两种显式节点模式的注册表均记录稳定 uid `cookieSource=<source-uid>`；profile 模式另记 `profile="node:<source-uid>"`。默认 `abx watch` / `abx inject --all-managed` 扫描全部 source 并按每条 managed session 的 `cookieSource` 精确注入（已知失败记 `source-unavailable`，未知来源记 `other-source`）；`--source <source-uid>` 保持单 source 模式。
-- 跨节点链路：source 节点（默认 macOS）的常驻 source worker 在 `send_cookie=on` 授权后，通过 abx 内置 Chrome Cookie 读取器读取本机 Chrome，经节点网络加密推送快照到 sink 的 sidecar；`abw` 自身不读取本机 Chrome。`send_cookie=off` 仍是出站边界。
+- 跨节点链路：source 节点（macOS 默认 source；Linux 需显式 `--cookie-sync source`）的常驻 source worker 在 `send_cookie=on` 授权后，通过 abx 内置 Chrome Cookie 读取器读取本机 Chrome，经节点网络加密推送快照到 sink 的 sidecar；`abw` 自身不读取本机 Chrome。`send_cookie=off` 仍是出站边界。
 - 同机使用 Chrome 登录态：使用 agent-browser 原生 `--profile <name|path>`（复制本机 Chrome profile 为临时只读快照，可用于独立 session；`abw` 原样透传），或 `--cdp <port|url>`/`--auto-connect` 连接运行中的 Chrome。原生 profile 不触发远端 Cookie 注入。
 - 关闭同步：`abw --no-cookie-sync open ...`；不读取/刷新/不注入 `--state`，该 session 记为 `disabled`；session 活跃或
   活跃状态未知时保留已有 `cookieSource`/`profile`，之后在同一 session 再用 `--state`/`--profile node:<uid>` 即恢复同步。
@@ -210,10 +210,10 @@ pub fn extension_section() -> &'static str {
 - 其他机器先在本地初始化为 node（默认角色，无需 `--hub`）：`abx init --as node`；
   再单独连接一个或多个 hub：`abx node hub add <hub-host>[:<port>]`（省略端口默认 7940；先握手读取 hub 当前显示名与稳定 uid，无需本地别名）。节点自动生成 `node_key` 并等待审批；
   在 hub 上执行 `abx hub pending` 查看申请，再执行 `abx hub approve <节点id>`，节点会自动拿到 token 上线
-  （无需手工复制 token 或 shared_secret）。Linux node 默认 cookie sink（内置 9998 sink + `abx watch`），macOS node 默认 cookie source
-  （由 abx 内置 Chrome Cookie 读取器读取本机 Chrome，`abx node` 内置 worker 加密推送，不安装外部服务）。添加 hub 默认仅入网，不同步登录态。
+  （无需手工复制 token 或 shared_secret）。Linux node 默认 cookie sink（内置 9998 sink + `abx watch`），也可用 `abx init --as node --cookie-sync source` 显式作为 source；macOS node 默认 cookie source
+  （两者均由 abx 内置 Chrome Cookie 读取器读取本机 Chrome，`abx node` 内置 worker 加密推送，不安装外部服务）。添加 hub 默认仅入网，不同步登录态。
   只有用户明确授权向指定目标共享登录态时，才在源节点用 `abx node peer list` 核对目标名称，
-  再执行 `abx node peer set <名称> --send-cookie on`（macOS source 首次开启时会在交互终端自动触发一次钥匙串授权；也可单独运行 `abx cookie setup-keychain`）；也可用 `abx node peer add <目标名> <hub>/<节点id>` 添加其他节点，
+  再执行 `abx node peer set <名称> --send-cookie on`（macOS source 首次开启时会在交互终端自动触发一次钥匙串授权；Linux source 不会强制弹密码，可用 `abx cookie setup-keychain` 验证；也可单独运行 `abx cookie setup-keychain`）；也可用 `abx node peer add <目标名> <hub>/<节点id>` 添加其他节点，
   用 `abx node peer set <目标名> --send-cookie on|off --allow-chrome on|off` 调整出站 cookie / 入站 Chrome 权限，
   `abx node peer on|off|remove <目标名>` 启停或删除。本机 Chrome 入站策略用 `abx node chrome-access [all|allowlist]` 查看/设置（默认 `all`）；
   `allowlist` 时仅放行已启用 `--allow-chrome on` 的来源节点。多个 source 推同一 sink 时各 source 快照独立保存；首个成功推送者仍记录为
@@ -231,14 +231,14 @@ pub fn extension_section() -> &'static str {
 
 - `abx doctor`：检查 agent-browser、内置 Chrome Cookie 读取环境（仅 source 节点跨节点推送需要）、默认 source sidecar / state 新鲜度、systemd/LaunchAgent、注册表、节点网络与 skill。
 - `abx status`：查看 state / sidecar 摘要、managed session 数与最后注入时间。
-- `abx cookie setup-keychain`：macOS source 节点一次性钥匙串授权并验证 Chrome Cookie 导出（`abx agentcookie setup` 仅保留为弃用兼容别名）。
+- `abx cookie setup-keychain`：验证 Chrome Cookie 导出并处理授权：macOS source 节点一次性钥匙串授权（输入登录密码）；Linux source 节点无需登录密码，直接验证当前 Secret Service/keyring 可读并导出（v11 需要已解锁的 GNOME Keyring/libsecret，v10/basic 无需 keyring；KDE KWallet 暂不支持）。`abx agentcookie setup` 仅保留为弃用兼容别名。
 - 同机 Chrome 登录态没进新浏览器：确认使用 agent-browser 原生 `--profile <name|path>`（如 `abw --profile Default --session <name> open <url>`；不要误写成 `--profile node:<source-uid>`，后者是托管远端 profile），用 `abw profiles` 查看可用 profile；`--cdp`/`--auto-connect` 连接已有 Chrome，不注入 Cookie，不能验证新浏览器登录态。跨节点登录态缺失先运行 `abx doctor` / `abx status --json` 检查 source worker、sidecar 与 state，并确认启动时显式指定 `abw --state node:<source-uid>` 或 `abw --profile node:<source-uid>`（省略不会注入）。
 
 ### 局限
 
 - 只同步 cookie：不包含 localStorage / IndexedDB / 缓存；`--state node:` 只在浏览器首次启动时加载。跨节点 sink 的 state 作为缓存保留在 `~/.cache/abx`，下一次 sync 覆盖，不随浏览器退出删除（`abx uninstall` 保留数据与缓存）。`--profile node:` 的托管 profile 持久化在 data 目录，启动前 bootstrap 最新快照且 watcher 通过 CDP 合并更新，远端同名 Cookie 覆盖本地、本地独有 Cookie 与非 Cookie 数据保留，远端删除不会自动传播；`abx uninstall` 不删除 profile。同机原生 `--profile` 使用 agent-browser 自己复制的 profile 只读快照，不会持续同步 Chrome 后续变化，也不能跨机器使用。
 - DBSC（设备绑定会话凭据）站点（如 Google）无法通过复制 cookie 获得登录态（新起浏览器即使带 Cookie 也可能需要重新登录）。
-- cookie source / sink 与节点网络由管理员通过 `abx init` 统一部署：Linux / hub 默认 cookie sink，macOS node 默认 cookie source；快照经节点网络加密推送，无 agentcookie 远程同步或 `shared_secret`。不同 node 的稳定 uid 不同，显示名重复不会共用 sink 的 source 目录；旧版按显示名目录保留，默认指针随首次新 uid 推送迁移。
+- cookie source / sink 与节点网络由管理员通过 `abx init` 统一部署：Linux / hub 默认 cookie sink，macOS node 默认 cookie source；Linux 可显式 `--cookie-sync source`（只读取本机 Google Chrome 默认 profile（Linux 数据库位于 `$XDG_CONFIG_HOME/google-chrome/Default/Cookies`，默认 `~/.config/google-chrome/...`；v10 用 `peanuts`，v11 用 Secret Service；KDE KWallet 暂不支持））；快照经节点网络加密推送，无 agentcookie 远程同步或 `shared_secret`。不同 node 的稳定 uid 不同，显示名重复不会共用 sink 的 source 目录；旧版按显示名目录保留，默认指针随首次新 uid 推送迁移。
 
 <!-- managed by abx -->
 "#

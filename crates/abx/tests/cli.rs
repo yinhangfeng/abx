@@ -2552,20 +2552,21 @@ fn agentcookie_setup_alias_help_prints_deprecation_and_new_command() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 #[test]
-fn cookie_setup_keychain_on_non_macos_reports_unsupported_platform() {
+fn cookie_setup_keychain_on_linux_verifies_export_and_reports_missing_db() {
     let home = tempfile::tempdir().unwrap();
     let out = abx(home.path()).args(["cookie", "setup-keychain"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("仅支持 macOS"), "{stderr}");
-    assert!(!home.path().join(".cache/abx/cookie-source-state.json").exists());
+    assert!(stderr.contains("导出验证失败"), "{stderr}");
+    assert!(stderr.contains("Chrome Cookies 数据库"), "{stderr}");
+    assert!(home.path().join(".cache/abx/cookie-source-state.json").exists());
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 #[test]
-fn agentcookie_setup_aliases_route_to_setup_keychain_and_report_unsupported_platform() {
+fn agentcookie_setup_aliases_route_to_setup_keychain_on_linux() {
     let home = tempfile::tempdir().unwrap();
     for args in [vec!["agentcookie", "setup"], vec!["agentcookie", "wizard", "set-keychain-access"]]
     {
@@ -2573,7 +2574,7 @@ fn agentcookie_setup_aliases_route_to_setup_keychain_and_report_unsupported_plat
         assert_eq!(out.status.code(), Some(1), "args={args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("已弃用"), "args={args:?}: {stderr}");
-        assert!(stderr.contains("仅支持 macOS"), "args={args:?}: {stderr}");
+        assert!(stderr.contains("导出验证失败"), "args={args:?}: {stderr}");
     }
 }
 
@@ -2737,10 +2738,10 @@ fn doctor_json_lists_expected_checks() {
         .collect();
     assert!(!names.contains(&"chrome-cookies"), "sink 节点不应检查 chrome-cookies: {names:?}");
 
-    // source 节点在非 macOS 或缺少 Chrome DB 时应给出平台/环境告警。
+    // source 节点在 macOS/Linux 但缺少 Chrome DB 时应给出环境告警。
     fs::write(
         home.path().join(".config/abx/config.toml"),
-        "[node]\nid = \"mac-1\"\ncookie_sync = \"source\"\n",
+        "[node]\nid = \"src-1\"\ncookie_sync = \"source\"\n",
     )
     .unwrap();
     let out = abx(home.path()).args(["doctor", "--json"]).output().unwrap();
@@ -2752,9 +2753,6 @@ fn doctor_json_lists_expected_checks() {
         .find(|c| c["name"] == "chrome-cookies")
         .expect("source 节点应包含 chrome-cookies 检查");
     assert_eq!(check["status"], "warn");
-    #[cfg(not(target_os = "macos"))]
-    assert!(check["detail"].as_str().unwrap().contains("仅支持 macOS"));
-    #[cfg(target_os = "macos")]
     assert!(check["detail"].as_str().unwrap().contains("Chrome Cookies 数据库"));
 }
 

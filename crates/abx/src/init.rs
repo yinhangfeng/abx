@@ -439,8 +439,10 @@ fn build_node_config(
             .map_err(|err| anyhow!("无效的 --advertise 地址 `{addr}`：{err}"))?;
     }
     let cookie_sync = resolve_cookie_mode(opts, is_hub, sys)?;
-    if cookie_sync == abx_core::config::CookieSyncMode::Source && !sys.is_macos() {
-        return Err(anyhow!("cookie source 仅支持 macOS（Google Chrome 所在机器）"));
+    if cookie_sync == abx_core::config::CookieSyncMode::Source
+        && !(sys.is_macos() || sys.is_linux())
+    {
+        return Err(anyhow!("cookie source 仅支持 macOS/Linux（需本机 Google Chrome）"));
     }
     for peer in &current.peers {
         templates::validate_peer_name(&peer.name).map_err(|err| anyhow!(err))?;
@@ -1050,8 +1052,8 @@ pub fn refresh_cookie_configuration(
             summary.action("cookie 同步已关闭，未创建/启动 cookie 服务");
         }
         abx_core::config::CookieSyncMode::Source => {
-            if !sys.is_macos() {
-                return Err(anyhow!("cookie source 仅支持 macOS（Google Chrome 所在机器）"));
+            if !(sys.is_macos() || sys.is_linux()) {
+                return Err(anyhow!("cookie source 仅支持 macOS/Linux（需本机 Google Chrome）"));
             }
             summary.action(format!(
                 "source 目标配置已更新（启用 {} 个），后台由 abx node 内置 Chrome Cookie 读取器自动生效",
@@ -1325,6 +1327,7 @@ mod tests {
         created_dirs: RefCell<Vec<PathBuf>>,
         commands: RefCell<Vec<String>>,
         is_macos: bool,
+        is_linux: bool,
         fail_systemctl: Cell<bool>,
         uid: Option<u32>,
         hostname: Option<String>,
@@ -1393,6 +1396,9 @@ mod tests {
         }
         fn is_macos(&self) -> bool {
             self.is_macos
+        }
+        fn is_linux(&self) -> bool {
+            self.is_linux
         }
         fn current_exe(&self) -> Result<PathBuf> {
             Ok(PathBuf::from("/fake/bin/abx"))
@@ -1479,7 +1485,8 @@ mod tests {
     fn init_node_linux_sink_installs_watch_only_and_no_agentcookie_sink() {
         let home = tempfile::tempdir().unwrap();
         let loaded = loaded_in(home.path());
-        let sys = FakeSys { hostname: Some("linux-1".into()), ..FakeSys::default() };
+        let sys =
+            FakeSys { hostname: Some("linux-1".into()), is_linux: true, ..FakeSys::default() };
         let summary = run_init_with(&loaded, &node_opts(), &sys).unwrap();
         let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
         assert_eq!(config.node.cookie_sync, CookieSyncMode::Sink);
@@ -1505,6 +1512,22 @@ mod tests {
         sys.commands.borrow_mut().clear();
         let second = run_init_with(&loaded, &node_opts(), &sys).unwrap();
         assert!(second.actions.iter().any(|a| a.contains("systemd 单元已是最新")));
+    }
+
+    #[test]
+    fn init_node_linux_source_installs_node_without_watch() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = loaded_in(home.path());
+        let sys = FakeSys { is_linux: true, ..FakeSys::default() };
+        let mut opts = node_opts();
+        opts.cookie_sync = Some("source".into());
+        let summary = run_init_with(&loaded, &opts, &sys).unwrap();
+        let config = Config::parse(&sys.get(&loaded.paths.config_path).unwrap()).unwrap();
+        assert_eq!(config.node.cookie_sync, CookieSyncMode::Source);
+        let unit_dir = home.path().join(".config/systemd/user");
+        assert!(sys.exists(&unit_dir.join(UNIT_ABX_NODE)));
+        assert!(!sys.exists(&unit_dir.join(UNIT_ABX_WATCH)));
+        assert!(summary.actions.iter().any(|a| a.contains("Chrome Cookie 读取由 abx 内置实现")));
     }
 
     #[test]
@@ -1639,6 +1662,18 @@ mod tests {
         loaded.config.node.cookie_sync = CookieSyncMode::Off;
         refresh_cookie_configuration(&loaded, &sys, false).unwrap();
         assert!(!sys.exists(&home.path().join(".config/systemd/user").join(UNIT_ABX_WATCH)));
+
+        // Linux source：允许刷新且不安装 watch。
+        loaded.config.node.cookie_sync = CookieSyncMode::Source;
+        let linux = FakeSys { is_linux: true, ..FakeSys::default() };
+        let summary = refresh_cookie_configuration(&loaded, &linux, false).unwrap();
+        assert!(summary.actions.iter().any(|a| a.contains("abx node 内置 Chrome Cookie 读取器")));
+        assert!(!linux.exists(&home.path().join(".config/systemd/user").join(UNIT_ABX_WATCH)));
+
+        // 既非 macOS 也非 Linux 时仍拒绝 source。
+        let other = FakeSys::default();
+        let err = refresh_cookie_configuration(&loaded, &other, false).unwrap_err();
+        assert!(format!("{err:#}").contains("仅支持 macOS/Linux"));
     }
 
     #[test]

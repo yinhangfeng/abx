@@ -69,6 +69,11 @@ pub trait System {
     /// 当前是否 macOS。
     fn is_macos(&self) -> bool;
 
+    /// 当前是否 Linux；用于平台能力判断（默认 false，真实实现按编译目标覆盖）。
+    fn is_linux(&self) -> bool {
+        false
+    }
+
     /// 当前可执行文件路径。
     ///
     /// # Errors
@@ -165,6 +170,10 @@ impl System for RealSystem {
 
     fn is_macos(&self) -> bool {
         cfg!(target_os = "macos")
+    }
+
+    fn is_linux(&self) -> bool {
+        cfg!(target_os = "linux")
     }
 
     fn current_exe(&self) -> Result<PathBuf> {

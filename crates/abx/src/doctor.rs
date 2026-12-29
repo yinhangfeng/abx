@@ -151,15 +151,15 @@ fn check_abw(path_env: Option<&OsStr>, sys: &dyn System, report: &mut DoctorRepo
 }
 
 fn check_chrome_cookie_source(loaded: &LoadedConfig, sys: &dyn System, report: &mut DoctorReport) {
-    if !sys.is_macos() {
+    if !(sys.is_macos() || sys.is_linux()) {
         report.push(
             "chrome-cookies",
             CheckStatus::Warn,
-            "cookie source 仅支持 macOS（Google Chrome 所在机器）",
+            "cookie source 仅支持 macOS/Linux（需本机 Google Chrome）",
         );
         return;
     }
-    if !sys.exists(Path::new("/usr/bin/security")) {
+    if sys.is_macos() && !sys.exists(Path::new("/usr/bin/security")) {
         report.push(
             "chrome-cookies",
             CheckStatus::Warn,
@@ -169,11 +169,15 @@ fn check_chrome_cookie_source(loaded: &LoadedConfig, sys: &dyn System, report: &
     }
     let db = crate::chrome_cookie::db::chrome_cookies_path(&loaded.paths.home);
     if sys.exists(&db) {
-        report.push(
-            "chrome-cookies",
-            CheckStatus::Ok,
-            format!("内置 Chrome Cookie 读取器就绪（{}）", db.display()),
-        );
+        let detail = if sys.is_macos() {
+            format!("内置 Chrome Cookie 读取器就绪（{}）", db.display())
+        } else {
+            format!(
+                "已找到 Chrome Cookies 数据库（{}；Linux 支持 Secret Service v11 与 basic/v10，v10 无需 keyring；system keyring 尚未探测，可用 `abx cookie setup-keychain` 验证）",
+                db.display()
+            )
+        };
+        report.push("chrome-cookies", CheckStatus::Ok, detail);
     } else {
         report.push(
             "chrome-cookies",
@@ -195,8 +199,8 @@ fn check_cookie_source_state(loaded: &LoadedConfig, sys: &dyn System, report: &m
                     "cookie-source",
                     CheckStatus::Warn,
                     format!(
-                        "后台导出已暂停，等待钥匙串授权：{}（{}）",
-                        state.last_error.as_deref().unwrap_or("需要 macOS 钥匙串授权"),
+                        "Chrome Cookie 导出需要钥匙串/系统 keyring 授权：{}（{}）",
+                        state.last_error.as_deref().unwrap_or("需要钥匙串/系统 keyring 授权"),
                         state.hint.as_deref().unwrap_or(KEYCHAIN_AUTH_HINT)
                     ),
                 ),
@@ -660,6 +664,7 @@ mod tests {
         files: RefCell<BTreeMap<PathBuf, String>>,
         outputs: RefCell<BTreeMap<String, CommandOutput>>,
         is_macos: bool,
+        is_linux: bool,
     }
 
     impl System for FakeSys {
@@ -690,6 +695,9 @@ mod tests {
         fn is_macos(&self) -> bool {
             self.is_macos
         }
+        fn is_linux(&self) -> bool {
+            self.is_linux
+        }
         fn current_exe(&self) -> Result<PathBuf> {
             Ok(PathBuf::from("/tmp/abx"))
         }
@@ -718,6 +726,7 @@ mod tests {
             files: RefCell::new(BTreeMap::new()),
             outputs: RefCell::new(BTreeMap::new()),
             is_macos: false,
+            is_linux: false,
         };
         let report = run_doctor_with(&loaded, None, &sys);
         let names: Vec<&str> = report.checks.iter().map(|c| c.name.as_str()).collect();
@@ -744,12 +753,41 @@ mod tests {
     }
 
     #[test]
+    fn doctor_checks_linux_source_chrome_cookies() {
+        let home = tempfile::tempdir().unwrap();
+        let mut source = loaded(home.path());
+        source.config.node.cookie_sync = CookieSyncMode::Source;
+        let mut files = BTreeMap::new();
+        files.insert(
+            crate::chrome_cookie::db::chrome_cookies_path(&source.paths.home),
+            String::new(),
+        );
+        let linux_sys = FakeSys {
+            files: RefCell::new(files),
+            outputs: RefCell::new(BTreeMap::new()),
+            is_macos: false,
+            is_linux: true,
+        };
+        let report = run_doctor_with(&source, None, &linux_sys);
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "chrome-cookies")
+            .expect("Linux source 应检查 chrome-cookies");
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(check.detail.contains("Secret Service"), "{}", check.detail);
+        assert!(check.detail.contains("尚未探测"), "{}", check.detail);
+        assert!(check.detail.contains("abx cookie setup-keychain"), "{}", check.detail);
+    }
+
+    #[test]
     fn doctor_checks_chrome_cookies_only_for_source_nodes() {
         let home = tempfile::tempdir().unwrap();
         let sys = FakeSys {
             files: RefCell::new(BTreeMap::new()),
             outputs: RefCell::new(BTreeMap::new()),
             is_macos: false,
+            is_linux: false,
         };
         for mode in [CookieSyncMode::Sink, CookieSyncMode::Off] {
             let mut loaded = loaded(home.path());
@@ -772,7 +810,7 @@ mod tests {
             .find(|c| c.name == "chrome-cookies")
             .expect("source 应检查 chrome-cookies");
         assert_eq!(check.status, CheckStatus::Warn);
-        assert!(check.detail.contains("仅支持 macOS"), "{}", check.detail);
+        assert!(check.detail.contains("仅支持 macOS/Linux"), "{}", check.detail);
 
         // macOS source：`/usr/bin/security` 与 Chrome DB 都存在时通过。
         let mut files = BTreeMap::new();
@@ -785,6 +823,7 @@ mod tests {
             files: RefCell::new(files),
             outputs: RefCell::new(BTreeMap::new()),
             is_macos: true,
+            is_linux: false,
         };
         let report = run_doctor_with(&source, None, &mac_sys);
         let check = report
@@ -805,6 +844,7 @@ mod tests {
             files: RefCell::new(files),
             outputs: RefCell::new(BTreeMap::new()),
             is_macos: true,
+            is_linux: false,
         };
         let report = run_doctor_with(&source, None, &mac_without_security);
         let check = report
@@ -822,6 +862,7 @@ mod tests {
             files: RefCell::new(files),
             outputs: RefCell::new(BTreeMap::new()),
             is_macos: true,
+            is_linux: false,
         };
         let report = run_doctor_with(&source, None, &mac_without_db);
         let check = report
@@ -858,6 +899,7 @@ mod tests {
             )])),
             outputs: RefCell::new(BTreeMap::new()),
             is_macos: false,
+            is_linux: false,
         };
         let report = run_doctor_with(&source, None, &sys);
         let check = report
@@ -867,7 +909,7 @@ mod tests {
             .expect("source 有暂停状态时应出现 cookie-source 检查");
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.detail.contains("abx cookie setup-keychain"), "{}", check.detail);
-        assert!(check.detail.contains("已暂停"), "{}", check.detail);
+        assert!(check.detail.contains("需要钥匙串/系统 keyring 授权"), "{}", check.detail);
     }
 
     #[cfg(unix)]
@@ -949,8 +991,12 @@ mod tests {
                 stderr: String::new(),
             },
         );
-        let sys =
-            FakeSys { files: RefCell::new(files), outputs: RefCell::new(outputs), is_macos: true };
+        let sys = FakeSys {
+            files: RefCell::new(files),
+            outputs: RefCell::new(outputs),
+            is_macos: true,
+            is_linux: false,
+        };
         let report = run_doctor_with(&loaded, None, &sys);
         let service = report.checks.iter().find(|c| c.name == "service").unwrap();
         assert_eq!(service.status, CheckStatus::Ok, "{}", service.detail);
@@ -979,8 +1025,12 @@ mod tests {
                 },
             );
         }
-        let sys =
-            FakeSys { files: RefCell::new(files), outputs: RefCell::new(outputs), is_macos: false };
+        let sys = FakeSys {
+            files: RefCell::new(files),
+            outputs: RefCell::new(outputs),
+            is_macos: false,
+            is_linux: false,
+        };
         let report = run_doctor_with(&loaded, None, &sys);
         let service = report.checks.iter().find(|c| c.name == "service").unwrap();
         assert_eq!(service.status, CheckStatus::Ok, "{}", service.detail);
@@ -997,6 +1047,7 @@ mod tests {
             files: RefCell::new(BTreeMap::new()),
             outputs: RefCell::new(BTreeMap::new()),
             is_macos: false,
+            is_linux: false,
         };
         let report = run_doctor_with(&loaded, None, &sys);
         let node = report.checks.iter().find(|c| c.name == "node").unwrap();
@@ -1025,6 +1076,7 @@ mod tests {
             files: RefCell::new(BTreeMap::new()),
             outputs: RefCell::new(BTreeMap::new()),
             is_macos: false,
+            is_linux: false,
         };
         let mut report = DoctorReport { checks: Vec::new() };
         check_node(&loaded, &sys, &mut report);

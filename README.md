@@ -39,7 +39,7 @@ Cargo：
 cargo install abx --locked
 ```
 
-需要 Rust 1.89+（edition 2024）与 C 编译器（构建 bundled rusqlite）。Chrome Cookie source 仅支持装有本机 Google Chrome 的 macOS 机器；abx 已内置读取与解密实现，不再下载或调用外部 `agentcookie` 二进制。
+需要 Rust 1.89+（edition 2024）与 C 编译器（构建 bundled rusqlite）。Chrome Cookie source 支持装有本机 Google Chrome 默认 profile 的 macOS 与 Linux 机器（Linux 默认仍是 sink，需显式 `--cookie-sync source`；Linux v11 依赖已解锁的 Secret Service，KDE KWallet 暂不支持）；abx 已内置读取与解密实现，不再下载或调用外部 `agentcookie` 二进制。
 
 从源码构建：`cargo build --release --workspace`，产物为 `target/release/abx` 与 `target/release/abw`。
 
@@ -74,6 +74,18 @@ abx node peer list                       # 查看自动创建的 hub peer
 abx node peer set <hub-name> --send-cookie on
 # 交互终端首次开启会触发一次钥匙串授权；非交互终端或提前授权可运行 abx cookie setup-keychain
 ```
+
+Linux 也可作为 source（Linux node 默认是 sink，需要显式指定）：
+
+```bash
+abx init --as node --cookie-sync source --description "Linux 工作机：Figma / Slack / GitHub"
+abx node hub add 10.66.0.5
+abx node peer list
+abx node peer set <hub-name> --send-cookie on
+# 可选：运行 abx cookie setup-keychain 验证导出（Linux 无需登录密码）
+```
+
+Linux source 读取 `$XDG_CONFIG_HOME/google-chrome/Default/Cookies`（未设置或非绝对路径时回落 `~/.config/google-chrome/Default/Cookies`）：`v10`/basic Cookie 使用 `peanuts` 派生密钥，不依赖 keyring；`v11` Cookie 使用 Secret Service（GNOME Keyring/libsecret，需已解锁）保存的 Safe Storage 密钥。KDE KWallet 暂不支持。
 
 说明可随时用 `abx node describe "..."` 修改、`abx node describe` 查看、`abx node describe --clear` 清空；保存后会自动重启本机 `abx-node` / `abx-hub` 以广播新说明。省略 `--description` 时保留原值。
 
@@ -160,7 +172,7 @@ hub 负责审批、节点发现和直连失败时的中继；它默认同时是 
 | 角色 | 默认监听 | 默认 cookie_sync | 常驻服务 |
 | --- | --- | --- | --- |
 | `hub` | `0.0.0.0:7940` | `sink` | `abx-hub`（sink 时另有 `abx-watch`） |
-| `node`（Linux） | `127.0.0.1:7940` | `sink` | `abx-node` + `abx-watch` |
+| `node`（Linux） | `127.0.0.1:7940` | `sink`（可显式 `--cookie-sync source`） | `abx-node` + `abx-watch` |
 | `node`（macOS） | `127.0.0.1:7940` | `source` | `abx-node` |
 
 - `abx init --as hub|node` 负责本机角色与服务；`abx node hub add <host[:port]>` 只负责连接 hub，不授予 Cookie 推送权限。
@@ -339,10 +351,10 @@ chrome_access = "all"   # all | allowlist
 
 - **升级后先跑 `abx doctor`**：核对 PATH 中实际命中的 `abw` 及版本。早期 alpha 版本不会删除旧的 `~/.local/bin/abw`；用 `which -a abw` 检查所有入口，删掉旧副本或调整 PATH，不要直接覆盖来源不明的程序。
 - **`service` warn**：容器/WSL 可能没有 systemd user bus；按提示手工执行 `systemctl --user daemon-reload` 和 `enable --now`。unit 内 PATH 是通用默认值，agent-browser 装在 nvm 等目录时需改 `Environment=PATH=...` 或设置 `ABX_AGENT_BROWSER`。
-- **`abx cookie setup-keychain` 仅支持 macOS**：Chrome Cookie source 只能在装有 Google Chrome 的 macOS 机器上工作；Linux/hub sink 节点不需要读取本机 Chrome Cookie。
-- **`chrome-cookies` / `cookie-source` warn**：确认 source 是 macOS、已安装 Google Chrome 且存在默认 profile 的 Cookies 数据库；若 `cookieSourceState.status` 为 `needs_authorization`，在交互终端运行 `abx cookie setup-keychain`，成功后状态写回 `ok`，无需重启服务。
+- **`abx cookie setup-keychain` 平台差异**：macOS 会提示一次登录密码为 `Chrome Safe Storage` 设置 partition 并验证导出；Linux 不输入密码，直接验证当前 Secret Service/keyring 可读并执行一次导出。Chrome Cookie source 支持 macOS 与 Linux（Linux node 默认是 sink，需 `abx init --cookie-sync source` 显式开启）；hub/sink 节点不需要读取本机 Chrome Cookie。
+- **`chrome-cookies` / `cookie-source` warn**：确认 source 是 macOS 或 Linux、已安装 Google Chrome 且存在默认 profile 的 Cookies 数据库；若 `cookieSourceState.status` 为 `needs_authorization`，macOS 在交互终端运行 `abx cookie setup-keychain` 输入登录密码；Linux 先解锁桌面会话的 GNOME Keyring/libsecret（KDE KWallet 暂不支持）；解锁后后台会自动重试，也可运行 `abx cookie setup-keychain`（无需密码）立即验证，成功后状态写回 `ok`，无需重启服务。
 - **`abx agentcookie` 已移除**：`abx` 已内置 Chrome Cookie 读取器；旧 `abx agentcookie setup` / `wizard set-keychain-access` 仅保留为弃用兼容别名，会提示改用 `abx cookie setup-keychain`；旧的 `ABX_AGENTCOOKIE*` 环境变量会被忽略并打印弃用告警。
-- **内置读取器已知限制**：只读取 Chrome 默认 profile 的 `Default/Cookies`（`immutable=1` 只读打开，不读未 checkpoint 的 WAL）；单条 Cookie 解密失败会跳过并告警，不影响其余条目；授权通过 `/usr/bin/security` CLI 传递密码，进程列表短暂可见，请只在可信本机运行。
+- **内置读取器已知限制**：只读取 Google Chrome 默认 profile 的 `Default/Cookies`（macOS `~/Library/Application Support/...`、Linux `$XDG_CONFIG_HOME/google-chrome/...`，默认 `~/.config/google-chrome/...`；`immutable=1` 只读打开，不读未 checkpoint 的 WAL）；单条 Cookie 解密失败会跳过并告警，不影响其余条目；macOS 授权通过 `/usr/bin/security` CLI 传递密码，进程列表短暂可见；Linux v11 依赖 Secret Service（GNOME Keyring/libsecret），KDE KWallet 暂不支持，v10/basic 无需 keyring。请只在可信本机运行。
 - **登录态没同步**：确认 source 的 `abx-node` 在跑、`abx node peer list` 中 `enabled=on` 且 `send_cookie=on`、hub token 已配置；确认 sink 的 `cookie_sync="sink"` 且 `abx-watch` active。
 - **确认快照与补推**：用 `abx status` / `abw cookie-sources` 查看快照时间，用 `abx cookie pull --node <uid>` 让 source 补推。
 - **`abw --cdp node://...` 连不上**：先 `abw nodes --all` 看在线/允许/Chrome 监听/原因；确认节点已审批、目标 Chrome 已开启远程调试。Chrome 144+ 可能需要在目标机器点「允许」。多 hub 时用 `--cdp node://<hub>/<id>` 指定路由。
@@ -359,7 +371,7 @@ just test         # cargo nextest run --workspace --all-features
 just lint
 ```
 
-当前测试 382 个（`abx-core` 81、`abx` lib 204、`abx` bin 2、CLI 集成 93、uid 边界 2）。npm 打包演练（无需登录，仅 dry-run）：
+当前测试 398 个（`abx-core` 81、`abx` lib 220、`abx` bin 2、CLI 集成 93、uid 边界 2）。npm 打包演练（无需登录，仅 dry-run）：
 
 ```bash
 cd npm/abx-cli && npm pack --dry-run

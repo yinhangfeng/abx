@@ -1,5 +1,6 @@
 //! macOS 钥匙串访问：通过 `/usr/bin/security` 读取 Chrome Safe Storage 密码并执行
-//! 一次性 partition 授权（含重复条目合并）。
+//! 一次性 partition 授权（含重复条目合并）；Linux Secret Service 读取实现在
+//! `linux_keyring` 模块。
 //!
 //! 已知限制：`security` CLI 只支持通过 `-k`/`-w` 参数传密码，调用瞬间本机其他用户
 //! 可能通过 `ps` 看到；当前不清零 `String` 内的密码副本（仅尽快释放）。
@@ -74,22 +75,25 @@ pub enum KeychainError {
     /// 未授权访问（User interaction is not allowed）。
     #[error("钥匙串未授权访问 Chrome Safe Storage（User interaction is not allowed）")]
     NoGrant,
-    /// 登录钥匙串已锁定。
-    #[error("登录钥匙串已锁定")]
+    /// 登录钥匙串/系统 keyring 已锁定。
+    #[error("钥匙串/系统 keyring 已锁定")]
     Locked,
     /// 未找到 Chrome Safe Storage 条目。
     #[error("未找到 Chrome Safe Storage 钥匙串条目（请确认 Chrome 已在本机运行过）")]
     MissingItem,
-    /// 其它 `security` 命令失败（错误文本已脱敏，不含密码）。
-    #[error("Keychain 操作失败: {0}")]
+    /// 其它 `security` / Secret Service 命令失败（错误文本已脱敏，不含密码）。
+    #[error("Keychain/Secret Service 操作失败: {0}")]
     CommandFailed(String),
-    /// 当前平台不支持 macOS 钥匙串。
-    #[error("当前平台不支持 macOS 钥匙串（仅 macOS Chrome Cookie source 可用）")]
+    /// Linux Secret Service 或会话总线不可用。
+    #[error("Linux Secret Service 不可用: {0}")]
+    SecretServiceUnavailable(String),
+    /// 当前平台不支持 Chrome Safe Storage 读取。
+    #[error("当前平台不支持 Chrome Safe Storage 读取（仅 macOS/Linux Chrome Cookie source 可用）")]
     UnsupportedPlatform,
 }
 
 impl KeychainError {
-    /// 是否应归类为“需要用户一次性授权”，从而暂停后台导出。
+    /// 是否应归类为“需要用户授权/解锁”（macOS 据此暂停后台导出，Linux 仅记录状态并自动重试）。
     #[must_use]
     pub const fn is_needs_authorization(&self) -> bool {
         matches!(self, Self::Timeout | Self::NoGrant | Self::Locked)
