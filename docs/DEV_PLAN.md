@@ -504,3 +504,13 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] 测试：全量 358 项全绿（abx-core 81、abx lib 184、bin 2、CLI 89、uid 边界 2）；新增配置校验、注册表说明更新与 `abw nodes` 端到端断言。
 - [x] 文档：README / DESIGN / SKILL / DEV_PLAN 同步。
 - [x] 打 tag `v0.2.0-alpha.26`、发布并校验 npm/GitHub Release/crates.io（npm `alpha` 指向 alpha.26，四平台子包可见；linux-x64 产物 sha256 与 `abx/abw --version` 校验通过）。
+
+
+### v0.2.0-alpha.27 内置 Chrome Cookie 读取与钥匙串授权（2026-12-29）
+
+- [x] 内置 `chrome_cookie` 模块（SQLite 只读 + Chrome v10 解密 + DBSC 过滤 + `/usr/bin/security` 钥匙串授权/partition/重复条目合并），移除外部 `agentcookie` 二进制、下载校验、透传与 `ABX_AGENTCOOKIE*` 环境变量（设置时告警忽略）。
+- [x] 新增 `abx cookie setup-keychain` 与旧 `abx agentcookie setup` / `wizard set-keychain-access` 弃用别名；分区授权失败回写 `needs_authorization`/`error`，密码脱敏，平台/非交互退出码覆盖。
+- [x] 单条 Cookie 解密失败跳过并告警；SQLite 列 NULL 防御；DBSC host 尾部点号/单段 TLD 修正；source 状态读改写加锁；真实非 GUI `security` 退出码 36 归类 `Locked`。
+- [x] `abx doctor`/`status`/`init`/systemd 模板与文档同步；ADR 0029 记录。
+- [x] 测试：全量 382 项全绿（abx-core 81、abx lib 204、bin 2、CLI 93、uid 边界 2）；Mac 真机全量测试、真实钥匙串/Chrome 导出（39 条）与暂停状态验证通过。
+- [ ] 打 tag `v0.2.0-alpha.27`、发布并校验 npm/GitHub Release/crates.io。

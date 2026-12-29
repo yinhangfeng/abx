@@ -2,7 +2,7 @@
 
 Agent Browser eXtension Kit：把一台机器上的 Chrome 登录态由 abx 内置的 Chrome Cookie 读取器在本机导出，经 abx 节点网络加密同步到其他机器，供 [agent-browser](https://github.com/vercel-labs/agent-browser) 复用；同时提供远程 Chrome、session 隔离与 skill 安装。
 
-> 当前发布：**v0.2.0-alpha.26**（预发布，接口仍可能调整）。v0.2 已实现 hub/node 节点网络、Cookie 同步、远程 Chrome、节点说明与 `abw --cdp node://`；`just check` 全链路通过。
+> 当前发布：**v0.2.0-alpha.27**（预发布，接口仍可能调整）。v0.2 已实现 hub/node 节点网络、Cookie 同步、内置 Chrome Cookie 读取与钥匙串授权、远程 Chrome、节点说明与 `abw --cdp node://`；`just check` 全链路通过。
 >
 > 产品需求见 [docs/PRD.md](docs/PRD.md)，实现契约与架构见 [docs/DESIGN.md](docs/DESIGN.md)，开发计划见 [docs/DEV_PLAN.md](docs/DEV_PLAN.md)，决策记录见 [docs/adr/](docs/adr/)，开发约定见 [AGENTS.md](AGENTS.md)。
 
@@ -34,7 +34,7 @@ abw --version
 Cargo：
 
 ```bash
-cargo install abx --version 0.2.0-alpha.26 --locked
+cargo install abx --version 0.2.0-alpha.27 --locked
 ```
 
 需要 Rust 1.89+（edition 2024）与 C 编译器（构建 bundled rusqlite）。Chrome Cookie source 仅支持 macOS（及本机 Google Chrome）；abx 已内置读取与解密实现，不再下载或调用外部 `agentcookie` 二进制。
