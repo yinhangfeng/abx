@@ -519,4 +519,4 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 
 - [x] 基于 `v0.2.0-alpha.27` 发布首个正式版：根 `Cargo.toml`、`crates/abx/Cargo.toml`、`Cargo.lock`、README 与 npm 发布说明同步到 `0.2.0`。
 - [x] 全量校验 `just check` 通过（382 项测试：abx-core 81、abx lib 204、bin 2、CLI 93、uid 边界 2）。
-- [ ] 打 tag `v0.2.0`、发布并校验 npm `latest`/GitHub Release/crates.io。
+- [x] 打 tag `v0.2.0`、发布并校验 npm `latest`/GitHub Release/crates.io（npm `latest` 指向 0.2.0、四平台子包可见；GitHub Release 为正式版且含 8 个资产；linux-x64 产物 sha256 与 `abx/abw --version` 校验通过）。
