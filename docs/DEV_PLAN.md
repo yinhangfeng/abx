@@ -520,3 +520,11 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] 基于 `v0.2.0-alpha.27` 发布首个正式版：根 `Cargo.toml`、`crates/abx/Cargo.toml`、`Cargo.lock`、README 与 npm 发布说明同步到 `0.2.0`。
 - [x] 全量校验 `just check` 通过（382 项测试：abx-core 81、abx lib 204、bin 2、CLI 93、uid 边界 2）。
 - [x] 打 tag `v0.2.0`、发布并校验 npm `latest`/GitHub Release/crates.io（npm `latest` 指向 0.2.0、四平台子包可见；GitHub Release 为正式版且含 8 个资产；linux-x64 产物 sha256 与 `abx/abw --version` 校验通过）。
+
+### v0.3.0 Linux Chrome Cookie source（2026-12-30）
+
+- [x] Linux 可作为 Chrome Cookie source：支持 `$XDG_CONFIG_HOME/google-chrome/Default/Cookies`（默认 `~/.config`）、`v10`/basic（`peanuts`）与 `v11`（Secret Service）解密、DBSC 过滤；Linux node 默认仍为 sink，需显式 `--cookie-sync source`。
+- [x] Secret Service 读取增加 10 秒总超时与 zbus 方法超时，`ServiceUnknown`/`NameHasNoOwner` 映射为不可用；`chrome`/`chromium` 条目选择兜底并排除 `Control` 标签。
+- [x] Linux `needs_authorization` 不暂停后台，keyring 解锁后按事件/baseline 自动恢复；`doctor`/CLI/内置 skill/README/PRD/DESIGN/ADR 0030 同步。
+- [x] 全量 `just check` 通过（398 项测试：abx-core 81、abx lib 220、abx bin 2、CLI 集成 93、uid 边界 2）。
+- [ ] 打 tag `v0.3.0`、发布并校验 npm/GitHub Release/crates.io。
