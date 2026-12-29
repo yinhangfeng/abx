@@ -513,4 +513,4 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] 单条 Cookie 解密失败跳过并告警；SQLite 列 NULL 防御；DBSC host 尾部点号/单段 TLD 修正；source 状态读改写加锁；真实非 GUI `security` 退出码 36 归类 `Locked`。
 - [x] `abx doctor`/`status`/`init`/systemd 模板与文档同步；ADR 0029 记录。
 - [x] 测试：全量 382 项全绿（abx-core 81、abx lib 204、bin 2、CLI 93、uid 边界 2）；Mac 真机全量测试、真实钥匙串/Chrome 导出（39 条）与暂停状态验证通过。
-- [ ] 打 tag `v0.2.0-alpha.27`、发布并校验 npm/GitHub Release/crates.io。
+- [x] 打 tag `v0.2.0-alpha.27`、发布并校验 npm/GitHub Release/crates.io（npm `alpha` 指向 alpha.27，四平台子包可见；linux-x64 产物 sha256 与 `abx/abw --version` 校验通过）。
