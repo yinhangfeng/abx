@@ -67,6 +67,7 @@ for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
   pkgdir="$WORK/abx-cli-$platform"
   mkdir -p "$pkgdir/bin"
   cp "$manifest" "$pkgdir/package.json"
+  cp "$ROOT/README.md" "$pkgdir/README.md"
   cp "$src/abx" "$src/abw" "$pkgdir/bin/"
   chmod +x "$pkgdir/bin/abx" "$pkgdir/bin/abw"
   set_package_version "$pkgdir/package.json" "$VERSION"
@@ -77,6 +78,7 @@ done
 # 2) 主包：JS shim + optionalDependencies 指向平台子包。
 pkgdir="$WORK/abx-cli"
 cp -R "$ROOT/npm/abx-cli" "$pkgdir"
+cp "$ROOT/README.md" "$pkgdir/README.md"
 set_package_version "$pkgdir/package.json" "$VERSION"
 echo "== publish abx-cli@$VERSION (dist-tag: $DIST_TAG) =="
 publish_dir "$pkgdir"

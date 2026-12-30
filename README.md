@@ -6,7 +6,7 @@ Agent Browser eXtension Kit：把一台机器上的 Chrome 登录态由 abx 内�
 
 > 已实现 hub/node 节点网络、Cookie 同步、内置 Chrome Cookie 读取与钥匙串授权、远程 Chrome、节点说明与 `abw --cdp node://`；`just check` 全链路通过。
 >
-> 产品需求见 [docs/PRD.md](docs/PRD.md)，实现契约与架构见 [docs/DESIGN.md](docs/DESIGN.md)，开发计划见 [docs/DEV_PLAN.md](docs/DEV_PLAN.md)，决策记录见 [docs/adr/](docs/adr/)，开发约定见 [AGENTS.md](AGENTS.md)。
+> 产品需求见 [docs/PRD.md](https://github.com/yinhangfeng/abx/blob/main/docs/PRD.md)，实现契约与架构见 [docs/DESIGN.md](https://github.com/yinhangfeng/abx/blob/main/docs/DESIGN.md)，开发计划见 [docs/DEV_PLAN.md](https://github.com/yinhangfeng/abx/blob/main/docs/DEV_PLAN.md)，决策记录见 [docs/adr/](https://github.com/yinhangfeng/abx/tree/main/docs/adr)，开发约定见 [AGENTS.md](https://github.com/yinhangfeng/abx/blob/main/AGENTS.md)。
 
 ## 两个命令
 
