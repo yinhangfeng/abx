@@ -534,4 +534,4 @@ Mac Chrome 9222（Allow remote debugging）◀── ssh -R（abx remote up，Ma
 - [x] `scripts/publish-npm.sh` 在平台子包与主包临时目录中复制根目录 `README.md`；根 README 的文档链接改为 GitHub 绝对地址，避免 npm 包页链接失效。
 - [x] 临时产物 dry-run 确认 5 个 npm 包均包含 `README.md`（约 26.2 kB）。
 - [x] 全量 `just check` 通过（398 项测试：abx-core 81、abx lib 220、abx bin 2、CLI 集成 93、uid 边界 2）。
-- [ ] 打 tag `v0.3.1`、发布并校验 npm/GitHub Release/crates.io（含 npm 包页 readme 非空）。
+- [x] 打 tag `v0.3.1`、发布并校验 npm/GitHub Release/crates.io（npm `latest` 指向 0.3.1、四平台子包可见，顶层 readme 18799 字符且主包 tarball 含 `README.md`；GitHub Release 为正式版且含 8 个资产；crates.io 两包 0.3.1 可见；linux-x64 产物 sha256 与 `abx/abw --version` 校验通过）。
