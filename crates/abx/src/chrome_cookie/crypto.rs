@@ -5,13 +5,13 @@
 //! `peanuts`、`v11` 使用系统 keyring 中的 Safe Storage 密钥，二者均为 1 次迭代。
 
 use aes::Aes128;
-use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use pbkdf2::pbkdf2_hmac;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 #[cfg(test)]
-use cbc::cipher::BlockEncryptMut;
+use cbc::cipher::BlockModeEncrypt;
 
 use super::ChromePlatform;
 
@@ -105,8 +105,7 @@ pub fn decrypt_cookie_value(
     let mut buf = body.to_vec();
     let decryptor =
         cbc::Decryptor::<Aes128>::new_from_slices(key, &IV).map_err(|_| CryptoError::Decrypt)?;
-    let plain =
-        decryptor.decrypt_padded_mut::<Pkcs7>(&mut buf).map_err(|_| CryptoError::Decrypt)?;
+    let plain = decryptor.decrypt_padded::<Pkcs7>(&mut buf).map_err(|_| CryptoError::Decrypt)?;
     let plain = strip_host_bound_prefix(plain, host_key);
     Ok(String::from_utf8_lossy(plain).into_owned())
 }
@@ -143,7 +142,7 @@ pub(crate) fn encrypt_with_prefix(
     let mut buf = vec![0u8; plain_len + 16];
     buf[..plain_len].copy_from_slice(&plain);
     let encryptor = cbc::Encryptor::<Aes128>::new_from_slices(key, &IV).unwrap();
-    let ciphertext = encryptor.encrypt_padded_mut::<Pkcs7>(&mut buf, plain_len).unwrap();
+    let ciphertext = encryptor.encrypt_padded::<Pkcs7>(&mut buf, plain_len).unwrap();
     let mut out = prefix.bytes().to_vec();
     out.extend_from_slice(ciphertext);
     out

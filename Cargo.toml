@@ -14,16 +14,16 @@ keywords = ["agent", "browser", "cookie", "cli", "automation"]
 categories = ["command-line-utilities"]
 
 [workspace.dependencies]
-aes = "0.8"
+aes = "0.9"
 anyhow = "1"
-cbc = "0.1"
+cbc = "0.2"
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha1 = "0.10"
-sha2 = "0.10"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-rpassword = "7"
+sha1 = "0.11"
+sha2 = "0.11"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+rpassword = "8"
 secret-service = { version = "6", features = ["crypto-rust"] }
 zbus = { version = "6", default-features = false }
 socket2 = "0.6"
