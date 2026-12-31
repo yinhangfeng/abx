@@ -47,5 +47,5 @@ export 期间数据库再变化时设置 `retry_export`，下一轮重新导出�
 
 - 正常静默时 source 每 30 秒才做一次轻量 stat，Chrome 写入后最多 500ms debounce + 30 秒节流窗口内推送。
 - 实时性上限从“3 秒轮询”变为“30 秒最小推送间隔”；需要立即刷新时由 sink 侧 pull（ADR 0028）绕过节流。
-- 新增依赖 `notify 8`；当前工具链 Rust 1.89，`notify 9` 需要 1.91，暂不升级。
+- 依赖 `notify`（MSRV 升至 1.91 后由 8 升级到 9）。
 - 旧 `cookie_sync::run_source_worker` 已删除；`source_worker_tick` 仅保留为测试用的历史轮询回归路径，生产入口只有 `cookie_watch`。

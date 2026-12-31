@@ -20,6 +20,8 @@ allow = [
   "Zlib",
   # notify 8.x 采用 CC0-1.0（公共领域贡献），没有附加署名/ copyleft 义务。
   "CC0-1.0",
+  # notify 9 引入的 xxhash-rust 采用 BSL-1.0（Boost Software License 1.0，宽松许可）。
+  "BSL-1.0",
 ]
 confidence-threshold = 0.9
 
