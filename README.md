@@ -39,7 +39,7 @@ Cargo：
 cargo install abx --locked
 ```
 
-需要 Rust 1.89+（edition 2024）与 C 编译器（构建 bundled rusqlite）。Chrome Cookie source 支持装有本机 Google Chrome 默认 profile 的 macOS 与 Linux 机器（Linux 默认仍是 sink，需显式 `--cookie-sync source`；Linux v11 依赖已解锁的 Secret Service，KDE KWallet 暂不支持）；abx 已内置读取与解密实现，不再下载或调用外部 `agentcookie` 二进制。
+需要 Rust 1.91+（edition 2024）与 C 编译器（构建 bundled rusqlite）。Chrome Cookie source 支持装有本机 Google Chrome 默认 profile 的 macOS 与 Linux 机器（Linux 默认仍是 sink，需显式 `--cookie-sync source`；Linux v11 依赖已解锁的 Secret Service，KDE KWallet 暂不支持）；abx 已内置读取与解密实现，不再下载或调用外部 `agentcookie` 二进制。
 
 从源码构建：`cargo build --release --workspace`，产物为 `target/release/abx` 与 `target/release/abw`。
 

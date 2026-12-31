@@ -31,10 +31,10 @@ const BASELINE_TICK: Duration = Duration::from_secs(30);
 const FALLBACK_POLL: Duration = Duration::from_secs(3);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const BACKOFF_BASE: Duration = Duration::from_secs(30);
-const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+const BACKOFF_MAX: Duration = Duration::from_mins(30);
 /// FSEvents/inotify 可能因目录重建、rename 换 inode 等原因静默失效；
 /// 周期性重建 watcher，避免只能依赖 30 秒 baseline 兜底。
-const WATCHER_REFRESH: Duration = Duration::from_secs(5 * 60);
+const WATCHER_REFRESH: Duration = Duration::from_mins(5);
 
 /// watcher 的节流参数；默认值对齐 agentcookie，可用环境变量调低便于调试。
 #[derive(Debug, Clone, Copy)]
