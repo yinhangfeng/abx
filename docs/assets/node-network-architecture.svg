@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1020" width="1440" height="1020" role="img" aria-labelledby="title desc">
+  <title id="title">abx 节点网络架构</title>
+  <desc id="desc">每台机器都是 node，固定地址节点担任 hub。节点主动连接 hub 建立控制长连接；cookie 同步经节点隧道从 source 推送加密 CookieEnvelope 到 sink 的 127.0.0.1:9998；远程 Chrome 经节点隧道访问目标节点的 9222 或其他白名单端口。两者都优先直连，失败时经 hub 中继。</desc>
+
+  <defs>
+    <marker id="arrow-blue" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-orange" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#ea580c"/>
+    </marker>
+    <marker id="arrow-purple" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+
+  <!-- background -->
+  <rect x="0" y="0" width="1440" height="1020" rx="24" fill="#f8fafc"/>
+  <rect x="18" y="18" width="1404" height="984" rx="18" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
+
+  <!-- title -->
+  <text x="52" y="57" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="27" font-weight="700" fill="#0f172a">abx 节点网络架构</text>
+  <text x="52" y="87" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="14" fill="#64748b">每台机器都是 node，一个固定地址节点担任 hub；节点主动连接 hub，数据通道直连优先、失败经 hub 中继；跨不可信网络由 WireGuard / Tailscale 等提供传输加密。</text>
+
+  <!-- hub -->
+  <rect x="450" y="132" width="540" height="188" rx="18" fill="#eff6ff" stroke="#3b82f6" stroke-width="2.5"/>
+  <circle cx="482" cy="164" r="7" fill="#3b82f6"/>
+  <text x="500" y="171" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="21" font-weight="700" fill="#1e3a8a">Hub 节点 · 固定地址</text>
+  <rect x="850" y="148" width="112" height="28" rx="14" fill="#dbeafe" stroke="#93c5fd"/>
+  <text x="906" y="167" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="13" font-weight="600" fill="#1d4ed8">abx-hub</text>
+  <text x="482" y="205" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="15" fill="#1e40af">监听 :7940 · 审批入网（Enroll）· Lookup · 授权签发 · 中继转发</text>
+  <text x="482" y="232" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="15" fill="#334155">保持节点控制长连接（心跳/重连），解析 node_uid 与直连地址</text>
+  <text x="482" y="259" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="15" fill="#334155">hub 自身也是一等 node，无需第二套配置；默认同时作为 cookie sink</text>
+  <text x="482" y="289" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="13" fill="#64748b">控制面 :7940 · 中继数据通道 · 可选内嵌 sink 127.0.0.1:9998</text>
+
+  <!-- control connections -->
+  <path d="M 240 570 L 240 500 Q 240 478 264 466 L 500 348" fill="none" stroke="#2563eb" stroke-width="2.5" stroke-dasharray="9 7" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+  <path d="M 720 570 L 720 330" fill="none" stroke="#2563eb" stroke-width="2.5" stroke-dasharray="9 7" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+  <path d="M 1200 570 L 1200 500 Q 1200 478 1176 466 L 940 348" fill="none" stroke="#2563eb" stroke-width="2.5" stroke-dasharray="9 7" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+
+  <!-- control label -->
+  <rect x="566" y="414" width="308" height="54" rx="12" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.5"/>
+  <text x="720" y="437" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="14" font-weight="700" fill="#1d4ed8">控制长连接 · 节点主动连接 hub:7940</text>
+  <text x="720" y="457" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12" fill="#64748b">审批 / 注册 / 心跳 / Lookup / 授权 / 中继控制</text>
+
+  <!-- source node -->
+  <rect x="60" y="570" width="360" height="220" rx="18" fill="#fff7ed" stroke="#f59e0b" stroke-width="2.5"/>
+  <circle cx="92" cy="602" r="7" fill="#f59e0b"/>
+  <text x="110" y="609" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="19" font-weight="700" fill="#9a3412">Source 节点 · macOS / Linux</text>
+  <text x="86" y="641" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="14" fill="#334155">abx-node + 内置 source worker</text>
+  <text x="86" y="666" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="14" fill="#334155">读取本机 Chrome 默认 profile 的 Cookies</text>
+  <text x="86" y="691" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="14" fill="#334155">钥匙串 / Secret Service 解密 + DBSC 过滤</text>
+  <rect x="86" y="710" width="232" height="28" rx="14" fill="#ffedd5" stroke="#fdba74"/>
+  <text x="202" y="729" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#9a3412">出站授权：peer.send_cookie</text>
+  <text x="86" y="765" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#78716c">监听 Chrome Cookies 变化；有授权目标才导出</text>
+
+  <!-- sink / agent node -->
+  <rect x="540" y="570" width="360" height="220" rx="18" fill="#f0fdf4" stroke="#22c55e" stroke-width="2.5"/>
+  <circle cx="572" cy="602" r="7" fill="#22c55e"/>
+  <text x="590" y="609" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="19" font-weight="700" fill="#166534">Sink / Agent 节点 · 任意 node</text>
+  <text x="566" y="641" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="14" fill="#334155">abx-node + abx-watch（Linux node）</text>
+  <text x="566" y="666" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="14" fill="#334155">sink 监听 127.0.0.1:9998（仅回环）</text>
+  <text x="566" y="691" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="14" fill="#334155">sidecar：~/.agentcookie/sources/&lt;uid&gt;/</text>
+  <text x="566" y="716" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="14" fill="#334155">abx sync / inject → abw --state / --profile</text>
+  <text x="566" y="750" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#166534">按 source 稳定 uid 独立保存快照</text>
+  <text x="566" y="770" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12" fill="#64748b">任意节点可发起 abw --cdp node:// 或 abx connect</text>
+
+  <!-- chrome target node -->
+  <rect x="1020" y="570" width="360" height="220" rx="18" fill="#faf5ff" stroke="#a855f7" stroke-width="2.5"/>
+  <circle cx="1052" cy="602" r="7" fill="#a855f7"/>
+  <text x="1070" y="609" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="19" font-weight="700" fill="#6b21a8">Chrome 目标节点 · 任意 node</text>
+  <text x="1046" y="641" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="14" fill="#334155">abx-node</text>
+  <text x="1046" y="666" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="14" fill="#334155">Chrome Remote Debugging :9222</text>
+  <text x="1046" y="691" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="14" fill="#334155">端口白名单：remote.port / allowed_ports</text>
+  <rect x="1040" y="710" width="290" height="28" rx="14" fill="#f3e8ff" stroke="#d8b4fe"/>
+  <text x="1185" y="729" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#6b21a8">入站授权：chrome_access / allow_chrome</text>
+  <text x="1046" y="765" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#78716c">allowlist 时由 hub 签发绑定来源的一次性 grant</text>
+
+  <!-- cookie data path -->
+  <path d="M 240 790 L 240 850 L 720 850 L 720 790" fill="none" stroke="#ea580c" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow-orange)"/>
+  <rect x="258" y="858" width="444" height="30" rx="10" fill="#fff7ed" stroke="#fdba74"/>
+  <text x="480" y="878" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="13.5" font-weight="600" fill="#9a3412">Cookie 同步：加密 CookieEnvelope + HMAC → sink :9998</text>
+  <text x="480" y="908" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" fill="#9a3412">直连 sink 公告地址优先，失败由 source 经 hub 中继到同一目标端口</text>
+
+  <!-- remote chrome data path -->
+  <path d="M 810 790 L 810 936 L 1200 936 L 1200 790" fill="none" stroke="#7c3aed" stroke-width="3" stroke-linejoin="round" marker-end="url(#arrow-purple)"/>
+  <rect x="752" y="944" width="496" height="30" rx="10" fill="#faf5ff" stroke="#d8b4fe"/>
+  <text x="1000" y="964" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#6b21a8">远程 Chrome / 端口转发：abw --cdp node:// → 目标 :9222</text>
+</svg>
