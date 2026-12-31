@@ -38,6 +38,20 @@ publish_dir() {
   (cd "$1" && npm publish "${PUBLISH_FLAGS[@]}")
 }
 
+# npm 包页无法解析仓库相对路径，复制 README 时把相对图片改写成 GitHub raw 绝对地址。
+copy_readme() {
+  node -e '
+    const fs = require("node:fs");
+    const [src, dest] = process.argv.slice(1);
+    const base = "https://raw.githubusercontent.com/yinhangfeng/abx/main/";
+    const markdown = fs.readFileSync(src, "utf8").replace(
+      /!\[([^\]]*)\]\((?!https?:\/\/|data:|\/)([^)\s]+)([^)]*)\)/g,
+      (_, alt, path, suffix) => `![${alt}](${base}${path.replace(/^\.\//, "")}${suffix})`,
+    );
+    fs.writeFileSync(dest, markdown);
+  ' "$ROOT/README.md" "$1"
+}
+
 set_package_version() {
   node -e '
     const fs = require("node:fs");
@@ -67,7 +81,7 @@ for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
   pkgdir="$WORK/abx-cli-$platform"
   mkdir -p "$pkgdir/bin"
   cp "$manifest" "$pkgdir/package.json"
-  cp "$ROOT/README.md" "$pkgdir/README.md"
+  copy_readme "$pkgdir/README.md"
   cp "$src/abx" "$src/abw" "$pkgdir/bin/"
   chmod +x "$pkgdir/bin/abx" "$pkgdir/bin/abw"
   set_package_version "$pkgdir/package.json" "$VERSION"
@@ -78,7 +92,7 @@ done
 # 2) 主包：JS shim + optionalDependencies 指向平台子包。
 pkgdir="$WORK/abx-cli"
 cp -R "$ROOT/npm/abx-cli" "$pkgdir"
-cp "$ROOT/README.md" "$pkgdir/README.md"
+copy_readme "$pkgdir/README.md"
 set_package_version "$pkgdir/package.json" "$VERSION"
 echo "== publish abx-cli@$VERSION (dist-tag: $DIST_TAG) =="
 publish_dir "$pkgdir"

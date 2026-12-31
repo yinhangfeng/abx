@@ -167,6 +167,8 @@ hub 负责审批、节点发现和直连失败时的中继；它默认同时是 
 
 ## 节点网络
 
+![abx 节点网络架构：每台机器都是 node，Hub 也是普通 node 并可承担任意角色；节点通过控制长连接接入 Hub，Source 将加密 Cookie 快照推送到 Sink，任意节点可访问远端 Chrome](docs/assets/node-network-architecture.svg)
+
 每台机器都是 node，其中一个固定地址节点作为 hub。节点主动连接 hub；连接目标节点时优先直连其公告地址，失败自动经 hub 中继，不依赖 SSH 反向隧道。
 
 | 角色 | 默认监听 | 默认 cookie_sync | 常驻服务 |
